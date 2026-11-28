@@ -57,6 +57,56 @@ fn encode_part_image(path: &Path) -> Result<String> {
     prepare_image_jpeg_base64(path, None)
 }
 
+pub fn resolve_openai_chat_url(custom_base: Option<&str>, is_custom_provider: bool) -> String {
+    let default_base = if is_custom_provider {
+        "https://oxy.portfolio-platform.store/api-proxy"
+    } else {
+        "https://api.openai.com"
+    };
+    let base = custom_base
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_base);
+
+    if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    }
+}
+
+pub fn resolve_anthropic_messages_url(custom_base: Option<&str>) -> String {
+    let base = custom_base
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://api.anthropic.com");
+
+    if base.ends_with("/messages") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/messages")
+    } else {
+        format!("{base}/v1/messages")
+    }
+}
+
+pub fn resolve_gemini_generate_url(custom_base: Option<&str>, model: &str) -> String {
+    let base = custom_base
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://generativelanguage.googleapis.com");
+
+    if base.ends_with(":generateContent") {
+        base.to_string()
+    } else if base.ends_with("/v1beta") {
+        format!("{base}/models/{model}:generateContent")
+    } else {
+        format!("{base}/v1beta/models/{model}:generateContent")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HttpLlmProvider {
     provider: ProviderId,
@@ -66,12 +116,22 @@ pub struct HttpLlmProvider {
 
 impl HttpLlmProvider {
     pub fn from_keyring(provider: ProviderId) -> Result<Self> {
+        Self::from_keyring_with_base(provider, None)
+    }
+
+    pub fn from_keyring_with_base(
+        provider: ProviderId,
+        custom_base_url: Option<&str>,
+    ) -> Result<Self> {
         let api_key = get_provider_api_key(provider)?
             .ok_or_else(|| anyhow!("Chưa cấu hình API key cho provider {:?}", provider))?;
+        let cleaned_base = custom_base_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Ok(Self {
             provider,
             api_key,
-            base_url: None,
+            base_url: cleaned_base,
         })
     }
 
@@ -87,12 +147,13 @@ impl HttpLlmProvider {
         }
     }
 
-    async fn generate_openai(&self, req: &UnifiedRequest) -> Result<UnifiedResponse> {
+    async fn generate_openai_compatible(
+        &self,
+        req: &UnifiedRequest,
+        is_custom: bool,
+    ) -> Result<UnifiedResponse> {
         let client = build_client(120)?;
-        let url = self
-            .base_url
-            .clone()
-            .unwrap_or_else(|| "https://api.openai.com/v1/chat/completions".to_string());
+        let url = resolve_openai_chat_url(self.base_url.as_deref(), is_custom);
 
         let mut messages = vec![json!({
             "role": "system",
@@ -137,17 +198,36 @@ impl HttpLlmProvider {
             });
         }
 
-        let resp = client
+        let mut resp = client
             .post(&url)
             .bearer_auth(&self.api_key)
             .json(&body)
             .send()
             .await?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let mut status = resp.status();
+        let mut text = resp.text().await.unwrap_or_default();
+
+        // Compatibility fallback for custom OpenAI-compatible proxies that reject `json_schema`
+        if status.as_u16() == 400
+            && req.json_schema.is_some()
+            && (text.to_ascii_lowercase().contains("response_format")
+                || text.to_ascii_lowercase().contains("json_schema"))
+        {
+            body.as_object_mut().map(|m| m.remove("response_format"));
+            resp = client
+                .post(&url)
+                .bearer_auth(&self.api_key)
+                .json(&body)
+                .send()
+                .await?;
+            status = resp.status();
+            text = resp.text().await.unwrap_or_default();
+        }
+
         if !status.is_success() {
             return Err(anyhow!(
-                "OpenAI HTTP {}: {}",
+                "{} HTTP {}: {}",
+                if is_custom { "Custom Proxy" } else { "OpenAI" },
                 status.as_u16(),
                 redact_secrets(&text.chars().take(400).collect::<String>())
             ));
@@ -158,14 +238,14 @@ impl HttpLlmProvider {
             .get("choices")
             .and_then(Value::as_array)
             .and_then(|a| a.first())
-            .ok_or_else(|| anyhow!("OpenAI returned empty choices"))?;
+            .ok_or_else(|| anyhow!("Provider returned empty choices"))?;
         let finish_reason = choice
             .get("finish_reason")
             .and_then(Value::as_str)
             .unwrap_or("stop")
             .to_string();
         if finish_reason == "content_filter" {
-            return Err(anyhow!("CONTENT_REFUSED: OpenAI content_filter"));
+            return Err(anyhow!("CONTENT_REFUSED: content_filter"));
         }
 
         let raw_text = choice
@@ -200,10 +280,7 @@ impl HttpLlmProvider {
 
     async fn generate_anthropic(&self, req: &UnifiedRequest) -> Result<UnifiedResponse> {
         let client = build_client(120)?;
-        let url = self
-            .base_url
-            .clone()
-            .unwrap_or_else(|| "https://api.anthropic.com/v1/messages".to_string());
+        let url = resolve_anthropic_messages_url(self.base_url.as_deref());
 
         let mut messages = Vec::new();
         for msg in &req.messages {
@@ -320,12 +397,7 @@ impl HttpLlmProvider {
 
     async fn generate_gemini(&self, req: &UnifiedRequest) -> Result<UnifiedResponse> {
         let client = build_client(120)?;
-        let url = self.base_url.clone().unwrap_or_else(|| {
-            format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
-                req.model
-            )
-        });
+        let url = resolve_gemini_generate_url(self.base_url.as_deref(), &req.model);
 
         let mut contents = Vec::new();
         for msg in &req.messages {
@@ -454,7 +526,11 @@ impl LlmProvider for HttpLlmProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
-        let res = crate::ai::verify::verify_provider_key_and_list_models(self.provider).await;
+        let res = crate::ai::verify::verify_provider_key_and_list_models(
+            self.provider,
+            self.base_url.as_deref(),
+        )
+        .await;
         if !res.ok {
             return Err(anyhow!(
                 res.error.unwrap_or_else(|| "Model list failed".into())
@@ -473,7 +549,8 @@ impl LlmProvider for HttpLlmProvider {
 
     async fn generate(&self, req: UnifiedRequest) -> Result<UnifiedResponse> {
         match self.provider {
-            ProviderId::OpenAi => self.generate_openai(&req).await,
+            ProviderId::OpenAi => self.generate_openai_compatible(&req, false).await,
+            ProviderId::Custom => self.generate_openai_compatible(&req, true).await,
             ProviderId::Anthropic => self.generate_anthropic(&req).await,
             ProviderId::Gemini => self.generate_gemini(&req).await,
         }
@@ -510,7 +587,6 @@ pub async fn generate_validated_json<T: DeserializeOwned>(
         Some(v) => match serde_json::from_value::<T>(v) {
             Ok(parsed) => return Ok((parsed, first)),
             Err(err) => {
-                // Retry once with validation error feedback
                 req.messages.push(ChatMessage {
                     role: "assistant".into(),
                     parts: vec![ContentPart {
@@ -561,5 +637,17 @@ mod tests {
         let v = parse_json_lenient(fenced).unwrap();
         assert_eq!(v["ok"], true);
         assert_eq!(v["n"], 3);
+    }
+
+    #[test]
+    fn normalizes_custom_proxy_chat_endpoints() {
+        assert_eq!(
+            resolve_openai_chat_url(Some("https://oxy.portfolio-platform.store/api-proxy"), true),
+            "https://oxy.portfolio-platform.store/api-proxy/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_openai_chat_url(Some("https://oxy.portfolio-platform.store/api-proxy/v1/"), true),
+            "https://oxy.portfolio-platform.store/api-proxy/v1/chat/completions"
+        );
     }
 }

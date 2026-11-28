@@ -285,6 +285,7 @@ export function ScriptView() {
             className="rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100"
           >
             <option value="local">Local Worker (VieNeu-TTS / Windows SAPI)</option>
+            <option value="custom">Custom Proxy TTS (oxy.portfolio-platform.store)</option>
             <option value="open_ai">OpenAI TTS API</option>
             <option value="gemini">Gemini TTS API</option>
           </select>

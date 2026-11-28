@@ -119,6 +119,7 @@ pub enum ProviderId {
     OpenAi,
     Anthropic,
     Gemini,
+    Custom,
 }
 
 impl ProviderId {
@@ -127,6 +128,7 @@ impl ProviderId {
             ProviderId::OpenAi => "openai",
             ProviderId::Anthropic => "anthropic",
             ProviderId::Gemini => "gemini",
+            ProviderId::Custom => "custom",
         }
     }
 }
@@ -278,6 +280,7 @@ pub struct ChapterMetadataSuggestion {
 pub enum TtsBackend {
     OpenAi,
     Gemini,
+    Custom,
     Local,
 }
 
@@ -286,6 +289,7 @@ impl TtsBackend {
         match self {
             TtsBackend::OpenAi => "openai",
             TtsBackend::Gemini => "gemini",
+            TtsBackend::Custom => "custom",
             TtsBackend::Local => "local",
         }
     }
@@ -446,8 +450,20 @@ pub struct AppSettings {
     pub workspace_root: Option<String>,
     pub api_concurrency: usize,
     pub budgets: BudgetConfig,
+    /// Optional custom base URLs per provider (e.g. `https://oxy.portfolio-platform.store/api-proxy`)
+    #[serde(default = "default_provider_base_urls")]
+    pub provider_base_urls: HashMap<ProviderId, String>,
     /// Keys: `vision_scene`, `translate`, `script`, `metadata`, `tts`
     pub task_profiles: HashMap<String, TaskProfile>,
+}
+
+fn default_provider_base_urls() -> HashMap<ProviderId, String> {
+    let mut map = HashMap::new();
+    map.insert(
+        ProviderId::Custom,
+        "https://oxy.portfolio-platform.store/api-proxy".to_string(),
+    );
+    map
 }
 
 impl Default for AppSettings {
@@ -456,7 +472,7 @@ impl Default for AppSettings {
         profiles.insert(
             "vision_scene".into(),
             TaskProfile {
-                provider: ProviderId::Gemini,
+                provider: ProviderId::Custom,
                 model: String::new(),
                 temperature: 0.2,
             },
@@ -464,7 +480,7 @@ impl Default for AppSettings {
         profiles.insert(
             "translate".into(),
             TaskProfile {
-                provider: ProviderId::Gemini,
+                provider: ProviderId::Custom,
                 model: String::new(),
                 temperature: 0.2,
             },
@@ -472,7 +488,7 @@ impl Default for AppSettings {
         profiles.insert(
             "script".into(),
             TaskProfile {
-                provider: ProviderId::Anthropic,
+                provider: ProviderId::Custom,
                 model: String::new(),
                 temperature: 0.6,
             },
@@ -480,7 +496,7 @@ impl Default for AppSettings {
         profiles.insert(
             "metadata".into(),
             TaskProfile {
-                provider: ProviderId::OpenAi,
+                provider: ProviderId::Custom,
                 model: String::new(),
                 temperature: 0.4,
             },
@@ -488,7 +504,7 @@ impl Default for AppSettings {
         profiles.insert(
             "tts".into(),
             TaskProfile {
-                provider: ProviderId::OpenAi,
+                provider: ProviderId::Custom,
                 model: String::new(),
                 temperature: 0.0,
             },
@@ -497,6 +513,7 @@ impl Default for AppSettings {
             workspace_root: None,
             api_concurrency: 3,
             budgets: BudgetConfig::default(),
+            provider_base_urls: default_provider_base_urls(),
             task_profiles: profiles,
         }
     }

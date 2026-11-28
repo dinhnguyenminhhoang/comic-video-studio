@@ -1,5 +1,14 @@
 import { useEffect, useState } from "react";
-import { CheckCircle2, KeyRound, Loader2, Save, ShieldCheck, Trash2, XCircle } from "lucide-react";
+import {
+  CheckCircle2,
+  Globe,
+  KeyRound,
+  Loader2,
+  Save,
+  ShieldCheck,
+  Trash2,
+  XCircle,
+} from "lucide-react";
 import {
   isTauriRuntime,
   tauriApi,
@@ -9,10 +18,41 @@ import {
 } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
 
-const PROVIDERS: Array<{ id: ProviderId; label: string; placeholder: string }> = [
-  { id: "open_ai", label: "OpenAI", placeholder: "sk-..." },
-  { id: "anthropic", label: "Anthropic (Claude)", placeholder: "sk-ant-..." },
-  { id: "gemini", label: "Google Gemini", placeholder: "AIza..." },
+const DEFAULT_CUSTOM_PROXY_URL = "https://oxy.portfolio-platform.store/api-proxy";
+
+const PROVIDERS: Array<{
+  id: ProviderId;
+  label: string;
+  keyPlaceholder: string;
+  baseUrlPlaceholder: string;
+  highlight?: boolean;
+}> = [
+  {
+    id: "custom",
+    label: "Custom API Proxy (OpenAI-compatible)",
+    keyPlaceholder: "Proxy API key (sk-...)",
+    baseUrlPlaceholder: DEFAULT_CUSTOM_PROXY_URL,
+    highlight: true,
+  },
+  {
+    id: "open_ai",
+    label: "OpenAI",
+    keyPlaceholder: "sk-...",
+    baseUrlPlaceholder: "Mặc định: https://api.openai.com (để trống hoặc ghi đè)",
+  },
+  {
+    id: "anthropic",
+    label: "Anthropic (Claude)",
+    keyPlaceholder: "sk-ant-...",
+    baseUrlPlaceholder: "Mặc định: https://api.anthropic.com (để trống hoặc ghi đè)",
+  },
+  {
+    id: "gemini",
+    label: "Google Gemini",
+    keyPlaceholder: "AIza...",
+    baseUrlPlaceholder:
+      "Mặc định: https://generativelanguage.googleapis.com (để trống hoặc ghi đè)",
+  },
 ];
 
 const TASK_LABELS: Record<string, { title: string; hint: string }> = {
@@ -46,12 +86,15 @@ const DEFAULT_SETTINGS: AppSettings = {
     chapter_limit_usd: 1.5,
     pause_on_exceed: true,
   },
+  provider_base_urls: {
+    custom: DEFAULT_CUSTOM_PROXY_URL,
+  },
   task_profiles: {
-    vision_scene: { provider: "gemini", model: "", temperature: 0.2 },
-    translate: { provider: "gemini", model: "", temperature: 0.2 },
-    script: { provider: "anthropic", model: "", temperature: 0.6 },
-    metadata: { provider: "open_ai", model: "", temperature: 0.4 },
-    tts: { provider: "open_ai", model: "", temperature: 0.0 },
+    vision_scene: { provider: "custom", model: "", temperature: 0.2 },
+    translate: { provider: "custom", model: "", temperature: 0.2 },
+    script: { provider: "custom", model: "", temperature: 0.6 },
+    metadata: { provider: "custom", model: "", temperature: 0.4 },
+    tts: { provider: "custom", model: "", temperature: 0.0 },
   },
 };
 
@@ -69,6 +112,7 @@ export function SettingsView() {
     settings ?? DEFAULT_SETTINGS
   );
   const [keyInputs, setKeyInputs] = useState<Record<ProviderId, string>>({
+    custom: "",
     open_ai: "",
     anthropic: "",
     gemini: "",
@@ -84,12 +128,29 @@ export function SettingsView() {
     if (!isTauriRuntime()) return;
     Promise.all([tauriApi.getSettings(), tauriApi.listApiKeyStatuses()])
       .then(([loadedSettings, statuses]) => {
-        setSettings(loadedSettings);
-        setDraftSettings(loadedSettings);
+        const merged: AppSettings = {
+          ...loadedSettings,
+          provider_base_urls: {
+            custom: DEFAULT_CUSTOM_PROXY_URL,
+            ...(loadedSettings.provider_base_urls ?? {}),
+          },
+        };
+        setSettings(merged);
+        setDraftSettings(merged);
         setKeyStatuses(statuses);
       })
       .catch((err) => setNotice(`Không tải được cài đặt: ${String(err)}`));
   }, [setKeyStatuses, setSettings]);
+
+  const setBaseUrl = (provider: ProviderId, value: string) => {
+    setDraftSettings((prev) => ({
+      ...prev,
+      provider_base_urls: {
+        ...(prev.provider_base_urls ?? {}),
+        [provider]: value,
+      },
+    }));
+  };
 
   const handleSaveKey = async (provider: ProviderId) => {
     const value = keyInputs[provider].trim();
@@ -99,12 +160,14 @@ export function SettingsView() {
     }
     try {
       await tauriApi.saveApiKey(provider, value);
+      await tauriApi.updateSettings(draftSettings);
       const updated = await tauriApi.listApiKeyStatuses();
       setKeyStatuses(updated);
+      setSettings(draftSettings);
       setKeyInputs((prev) => ({ ...prev, [provider]: "" }));
       setNotice(
         value
-          ? `Đã lưu key cho ${provider} vào Windows Credential Manager.`
+          ? `Đã lưu key và Base URL cho ${provider} vào Windows Credential Manager.`
           : `Đã xóa key cho ${provider}.`
       );
     } catch (err) {
@@ -127,7 +190,11 @@ export function SettingsView() {
     }
     setChecking((prev) => ({ ...prev, [provider]: true }));
     try {
-      const res = await tauriApi.verifyProviderKey(provider);
+      // Persist any Base URL edits before testing
+      await tauriApi.updateSettings(draftSettings);
+      setSettings(draftSettings);
+      const baseUrl = draftSettings.provider_base_urls?.[provider]?.trim() || null;
+      const res = await tauriApi.verifyProviderKey(provider, baseUrl);
       setCheckResults((prev) => ({ ...prev, [provider]: res }));
       if (res.ok) {
         setProviderModels(provider, res.models);
@@ -149,12 +216,34 @@ export function SettingsView() {
     try {
       const saved = await tauriApi.updateSettings(draftSettings);
       setSettings(saved);
-      setNotice("Đã lưu cấu hình profile tác vụ và ngân sách API vào SQLite.");
+      setNotice("Đã lưu cấu hình Custom Proxy, profile tác vụ và ngân sách API vào SQLite.");
     } catch (err) {
       setNotice(`Lỗi lưu cấu hình: ${String(err)}`);
     } finally {
       setSavingSettings(false);
     }
+  };
+
+  const applyCustomProxyToAllTasks = () => {
+    setDraftSettings((prev) => {
+      const nextProfiles = { ...prev.task_profiles };
+      for (const k of Object.keys(TASK_LABELS)) {
+        nextProfiles[k] = {
+          ...(nextProfiles[k] ?? { provider: "custom", model: "", temperature: 0.3 }),
+          provider: "custom",
+        };
+      }
+      return {
+        ...prev,
+        provider_base_urls: {
+          ...(prev.provider_base_urls ?? {}),
+          custom:
+            prev.provider_base_urls?.custom?.trim() || DEFAULT_CUSTOM_PROXY_URL,
+        },
+        task_profiles: nextProfiles,
+      };
+    });
+    setNotice("Đã chuyển toàn bộ tác vụ sang Custom API Proxy. Hãy chọn model rồi bấm Lưu cấu hình.");
   };
 
   return (
@@ -165,27 +254,42 @@ export function SettingsView() {
         </div>
       )}
 
-      {/* 1. API Keys */}
+      {/* 1. API Keys & Custom Proxy Base URLs */}
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
-        <div className="flex items-center gap-2">
-          <ShieldCheck className="h-4 w-4 text-emerald-400" />
-          <h3 className="text-sm font-semibold text-white">
-            API Keys (Windows Credential Manager)
-          </h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 text-emerald-400" />
+            <h3 className="text-sm font-semibold text-white">
+              API Keys &amp; Custom Proxy Endpoint (Windows Credential Manager)
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={applyCustomProxyToAllTasks}
+            className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/40 bg-indigo-500/15 px-3 py-1 text-xs font-medium text-indigo-200 hover:bg-indigo-500/25"
+          >
+            <Globe className="h-3.5 w-3.5" />
+            Dùng Custom Proxy cho mọi tác vụ
+          </button>
         </div>
         <p className="mt-1 text-xs text-zinc-400">
-          Key đi một chiều từ UI xuống Rust, không lưu trong SQLite hay log. UI chỉ hiển thị 4 ký tự cuối.
+          Key đi một chiều từ UI xuống Rust, không lưu trong SQLite hay log. Hỗ trợ Custom Proxy chuẩn OpenAI (như <code className="text-indigo-300">{DEFAULT_CUSTOM_PROXY_URL}</code>) và ghi đè Base URL riêng cho từng provider.
         </p>
 
-        <div className="mt-4 grid gap-4 md:grid-cols-3">
-          {PROVIDERS.map(({ id, label, placeholder }) => {
+        <div className="mt-4 grid gap-4 md:grid-cols-2">
+          {PROVIDERS.map(({ id, label, keyPlaceholder, baseUrlPlaceholder, highlight }) => {
             const st = keyStatuses.find((k) => k.provider === id);
             const check = checkResults[id];
             const isChecking = Boolean(checking[id]);
+            const baseVal = draftSettings.provider_base_urls?.[id] ?? "";
             return (
               <div
                 key={id}
-                className="flex flex-col justify-between rounded-lg border border-zinc-800 bg-zinc-950/60 p-4"
+                className={`flex flex-col justify-between rounded-lg border p-4 ${
+                  highlight
+                    ? "border-indigo-500/40 bg-indigo-950/20"
+                    : "border-zinc-800 bg-zinc-950/60"
+                }`}
               >
                 <div>
                   <div className="flex items-center justify-between">
@@ -201,14 +305,24 @@ export function SettingsView() {
                     )}
                   </div>
 
-                  <div className="mt-3 flex gap-2">
+                  <div className="mt-2.5">
+                    <label className="block text-[11px] text-zinc-400">Base URL</label>
+                    <input
+                      value={baseVal}
+                      onChange={(e) => setBaseUrl(id, e.target.value)}
+                      placeholder={baseUrlPlaceholder}
+                      className="mt-1 w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="mt-2.5 flex gap-2">
                     <input
                       type="password"
                       value={keyInputs[id]}
                       onChange={(e) =>
                         setKeyInputs((prev) => ({ ...prev, [id]: e.target.value }))
                       }
-                      placeholder={placeholder}
+                      placeholder={keyPlaceholder}
                       className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
                     />
                     <button
@@ -234,7 +348,7 @@ export function SettingsView() {
                       {isChecking ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : null}
-                      Kiểm tra key & tải model
+                      Kiểm tra key &amp; tải model
                     </button>
                     {st?.configured && (
                       <button
@@ -261,7 +375,7 @@ export function SettingsView() {
                       ) : (
                         <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                       )}
-                      <span>
+                      <span className="break-all">
                         {check.ok
                           ? `Hợp lệ (${check.latency_ms} ms) · ${check.models.length} model`
                           : check.error ?? "Kiểm tra thất bại"}
@@ -279,13 +393,13 @@ export function SettingsView() {
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
         <h3 className="text-sm font-semibold text-white">Profile AI theo tác vụ</h3>
         <p className="mt-1 text-xs text-zinc-400">
-          Chọn provider, model (tự điền sau khi bấm &quot;Kiểm tra key&quot;) và temperature riêng cho từng bước.
+          Chọn provider, model (tự điền gợi ý sau khi bấm &quot;Kiểm tra key &amp; tải model&quot;) và temperature riêng cho từng bước.
         </p>
 
         <div className="mt-4 space-y-3">
           {Object.entries(TASK_LABELS).map(([taskKey, meta]) => {
             const profile = draftSettings.task_profiles[taskKey] ?? {
-              provider: "gemini" as ProviderId,
+              provider: "custom" as ProviderId,
               model: "",
               temperature: 0.3,
             };
@@ -340,7 +454,7 @@ export function SettingsView() {
                         },
                       }))
                     }
-                    placeholder="Tên model (vd: gemini-2.5-flash)"
+                    placeholder="Tên model (vd: gemini-2.5-flash, gpt-4o)"
                     className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500"
                   />
                   <datalist id={listId}>
@@ -381,7 +495,7 @@ export function SettingsView() {
 
       {/* 3. Budgets & Concurrency */}
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
-        <h3 className="text-sm font-semibold text-white">Ngân sách API & Tài nguyên</h3>
+        <h3 className="text-sm font-semibold text-white">Ngân sách API &amp; Tài nguyên</h3>
         <div className="mt-4 grid gap-4 md:grid-cols-4">
           <label className="block text-xs">
             <span className="text-zinc-400">Ngân sách ngày (USD)</span>

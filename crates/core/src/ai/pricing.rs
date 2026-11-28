@@ -28,6 +28,19 @@ pub fn estimate_cost_usd(provider: ProviderId, model: &str, usage: &TokenUsage) 
                 (1.25, 10.00)
             }
         }
+        ProviderId::Custom => {
+            if m.contains("flash") || m.contains("mini") || m.contains("nano") {
+                (0.15, 0.60)
+            } else if m.contains("haiku") {
+                (0.80, 4.00)
+            } else if m.contains("opus") {
+                (15.00, 75.00)
+            } else if m.contains("claude") || m.contains("sonnet") {
+                (3.00, 15.00)
+            } else {
+                (2.00, 8.00)
+            }
+        }
     };
 
     let cost = (usage.input_tokens as f64 / 1_000_000.0) * in_per_m

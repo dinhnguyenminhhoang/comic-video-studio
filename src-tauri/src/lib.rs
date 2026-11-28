@@ -150,7 +150,12 @@ async fn update_settings(
 
 #[tauri::command]
 fn list_api_key_statuses() -> Result<Vec<KeyStatus>, String> {
-    let providers = [ProviderId::OpenAi, ProviderId::Anthropic, ProviderId::Gemini];
+    let providers = [
+        ProviderId::Custom,
+        ProviderId::OpenAi,
+        ProviderId::Anthropic,
+        ProviderId::Gemini,
+    ];
     providers
         .into_iter()
         .map(get_provider_key_status)
@@ -169,8 +174,22 @@ fn save_api_key(provider: ProviderId, api_key: String) -> Result<KeyStatus, Stri
 }
 
 #[tauri::command]
-async fn verify_provider_key(provider: ProviderId) -> Result<ProviderCheckResult, String> {
-    Ok(verify_provider_key_and_list_models(provider).await)
+async fn verify_provider_key(
+    state: State<'_, AppState>,
+    provider: ProviderId,
+    custom_base_url: Option<String>,
+) -> Result<ProviderCheckResult, String> {
+    let resolved_base = match custom_base_url.filter(|s| !s.trim().is_empty()) {
+        Some(url) => Some(url),
+        None => {
+            let ctx = state.get_or_init().await?;
+            load_settings(&ctx.pool)
+                .await
+                .ok()
+                .and_then(|s| s.provider_base_urls.get(&provider).cloned())
+        }
+    };
+    Ok(verify_provider_key_and_list_models(provider, resolved_base.as_deref()).await)
 }
 
 #[tauri::command]

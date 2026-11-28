@@ -43,6 +43,7 @@ enum CliProvider {
     Openai,
     Anthropic,
     Gemini,
+    Custom,
 }
 
 impl From<CliProvider> for ProviderId {
@@ -51,6 +52,7 @@ impl From<CliProvider> for ProviderId {
             CliProvider::Openai => ProviderId::OpenAi,
             CliProvider::Anthropic => ProviderId::Anthropic,
             CliProvider::Gemini => ProviderId::Gemini,
+            CliProvider::Custom => ProviderId::Custom,
         }
     }
 }
@@ -140,6 +142,8 @@ enum Commands {
     VerifyKey {
         #[arg(long, value_enum)]
         provider: CliProvider,
+        #[arg(long)]
+        base_url: Option<String>,
     },
     /// Inspect recent jobs (optionally filtered by chapter ID)
     Jobs {
@@ -339,8 +343,9 @@ async fn main() -> Result<()> {
             let res = render_chapter_video(&pool, &ws, &engine, &chapter_id, preview).await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
-        Commands::VerifyKey { provider } => {
-            let res = verify_provider_key_and_list_models(provider.into()).await;
+        Commands::VerifyKey { provider, base_url } => {
+            let res =
+                verify_provider_key_and_list_models(provider.into(), base_url.as_deref()).await;
             println!("{}", serde_json::to_string_pretty(&res)?);
             if !res.ok {
                 std::process::exit(1);

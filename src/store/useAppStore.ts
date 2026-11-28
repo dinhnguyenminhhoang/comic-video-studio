@@ -53,6 +53,7 @@ export const useAppStore = create<AppState>((set) => ({
   settings: null,
   keyStatuses: [],
   providerModels: {
+    custom: [],
     open_ai: [],
     anthropic: [],
     gemini: [],

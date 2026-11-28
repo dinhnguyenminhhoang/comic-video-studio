@@ -1,7 +1,7 @@
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 
 export type ReadingDirection = "rtl" | "ltr" | "vertical";
-export type ProviderId = "open_ai" | "anthropic" | "gemini";
+export type ProviderId = "open_ai" | "anthropic" | "gemini" | "custom";
 export type JobStatus =
   | "queued"
   | "running"
@@ -49,6 +49,7 @@ export interface AppSettings {
   workspace_root: string | null;
   api_concurrency: number;
   budgets: BudgetConfig;
+  provider_base_urls: Partial<Record<ProviderId, string>>;
   task_profiles: Record<string, TaskProfile>;
 }
 
@@ -173,7 +174,7 @@ export interface ChapterMetadataSuggestion {
   tags: string[];
 }
 
-export type TtsBackend = "open_ai" | "gemini" | "local";
+export type TtsBackend = "open_ai" | "gemini" | "custom" | "local";
 export type MotionPreset =
   | "zoom_in"
   | "zoom_out"
@@ -295,8 +296,11 @@ export const tauriApi = {
   listApiKeyStatuses: () => invoke<KeyStatus[]>("list_api_key_statuses"),
   saveApiKey: (provider: ProviderId, apiKey: string) =>
     invoke<KeyStatus>("save_api_key", { provider, apiKey }),
-  verifyProviderKey: (provider: ProviderId) =>
-    invoke<ProviderCheckResult>("verify_provider_key", { provider }),
+  verifyProviderKey: (provider: ProviderId, customBaseUrl?: string | null) =>
+    invoke<ProviderCheckResult>("verify_provider_key", {
+      provider,
+      customBaseUrl: customBaseUrl ?? null,
+    }),
   listSeries: () => invoke<Series[]>("list_series"),
   createSeries: (params: {
     name: string;

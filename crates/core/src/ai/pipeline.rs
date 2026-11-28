@@ -93,7 +93,11 @@ pub async fn run_vision_scene_chapter(
     let settings = load_settings(pool).await?;
     engine.check_api_budget(chapter_id, &settings.budgets).await?;
     let profile = require_profile(&settings.task_profiles, "vision_scene")?;
-    let provider = HttpLlmProvider::from_keyring(profile.provider)?;
+    let base_url = settings
+        .provider_base_urls
+        .get(&profile.provider)
+        .map(String::as_str);
+    let provider = HttpLlmProvider::from_keyring_with_base(profile.provider, base_url)?;
 
     let chapter = get_chapter_by_id(pool, chapter_id)
         .await?
@@ -346,7 +350,11 @@ pub async fn run_translate_chapter(
     let settings = load_settings(pool).await?;
     engine.check_api_budget(chapter_id, &settings.budgets).await?;
     let profile = require_profile(&settings.task_profiles, "translate")?;
-    let provider = HttpLlmProvider::from_keyring(profile.provider)?;
+    let base_url = settings
+        .provider_base_urls
+        .get(&profile.provider)
+        .map(String::as_str);
+    let provider = HttpLlmProvider::from_keyring_with_base(profile.provider, base_url)?;
 
     let chapter = get_chapter_by_id(pool, chapter_id)
         .await?
@@ -498,7 +506,11 @@ pub async fn run_generate_script_chapter(
     let settings = load_settings(pool).await?;
     engine.check_api_budget(chapter_id, &settings.budgets).await?;
     let profile = require_profile(&settings.task_profiles, "script")?;
-    let provider = HttpLlmProvider::from_keyring(profile.provider)?;
+    let base_url = settings
+        .provider_base_urls
+        .get(&profile.provider)
+        .map(String::as_str);
+    let provider = HttpLlmProvider::from_keyring_with_base(profile.provider, base_url)?;
 
     let chapter = get_chapter_by_id(pool, chapter_id)
         .await?
@@ -672,7 +684,11 @@ pub async fn rewrite_script_segment(
     let settings = load_settings(pool).await?;
     engine.check_api_budget(chapter_id, &settings.budgets).await?;
     let profile = require_profile(&settings.task_profiles, "script")?;
-    let provider = HttpLlmProvider::from_keyring(profile.provider)?;
+    let base_url = settings
+        .provider_base_urls
+        .get(&profile.provider)
+        .map(String::as_str);
+    let provider = HttpLlmProvider::from_keyring_with_base(profile.provider, base_url)?;
 
     let segments = list_script_segments(pool, chapter_id).await?;
     let target = segments
@@ -776,7 +792,11 @@ pub async fn generate_chapter_metadata(
     let settings = load_settings(pool).await?;
     engine.check_api_budget(chapter_id, &settings.budgets).await?;
     let profile = require_profile(&settings.task_profiles, "metadata")?;
-    let provider = HttpLlmProvider::from_keyring(profile.provider)?;
+    let base_url = settings
+        .provider_base_urls
+        .get(&profile.provider)
+        .map(String::as_str);
+    let provider = HttpLlmProvider::from_keyring_with_base(profile.provider, base_url)?;
 
     let chapter = get_chapter_by_id(pool, chapter_id)
         .await?

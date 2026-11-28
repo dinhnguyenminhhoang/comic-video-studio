@@ -11,6 +11,7 @@ use crate::models::{
 use crate::process_group::ProcessGroup;
 use crate::render::resolve_ffmpeg_binaries;
 use crate::secrets::{get_provider_api_key, redact_secrets};
+use crate::settings::load_settings;
 use crate::worker::WorkerClient;
 use crate::workspace::{sha256_hex, write_atomic, Workspace};
 use anyhow::{anyhow, Context, Result};
@@ -102,9 +103,34 @@ fn wrap_pcm16_as_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
     out
 }
 
-async fn synthesize_openai_tts(text: &str, cfg: &TtsConfig) -> Result<Vec<u8>> {
-    let api_key = get_provider_api_key(ProviderId::OpenAi)?
-        .ok_or_else(|| anyhow!("Chưa lưu OpenAI API key trong Cài đặt."))?;
+fn resolve_openai_tts_url(custom_base: Option<&str>, is_custom: bool) -> String {
+    let default_base = if is_custom {
+        "https://oxy.portfolio-platform.store/api-proxy"
+    } else {
+        "https://api.openai.com"
+    };
+    let base = custom_base
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_base);
+
+    if base.ends_with("/audio/speech") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/audio/speech")
+    } else {
+        format!("{base}/v1/audio/speech")
+    }
+}
+
+async fn synthesize_openai_tts(
+    text: &str,
+    cfg: &TtsConfig,
+    provider: ProviderId,
+    custom_base: Option<&str>,
+) -> Result<Vec<u8>> {
+    let api_key = get_provider_api_key(provider)?
+        .ok_or_else(|| anyhow!("Chưa lưu API key cho {:?} trong Cài đặt.", provider))?;
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(90))
@@ -120,9 +146,10 @@ async fn synthesize_openai_tts(text: &str, cfg: &TtsConfig) -> Result<Vec<u8>> {
     } else {
         cfg.voice.as_str()
     };
+    let url = resolve_openai_tts_url(custom_base, provider == ProviderId::Custom);
 
     let resp = client
-        .post("https://api.openai.com/v1/audio/speech")
+        .post(&url)
         .bearer_auth(&api_key)
         .json(&json!({
             "model": model,
@@ -138,7 +165,7 @@ async fn synthesize_openai_tts(text: &str, cfg: &TtsConfig) -> Result<Vec<u8>> {
     if !status.is_success() {
         let err = resp.text().await.unwrap_or_default();
         return Err(anyhow!(
-            "OpenAI TTS HTTP {}: {}",
+            "TTS HTTP {}: {}",
             status.as_u16(),
             redact_secrets(&err.chars().take(300).collect::<String>())
         ));
@@ -360,7 +387,14 @@ pub async fn synthesize_segment_tts(
 
     let resource = match cfg.backend {
         TtsBackend::Local => ResourceKind::Gpu,
-        TtsBackend::OpenAi | TtsBackend::Gemini => ResourceKind::Api,
+        TtsBackend::OpenAi | TtsBackend::Gemini | TtsBackend::Custom => ResourceKind::Api,
+    };
+
+    let settings = load_settings(pool).await.unwrap_or_default();
+    let custom_base = match cfg.backend {
+        TtsBackend::OpenAi => settings.provider_base_urls.get(&ProviderId::OpenAi).cloned(),
+        TtsBackend::Custom => settings.provider_base_urls.get(&ProviderId::Custom).cloned(),
+        _ => None,
     };
 
     let job_id = engine
@@ -371,6 +405,7 @@ pub async fn synthesize_segment_tts(
     let cfg_clone = cfg.clone();
     let cached_clone = cached_wav.clone();
     let final_clone = final_wav.clone();
+    let custom_base_clone = custom_base.clone();
 
     let _ = engine
         .execute_job(
@@ -384,12 +419,25 @@ pub async fn synthesize_segment_tts(
                 let cfg = cfg_clone.clone();
                 let cached = cached_clone.clone();
                 let final_out = final_clone.clone();
+                let custom_base = custom_base_clone.clone();
                 async move {
                     if !cached.exists() {
                         let raw_tmp = cached.with_extension("raw.wav");
                         match cfg.backend {
-                            TtsBackend::OpenAi => {
-                                let bytes = synthesize_openai_tts(&text, &cfg).await.map_err(|e| {
+                            TtsBackend::OpenAi | TtsBackend::Custom => {
+                                let pid = if cfg.backend == TtsBackend::Custom {
+                                    ProviderId::Custom
+                                } else {
+                                    ProviderId::OpenAi
+                                };
+                                let bytes = synthesize_openai_tts(
+                                    &text,
+                                    &cfg,
+                                    pid,
+                                    custom_base.as_deref(),
+                                )
+                                .await
+                                .map_err(|e| {
                                     let msg = e.to_string();
                                     if msg.contains("HTTP 429") || msg.contains("HTTP 5") {
                                         JobError::Retryable {
