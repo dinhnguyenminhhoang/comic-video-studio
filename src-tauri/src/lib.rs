@@ -1,0 +1,333 @@
+use pipeline_core::ai::verify::verify_provider_key_and_list_models;
+use pipeline_core::db::{
+    connect_and_migrate, create_series as db_create_series, delete_page as db_delete_page,
+    list_chapters_by_series, list_jobs as db_list_jobs, list_pages as db_list_pages,
+    list_series as db_list_series, recover_interrupted_jobs, reorder_pages as db_reorder_pages,
+    update_series_config as db_update_series_config, SqlitePool,
+};
+use pipeline_core::importer::import_chapter;
+use pipeline_core::job::{JobEngine, ResourceLimits};
+use pipeline_core::models::{
+    AppSettings, Chapter, ImportChapterResult, JobProgressEvent, JobRecord, Page,
+    ProviderCheckResult, ProviderId, ReadingDirection, Series,
+};
+use pipeline_core::secrets::{
+    delete_provider_api_key, get_provider_key_status, set_provider_api_key, KeyStatus,
+};
+use pipeline_core::settings::{load_settings, save_settings};
+use pipeline_core::Workspace;
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::ipc::Channel;
+use tauri::State;
+use tokio::sync::OnceCell;
+
+#[derive(Clone)]
+pub struct AppContext {
+    pub workspace: Workspace,
+    pub pool: SqlitePool,
+    pub job_engine: JobEngine,
+    pub recovered_jobs: u64,
+    pub cleaned_tmp_files: usize,
+}
+
+pub struct AppState {
+    ctx: OnceCell<Arc<AppContext>>,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        Self {
+            ctx: OnceCell::new(),
+        }
+    }
+
+    pub async fn get_or_init(&self) -> Result<Arc<AppContext>, String> {
+        self.ctx
+            .get_or_try_init(|| async {
+                let root = Workspace::default_root().map_err(|e| e.to_string())?;
+                let ws = Workspace::new(&root);
+                ws.ensure_initialized().map_err(|e| e.to_string())?;
+                let cleaned_tmp_files = ws.cleanup_stale_tmp_files().unwrap_or(0);
+                let pool = connect_and_migrate(&ws.db_path())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let recovered_jobs = recover_interrupted_jobs(&pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let settings = load_settings(&pool).await.unwrap_or_default();
+                let limits = ResourceLimits::with_api_concurrency(settings.api_concurrency);
+                let job_engine = JobEngine::new(pool.clone(), limits);
+
+                Ok(Arc::new(AppContext {
+                    workspace: ws,
+                    pool,
+                    job_engine,
+                    recovered_jobs,
+                    cleaned_tmp_files,
+                }))
+            })
+            .await
+            .cloned()
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct AppBootstrapInfo {
+    pub app_version: String,
+    pub workspace_root: String,
+    pub models_dir: String,
+    pub db_initialized: bool,
+    pub recovered_jobs: u64,
+    pub cleaned_tmp_files: usize,
+}
+
+#[tauri::command]
+async fn get_bootstrap_info(state: State<'_, AppState>) -> Result<AppBootstrapInfo, String> {
+    let ctx = state.get_or_init().await?;
+    let models = Workspace::default_models_dir().map_err(|e| e.to_string())?;
+    Ok(AppBootstrapInfo {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        workspace_root: ctx.workspace.root().display().to_string(),
+        models_dir: models.display().to_string(),
+        db_initialized: ctx.workspace.db_path().exists(),
+        recovered_jobs: ctx.recovered_jobs,
+        cleaned_tmp_files: ctx.cleaned_tmp_files,
+    })
+}
+
+#[tauri::command]
+async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    let ctx = state.get_or_init().await?;
+    load_settings(&ctx.pool).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_settings(
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
+    let ctx = state.get_or_init().await?;
+    save_settings(&ctx.pool, &settings)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(settings)
+}
+
+#[tauri::command]
+fn list_api_key_statuses() -> Result<Vec<KeyStatus>, String> {
+    let providers = [ProviderId::OpenAi, ProviderId::Anthropic, ProviderId::Gemini];
+    providers
+        .into_iter()
+        .map(get_provider_key_status)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_api_key(provider: ProviderId, api_key: String) -> Result<KeyStatus, String> {
+    if api_key.trim().is_empty() {
+        delete_provider_api_key(provider).map_err(|e| e.to_string())?;
+    } else {
+        set_provider_api_key(provider, &api_key).map_err(|e| e.to_string())?;
+    }
+    get_provider_key_status(provider).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn verify_provider_key(provider: ProviderId) -> Result<ProviderCheckResult, String> {
+    Ok(verify_provider_key_and_list_models(provider).await)
+}
+
+#[tauri::command]
+async fn list_series(state: State<'_, AppState>) -> Result<Vec<Series>, String> {
+    let ctx = state.get_or_init().await?;
+    db_list_series(&ctx.pool).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn create_series(
+    state: State<'_, AppState>,
+    name: String,
+    source_lang: String,
+    reading_dir: ReadingDirection,
+    style_prompt: String,
+) -> Result<Series, String> {
+    let ctx = state.get_or_init().await?;
+    db_create_series(&ctx.pool, &name, &source_lang, reading_dir, &style_prompt)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_series_config(
+    state: State<'_, AppState>,
+    series_id: String,
+    source_lang: String,
+    reading_dir: ReadingDirection,
+    style_prompt: String,
+) -> Result<Series, String> {
+    let ctx = state.get_or_init().await?;
+    db_update_series_config(&ctx.pool, &series_id, &source_lang, reading_dir, &style_prompt)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_chapters(
+    state: State<'_, AppState>,
+    series_id: String,
+) -> Result<Vec<Chapter>, String> {
+    let ctx = state.get_or_init().await?;
+    list_chapters_by_series(&ctx.pool, &series_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_chapter_from_path(
+    state: State<'_, AppState>,
+    series_id: String,
+    chapter_number: String,
+    chapter_title: String,
+    source_path: String,
+) -> Result<ImportChapterResult, String> {
+    let ctx = state.get_or_init().await?;
+    let path = PathBuf::from(source_path);
+    import_chapter(
+        &ctx.pool,
+        &ctx.workspace,
+        &series_id,
+        &chapter_number,
+        &chapter_title,
+        &path,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_chapter_pages(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<Vec<Page>, String> {
+    let ctx = state.get_or_init().await?;
+    db_list_pages(&ctx.pool, &chapter_id, ctx.workspace.root())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn reorder_chapter_pages(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    ordered_page_ids: Vec<String>,
+) -> Result<Vec<Page>, String> {
+    let ctx = state.get_or_init().await?;
+    db_reorder_pages(&ctx.pool, &chapter_id, &ordered_page_ids)
+        .await
+        .map_err(|e| e.to_string())?;
+    db_list_pages(&ctx.pool, &chapter_id, ctx.workspace.root())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_chapter_page(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    page_id: String,
+) -> Result<Vec<Page>, String> {
+    let ctx = state.get_or_init().await?;
+    db_delete_page(&ctx.pool, &chapter_id, &page_id, ctx.workspace.root())
+        .await
+        .map_err(|e| e.to_string())?;
+    db_list_pages(&ctx.pool, &chapter_id, ctx.workspace.root())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_jobs(
+    state: State<'_, AppState>,
+    chapter_id: Option<String>,
+) -> Result<Vec<JobRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    db_list_jobs(&ctx.pool, chapter_id.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cancel_job(state: State<'_, AppState>, job_id: String) -> Result<bool, String> {
+    let ctx = state.get_or_init().await?;
+    ctx.job_engine
+        .cancel_job(&job_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn retry_job(state: State<'_, AppState>, job_id: String) -> Result<bool, String> {
+    let ctx = state.get_or_init().await?;
+    ctx.job_engine
+        .retry_job(&job_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn subscribe_jobs(
+    state: State<'_, AppState>,
+    on_event: Channel<JobProgressEvent>,
+) -> Result<(), String> {
+    let ctx = state.get_or_init().await?;
+    let mut rx = ctx.job_engine.subscribe();
+    tauri::async_runtime::spawn(async move {
+        while let Ok(evt) = rx.recv().await {
+            if on_event.send(evt).is_err() {
+                break;
+            }
+        }
+    });
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+
+    tauri::Builder::default()
+        .manage(AppState::new())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_shell::init())
+        .invoke_handler(tauri::generate_handler![
+            get_bootstrap_info,
+            get_settings,
+            update_settings,
+            list_api_key_statuses,
+            save_api_key,
+            verify_provider_key,
+            list_series,
+            create_series,
+            update_series_config,
+            list_chapters,
+            import_chapter_from_path,
+            list_chapter_pages,
+            reorder_chapter_pages,
+            delete_chapter_page,
+            list_jobs,
+            cancel_job,
+            retry_job,
+            subscribe_jobs,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

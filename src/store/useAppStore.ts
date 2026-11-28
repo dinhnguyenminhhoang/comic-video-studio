@@ -1,0 +1,81 @@
+import { create } from "zustand";
+import type {
+  AppSettings,
+  BootstrapInfo,
+  Chapter,
+  JobRecord,
+  KeyStatus,
+  PageItem,
+  ProviderId,
+  Series,
+} from "../lib/tauriApi";
+
+export type WorkspaceTab =
+  | "import"
+  | "panels"
+  | "clean"
+  | "translate"
+  | "script"
+  | "timeline"
+  | "publish"
+  | "jobs"
+  | "settings";
+
+interface AppState {
+  activeTab: WorkspaceTab;
+  bootstrap: BootstrapInfo | null;
+  settings: AppSettings | null;
+  keyStatuses: KeyStatus[];
+  providerModels: Record<ProviderId, string[]>;
+  seriesList: Series[];
+  selectedSeriesId: string | null;
+  chapters: Chapter[];
+  selectedChapterId: string | null;
+  pages: PageItem[];
+  jobs: JobRecord[];
+
+  setActiveTab: (tab: WorkspaceTab) => void;
+  setBootstrap: (info: BootstrapInfo) => void;
+  setSettings: (settings: AppSettings) => void;
+  setKeyStatuses: (statuses: KeyStatus[]) => void;
+  setProviderModels: (provider: ProviderId, models: string[]) => void;
+  setSeriesList: (series: Series[]) => void;
+  setSelectedSeriesId: (id: string | null) => void;
+  setChapters: (chapters: Chapter[]) => void;
+  setSelectedChapterId: (id: string | null) => void;
+  setPages: (pages: PageItem[]) => void;
+  setJobs: (jobs: JobRecord[]) => void;
+}
+
+export const useAppStore = create<AppState>((set) => ({
+  activeTab: "import",
+  bootstrap: null,
+  settings: null,
+  keyStatuses: [],
+  providerModels: {
+    open_ai: [],
+    anthropic: [],
+    gemini: [],
+  },
+  seriesList: [],
+  selectedSeriesId: null,
+  chapters: [],
+  selectedChapterId: null,
+  pages: [],
+  jobs: [],
+
+  setActiveTab: (activeTab) => set({ activeTab }),
+  setBootstrap: (bootstrap) => set({ bootstrap }),
+  setSettings: (settings) => set({ settings }),
+  setKeyStatuses: (keyStatuses) => set({ keyStatuses }),
+  setProviderModels: (provider, models) =>
+    set((state) => ({
+      providerModels: { ...state.providerModels, [provider]: models },
+    })),
+  setSeriesList: (seriesList) => set({ seriesList }),
+  setSelectedSeriesId: (selectedSeriesId) => set({ selectedSeriesId }),
+  setChapters: (chapters) => set({ chapters }),
+  setSelectedChapterId: (selectedChapterId) => set({ selectedChapterId }),
+  setPages: (pages) => set({ pages }),
+  setJobs: (jobs) => set({ jobs }),
+}));

@@ -1,0 +1,540 @@
+use crate::db::{get_chapter_api_spend, get_daily_api_spend};
+use crate::models::{BudgetConfig, JobProgressEvent, JobRecord, JobStatus, PipelineStep};
+use crate::secrets::redact_secrets;
+use anyhow::Result;
+use sqlx::{Row, SqlitePool};
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use thiserror::Error;
+use tokio::sync::{broadcast, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceKind {
+    Gpu,
+    Ffmpeg,
+    Api,
+    Cpu,
+}
+
+#[derive(Debug, Error)]
+pub enum JobError {
+    #[error("retryable error: {message}")]
+    Retryable {
+        message: String,
+        retry_after_secs: Option<u64>,
+    },
+    #[error("permanent error: {0}")]
+    Permanent(String),
+    #[error("cancelled")]
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub struct RetryPolicy {
+    pub max_attempts: u32,
+    pub base_delay_ms: u64,
+    pub max_delay_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            base_delay_ms: 800,
+            max_delay_ms: 15_000,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Computes exponential backoff with lightweight deterministic jitter, respecting Retry-After.
+    pub fn delay_for_attempt(&self, attempt: u32, retry_after_secs: Option<u64>) -> Duration {
+        if let Some(secs) = retry_after_secs {
+            return Duration::from_secs(secs.min(120));
+        }
+        let exp = 1u64.checked_shl(attempt.saturating_sub(1).min(10)).unwrap_or(1024);
+        let raw = self.base_delay_ms.saturating_mul(exp).min(self.max_delay_ms);
+        let jitter = (attempt as u64 * 137) % (self.base_delay_ms / 2).max(1);
+        Duration::from_millis(raw.saturating_add(jitter))
+    }
+}
+
+/// Resource semaphores sized for a single Windows workstation (e.g. RTX 3050 4 GB VRAM).
+#[derive(Debug, Clone)]
+pub struct ResourceLimits {
+    /// Strict serialization for GPU workloads (OCR, inpainting, local TTS).
+    pub gpu: Arc<Semaphore>,
+    /// Single active FFmpeg render process at a time.
+    pub ffmpeg: Arc<Semaphore>,
+    /// Concurrent external AI API calls (configurable per provider; default 3).
+    pub api: Arc<Semaphore>,
+    /// CPU-bound tasks (num_cpus - 1, min 1).
+    pub cpu: Arc<Semaphore>,
+}
+
+impl ResourceLimits {
+    pub fn with_api_concurrency(api_concurrency: usize) -> Self {
+        let cpu_permits = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1).max(1))
+            .unwrap_or(2);
+
+        Self {
+            gpu: Arc::new(Semaphore::new(1)),
+            ffmpeg: Arc::new(Semaphore::new(1)),
+            api: Arc::new(Semaphore::new(api_concurrency.max(1))),
+            cpu: Arc::new(Semaphore::new(cpu_permits)),
+        }
+    }
+
+    pub fn semaphore_for(&self, kind: ResourceKind) -> Arc<Semaphore> {
+        match kind {
+            ResourceKind::Gpu => Arc::clone(&self.gpu),
+            ResourceKind::Ffmpeg => Arc::clone(&self.ffmpeg),
+            ResourceKind::Api => Arc::clone(&self.api),
+            ResourceKind::Cpu => Arc::clone(&self.cpu),
+        }
+    }
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self::with_api_concurrency(3)
+    }
+}
+
+/// Throttles progress updates to at most 4 events/second per job (Plan Section 5).
+#[derive(Debug, Default)]
+pub struct ProgressThrottler {
+    last_emit: HashMap<String, Instant>,
+}
+
+impl ProgressThrottler {
+    const MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+    pub fn should_emit(&mut self, job_id: &str, force: bool) -> bool {
+        let now = Instant::now();
+        if force {
+            self.last_emit.insert(job_id.to_string(), now);
+            return true;
+        }
+        match self.last_emit.get(job_id) {
+            Some(prev) if now.duration_since(*prev) < Self::MIN_INTERVAL => false,
+            _ => {
+                self.last_emit.insert(job_id.to_string(), now);
+                true
+            }
+        }
+    }
+}
+
+pub fn can_transition(from: JobStatus, to: JobStatus) -> bool {
+    use JobStatus::*;
+    matches!(
+        (from, to),
+        (Queued, Running)
+            | (Queued, Cancelled)
+            | (Running, Succeeded)
+            | (Running, Failed)
+            | (Running, Cancelled)
+            | (Running, Queued) // crash recovery or retry
+            | (Succeeded, Stale)
+            | (Stale, Queued)
+            | (Failed, Queued)
+            | (Cancelled, Queued)
+    )
+}
+
+#[derive(Clone)]
+pub struct JobEngine {
+    pool: SqlitePool,
+    limits: ResourceLimits,
+    retry_policy: RetryPolicy,
+    tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    throttler: Arc<Mutex<ProgressThrottler>>,
+    events_tx: broadcast::Sender<JobProgressEvent>,
+}
+
+impl JobEngine {
+    pub fn new(pool: SqlitePool, limits: ResourceLimits) -> Self {
+        let (events_tx, _) = broadcast::channel(256);
+        Self {
+            pool,
+            limits,
+            retry_policy: RetryPolicy::default(),
+            tokens: Arc::new(Mutex::new(HashMap::new())),
+            throttler: Arc::new(Mutex::new(ProgressThrottler::default())),
+            events_tx,
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<JobProgressEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// Checks whether a job for `(chapter_id, step, item_key)` already succeeded with the same `input_hash`.
+    pub async fn find_matching_succeeded(
+        &self,
+        chapter_id: &str,
+        step: PipelineStep,
+        item_key: &str,
+        input_hash: &str,
+    ) -> Result<Option<JobRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, chapter_id, step, item_key, status, attempts, input_hash, output_ref, error, started_at, finished_at, created_at
+            FROM jobs
+            WHERE chapter_id = ? AND step = ? AND item_key = ? AND status = 'succeeded' AND input_hash = ?
+            ORDER BY created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(chapter_id)
+        .bind(step.as_str())
+        .bind(item_key)
+        .bind(input_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| JobRecord {
+            id: r.get("id"),
+            chapter_id: r.get("chapter_id"),
+            step: r.get("step"),
+            item_key: r.get("item_key"),
+            status: JobStatus::from_db(r.get::<String, _>("status").as_str()),
+            attempts: r.get("attempts"),
+            input_hash: r.get("input_hash"),
+            output_ref: r.get("output_ref"),
+            error: r.get("error"),
+            started_at: r.get("started_at"),
+            finished_at: r.get("finished_at"),
+            created_at: r.get("created_at"),
+        }))
+    }
+
+    pub async fn enqueue_job(
+        &self,
+        chapter_id: &str,
+        step: PipelineStep,
+        item_key: &str,
+        input_hash: &str,
+    ) -> Result<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            r#"
+            INSERT INTO jobs (id, chapter_id, step, item_key, status, attempts, input_hash)
+            VALUES (?, ?, ?, ?, 'queued', 0, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(chapter_id)
+        .bind(step.as_str())
+        .bind(item_key)
+        .bind(input_hash)
+        .execute(&self.pool)
+        .await?;
+
+        self.emit_progress(&id, chapter_id, step.as_str(), item_key, JobStatus::Queued, 0, None, true);
+        Ok(id)
+    }
+
+    pub async fn cancel_job(&self, job_id: &str) -> Result<bool> {
+        if let Some(token) = self.tokens.lock().unwrap().get(job_id) {
+            token.cancel();
+        }
+        let res = sqlx::query(
+            "UPDATE jobs SET status = 'cancelled', finished_at = datetime('now') WHERE id = ? AND status IN ('queued', 'running')",
+        )
+        .bind(job_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn retry_job(&self, job_id: &str) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE jobs SET status = 'queued', error = NULL, started_at = NULL, finished_at = NULL WHERE id = ? AND status IN ('failed', 'cancelled', 'stale')",
+        )
+        .bind(job_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Marks downstream succeeded jobs for a chapter as `stale` whenever an upstream step is modified.
+    pub async fn mark_downstream_stale(
+        &self,
+        chapter_id: &str,
+        changed_step: PipelineStep,
+    ) -> Result<u64> {
+        let mut total = 0u64;
+        for step in changed_step.downstream_steps() {
+            let res = sqlx::query(
+                "UPDATE jobs SET status = 'stale' WHERE chapter_id = ? AND step = ? AND status = 'succeeded'",
+            )
+            .bind(chapter_id)
+            .bind(step.as_str())
+            .execute(&self.pool)
+            .await?;
+            total += res.rows_affected();
+        }
+        Ok(total)
+    }
+
+    /// Checks whether API spending has exceeded configured daily or per-chapter budget limits.
+    pub async fn check_api_budget(
+        &self,
+        chapter_id: &str,
+        budget: &BudgetConfig,
+    ) -> Result<()> {
+        if !budget.pause_on_exceed {
+            return Ok(());
+        }
+        let daily = get_daily_api_spend(&self.pool).await?;
+        if budget.daily_limit_usd > 0.0 && daily >= budget.daily_limit_usd {
+            let _ = self.events_tx.send(JobProgressEvent::BudgetExceeded {
+                scope: "daily".into(),
+                spent_usd: daily,
+                limit_usd: budget.daily_limit_usd,
+            });
+            return Err(anyhow::anyhow!(
+                "Daily API budget exceeded (${daily:.4} / ${:.2})",
+                budget.daily_limit_usd
+            ));
+        }
+
+        let chapter_spent = get_chapter_api_spend(&self.pool, chapter_id).await?;
+        if budget.chapter_limit_usd > 0.0 && chapter_spent >= budget.chapter_limit_usd {
+            let _ = self.events_tx.send(JobProgressEvent::BudgetExceeded {
+                scope: format!("chapter:{chapter_id}"),
+                spent_usd: chapter_spent,
+                limit_usd: budget.chapter_limit_usd,
+            });
+            return Err(anyhow::anyhow!(
+                "Chapter API budget exceeded (${chapter_spent:.4} / ${:.2})",
+                budget.chapter_limit_usd
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Executes an async task under the specified resource semaphore with retries & cancellation.
+    pub async fn execute_job<F, Fut>(
+        &self,
+        job_id: &str,
+        chapter_id: &str,
+        step: PipelineStep,
+        item_key: &str,
+        resource: ResourceKind,
+        mut task: F,
+    ) -> std::result::Result<String, JobError>
+    where
+        F: FnMut(CancellationToken) -> Fut,
+        Fut: Future<Output = std::result::Result<String, JobError>>,
+    {
+        let token = CancellationToken::new();
+        self.tokens
+            .lock()
+            .unwrap()
+            .insert(job_id.to_string(), token.clone());
+
+        let sem = self.limits.semaphore_for(resource);
+        let permit = tokio::select! {
+            _ = token.cancelled() => {
+                self.cleanup_token(job_id);
+                let _ = self.set_job_terminal(job_id, JobStatus::Cancelled, None, None).await;
+                return Err(JobError::Cancelled);
+            }
+            p = sem.acquire_owned() => p.map_err(|e| JobError::Permanent(e.to_string()))?,
+        };
+
+        let mut attempt: u32 = 0;
+        let final_result = loop {
+            attempt += 1;
+            let _ = sqlx::query(
+                "UPDATE jobs SET status = 'running', attempts = ?, started_at = datetime('now'), error = NULL WHERE id = ?",
+            )
+            .bind(attempt as i64)
+            .bind(job_id)
+            .execute(&self.pool)
+            .await;
+
+            self.emit_progress(
+                job_id,
+                chapter_id,
+                step.as_str(),
+                item_key,
+                JobStatus::Running,
+                10,
+                Some(format!("Attempt {attempt}/{}", self.retry_policy.max_attempts)),
+                true,
+            );
+
+            let res = tokio::select! {
+                _ = token.cancelled() => Err(JobError::Cancelled),
+                r = task(token.clone()) => r,
+            };
+
+            match res {
+                Ok(output_ref) => {
+                    let _ = self
+                        .set_job_terminal(job_id, JobStatus::Succeeded, Some(&output_ref), None)
+                        .await;
+                    self.emit_progress(
+                        job_id,
+                        chapter_id,
+                        step.as_str(),
+                        item_key,
+                        JobStatus::Succeeded,
+                        100,
+                        None,
+                        true,
+                    );
+                    break Ok(output_ref);
+                }
+                Err(JobError::Cancelled) => {
+                    let _ = self
+                        .set_job_terminal(job_id, JobStatus::Cancelled, None, None)
+                        .await;
+                    self.emit_progress(
+                        job_id,
+                        chapter_id,
+                        step.as_str(),
+                        item_key,
+                        JobStatus::Cancelled,
+                        0,
+                        None,
+                        true,
+                    );
+                    break Err(JobError::Cancelled);
+                }
+                Err(JobError::Retryable {
+                    message,
+                    retry_after_secs,
+                }) if attempt < self.retry_policy.max_attempts => {
+                    let delay = self
+                        .retry_policy
+                        .delay_for_attempt(attempt, retry_after_secs);
+                    let clean_msg = redact_secrets(&message);
+                    tracing::warn!(
+                        job_id,
+                        attempt,
+                        delay_ms = delay.as_millis() as u64,
+                        "Retryable job error: {clean_msg}"
+                    );
+                    tokio::select! {
+                        _ = token.cancelled() => {
+                            let _ = self.set_job_terminal(job_id, JobStatus::Cancelled, None, None).await;
+                            break Err(JobError::Cancelled);
+                        }
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+                Err(err) => {
+                    let clean_msg = redact_secrets(&err.to_string());
+                    let _ = self
+                        .set_job_terminal(job_id, JobStatus::Failed, None, Some(&clean_msg))
+                        .await;
+                    self.emit_progress(
+                        job_id,
+                        chapter_id,
+                        step.as_str(),
+                        item_key,
+                        JobStatus::Failed,
+                        0,
+                        Some(clean_msg.clone()),
+                        true,
+                    );
+                    break Err(JobError::Permanent(clean_msg));
+                }
+            }
+        };
+
+        drop(permit);
+        self.cleanup_token(job_id);
+        final_result
+    }
+
+    async fn set_job_terminal(
+        &self,
+        job_id: &str,
+        status: JobStatus,
+        output_ref: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE jobs SET status = ?, output_ref = COALESCE(?, output_ref), error = ?, finished_at = datetime('now') WHERE id = ?",
+        )
+        .bind(status.as_str())
+        .bind(output_ref)
+        .bind(error)
+        .bind(job_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    fn cleanup_token(&self, job_id: &str) {
+        self.tokens.lock().unwrap().remove(job_id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_progress(
+        &self,
+        job_id: &str,
+        chapter_id: &str,
+        step: &str,
+        item_key: &str,
+        status: JobStatus,
+        pct: u8,
+        message: Option<String>,
+        force: bool,
+    ) {
+        let allow = self.throttler.lock().unwrap().should_emit(job_id, force);
+        if allow {
+            let _ = self.events_tx.send(JobProgressEvent::Updated {
+                job_id: job_id.to_string(),
+                chapter_id: chapter_id.to_string(),
+                step: step.to_string(),
+                item_key: item_key.to_string(),
+                status,
+                pct,
+                message,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_job_transitions() {
+        assert!(can_transition(JobStatus::Queued, JobStatus::Running));
+        assert!(can_transition(JobStatus::Running, JobStatus::Succeeded));
+        assert!(can_transition(JobStatus::Succeeded, JobStatus::Stale));
+        assert!(can_transition(JobStatus::Stale, JobStatus::Queued));
+        assert!(!can_transition(JobStatus::Queued, JobStatus::Succeeded));
+    }
+
+    #[test]
+    fn retry_policy_respects_retry_after_and_exponential_backoff() {
+        let p = RetryPolicy::default();
+        assert_eq!(p.delay_for_attempt(1, Some(7)), Duration::from_secs(7));
+        let d1 = p.delay_for_attempt(1, None);
+        let d2 = p.delay_for_attempt(2, None);
+        assert!(d2 > d1);
+    }
+
+    #[test]
+    fn progress_throttler_blocks_burst_unless_forced() {
+        let mut t = ProgressThrottler::default();
+        assert!(t.should_emit("j1", false));
+        assert!(!t.should_emit("j1", false));
+        assert!(t.should_emit("j1", true));
+    }
+}

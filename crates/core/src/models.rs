@@ -1,0 +1,348 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingDirection {
+    /// Manga (right to left)
+    Rtl,
+    /// Western comic / manhua (left to right)
+    Ltr,
+    /// Vertical scrolling webtoon
+    Vertical,
+}
+
+impl ReadingDirection {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReadingDirection::Rtl => "rtl",
+            ReadingDirection::Ltr => "ltr",
+            ReadingDirection::Vertical => "vertical",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "ltr" => ReadingDirection::Ltr,
+            "vertical" => ReadingDirection::Vertical,
+            _ => ReadingDirection::Rtl,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineStep {
+    Import = 1,
+    PanelSplit = 2,
+    TextDetectOcr = 3,
+    Inpaint = 4,
+    VisionScene = 5,
+    Translate = 6,
+    Script = 7,
+    Tts = 8,
+    TimelineRender = 9,
+    PublishYoutube = 10,
+}
+
+impl PipelineStep {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PipelineStep::Import => "import",
+            PipelineStep::PanelSplit => "panel_split",
+            PipelineStep::TextDetectOcr => "text_detect_ocr",
+            PipelineStep::Inpaint => "inpaint",
+            PipelineStep::VisionScene => "vision_scene",
+            PipelineStep::Translate => "translate",
+            PipelineStep::Script => "script",
+            PipelineStep::Tts => "tts",
+            PipelineStep::TimelineRender => "timeline_render",
+            PipelineStep::PublishYoutube => "publish_youtube",
+        }
+    }
+
+    pub fn downstream_steps(&self) -> &'static [PipelineStep] {
+        use PipelineStep::*;
+        match self {
+            Import => &[PanelSplit, TextDetectOcr, Inpaint, VisionScene, Translate, Script, Tts, TimelineRender, PublishYoutube],
+            PanelSplit => &[TextDetectOcr, Inpaint, VisionScene, Translate, Script, Tts, TimelineRender, PublishYoutube],
+            TextDetectOcr => &[Inpaint, VisionScene, Translate, Script, Tts, TimelineRender, PublishYoutube],
+            Inpaint => &[TimelineRender, PublishYoutube],
+            VisionScene => &[Translate, Script, Tts, TimelineRender, PublishYoutube],
+            Translate => &[Script, Tts, TimelineRender, PublishYoutube],
+            Script => &[Tts, TimelineRender, PublishYoutube],
+            Tts => &[TimelineRender, PublishYoutube],
+            TimelineRender => &[PublishYoutube],
+            PublishYoutube => &[],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Stale,
+}
+
+impl JobStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            JobStatus::Queued => "queued",
+            JobStatus::Running => "running",
+            JobStatus::Succeeded => "succeeded",
+            JobStatus::Failed => "failed",
+            JobStatus::Cancelled => "cancelled",
+            JobStatus::Stale => "stale",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "running" => JobStatus::Running,
+            "succeeded" => JobStatus::Succeeded,
+            "failed" => JobStatus::Failed,
+            "cancelled" => JobStatus::Cancelled,
+            "stale" => JobStatus::Stale,
+            _ => JobStatus::Queued,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderId {
+    OpenAi,
+    Anthropic,
+    Gemini,
+}
+
+impl ProviderId {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProviderId::OpenAi => "openai",
+            ProviderId::Anthropic => "anthropic",
+            ProviderId::Gemini => "gemini",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Series {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub source_lang: String,
+    pub reading_dir: ReadingDirection,
+    pub style_prompt: String,
+    pub glossary_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Chapter {
+    pub id: String,
+    pub series_id: String,
+    pub number: String,
+    pub title: String,
+    pub status: String,
+    pub summary: String,
+    pub page_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Page {
+    pub id: String,
+    pub chapter_id: String,
+    pub idx: i64,
+    /// Relative path inside workspace root (e.g. `series/slug/chapters/001/pages/0001.png`)
+    pub file: String,
+    /// Absolute path resolved against workspace root for Tauri asset protocol display
+    pub abs_path: String,
+    pub hash: String,
+    pub width: i64,
+    pub height: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportChapterResult {
+    pub chapter: Chapter,
+    pub imported_count: usize,
+    pub skipped_duplicates: usize,
+    pub pages: Vec<Page>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobRecord {
+    pub id: String,
+    pub chapter_id: String,
+    pub step: String,
+    pub item_key: String,
+    pub status: JobStatus,
+    pub attempts: i64,
+    pub input_hash: String,
+    pub output_ref: Option<String>,
+    pub error: Option<String>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "event", content = "data")]
+pub enum JobProgressEvent {
+    #[serde(rename_all = "camelCase")]
+    Updated {
+        job_id: String,
+        chapter_id: String,
+        step: String,
+        item_key: String,
+        status: JobStatus,
+        pct: u8,
+        message: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    BudgetExceeded {
+        scope: String,
+        spent_usd: f64,
+        limit_usd: f64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskProfile {
+    pub provider: ProviderId,
+    pub model: String,
+    pub temperature: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetConfig {
+    pub daily_limit_usd: f64,
+    pub chapter_limit_usd: f64,
+    pub pause_on_exceed: bool,
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self {
+            daily_limit_usd: 5.0,
+            chapter_limit_usd: 1.5,
+            pause_on_exceed: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub workspace_root: Option<String>,
+    pub api_concurrency: usize,
+    pub budgets: BudgetConfig,
+    /// Keys: `vision_scene`, `translate`, `script`, `metadata`, `tts`
+    pub task_profiles: HashMap<String, TaskProfile>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        let mut profiles = HashMap::new();
+        profiles.insert(
+            "vision_scene".into(),
+            TaskProfile {
+                provider: ProviderId::Gemini,
+                model: String::new(),
+                temperature: 0.2,
+            },
+        );
+        profiles.insert(
+            "translate".into(),
+            TaskProfile {
+                provider: ProviderId::Gemini,
+                model: String::new(),
+                temperature: 0.2,
+            },
+        );
+        profiles.insert(
+            "script".into(),
+            TaskProfile {
+                provider: ProviderId::Anthropic,
+                model: String::new(),
+                temperature: 0.6,
+            },
+        );
+        profiles.insert(
+            "metadata".into(),
+            TaskProfile {
+                provider: ProviderId::OpenAi,
+                model: String::new(),
+                temperature: 0.4,
+            },
+        );
+        profiles.insert(
+            "tts".into(),
+            TaskProfile {
+                provider: ProviderId::OpenAi,
+                model: String::new(),
+                temperature: 0.0,
+            },
+        );
+        Self {
+            workspace_root: None,
+            api_concurrency: 3,
+            budgets: BudgetConfig::default(),
+            task_profiles: profiles,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderCheckResult {
+    pub provider: ProviderId,
+    pub ok: bool,
+    pub models: Vec<String>,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerRequest {
+    pub id: String,
+    pub method: String,
+    pub params: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum WorkerEvent {
+    Ready {
+        device: String,
+        vram_free_mb: Option<u64>,
+        worker_version: String,
+    },
+    Progress {
+        id: String,
+        pct: u8,
+        #[serde(default)]
+        message: Option<String>,
+    },
+    Result {
+        id: String,
+        ok: bool,
+        #[serde(default)]
+        data: serde_json::Value,
+        #[serde(default)]
+        vram_peak_mb: Option<u64>,
+    },
+    Error {
+        id: Option<String>,
+        code: String,
+        retryable: bool,
+        msg: String,
+    },
+}

@@ -1,0 +1,138 @@
+use crate::models::ProviderId;
+use anyhow::Result;
+use keyring::Entry;
+use serde::{Deserialize, Serialize};
+
+const SERVICE_NAME: &str = "com.comicvideo.studio";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyStatus {
+    pub provider: ProviderId,
+    pub configured: bool,
+    pub last4: Option<String>,
+}
+
+fn entry_for(account: &str) -> Result<Entry> {
+    Ok(Entry::new(SERVICE_NAME, account)?)
+}
+
+/// Stores an API key in Windows Credential Manager (one-way from UI -> Rust).
+pub fn set_provider_api_key(provider: ProviderId, api_key: &str) -> Result<()> {
+    let account = format!("api_key:{}", provider.as_str());
+    let entry = entry_for(&account)?;
+    entry.set_password(api_key.trim())?;
+    Ok(())
+}
+
+pub fn delete_provider_api_key(provider: ProviderId) -> Result<()> {
+    let account = format!("api_key:{}", provider.as_str());
+    let entry = entry_for(&account)?;
+    let _ = entry.delete_credential();
+    Ok(())
+}
+
+/// Reads the raw API key for internal Rust HTTP requests only (never return to UI).
+pub fn get_provider_api_key(provider: ProviderId) -> Result<Option<String>> {
+    let account = format!("api_key:{}", provider.as_str());
+    let entry = entry_for(&account)?;
+    match entry.get_password() {
+        Ok(secret) if !secret.is_empty() => Ok(Some(secret)),
+        Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Safe metadata returned to the frontend (masked to last 4 chars only).
+pub fn get_provider_key_status(provider: ProviderId) -> Result<KeyStatus> {
+    let secret = get_provider_api_key(provider)?;
+    let last4 = secret.as_ref().map(|s| {
+        let chars: Vec<char> = s.chars().collect();
+        let start = chars.len().saturating_sub(4);
+        chars[start..].iter().collect()
+    });
+    Ok(KeyStatus {
+        provider,
+        configured: secret.is_some(),
+        last4,
+    })
+}
+
+/// Redacts sensitive headers and API key-like tokens before writing logs or error bundles.
+pub fn redact_secrets(input: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    for line in input.split_inclusive('\n') {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("authorization:")
+            || lower.contains("x-api-key:")
+            || lower.contains("x-goog-api-key:")
+        {
+            if let Some((prefix, _)) = line.split_once(':') {
+                result.push_str(prefix);
+                result.push_str(": [REDACTED]");
+                if line.ends_with('\n') {
+                    result.push('\n');
+                }
+                continue;
+            }
+        }
+        result.push_str(&redact_inline_tokens(line));
+    }
+    result
+}
+
+fn redact_inline_tokens(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        let rest = &line[idx..];
+        let is_secret_prefix = rest.starts_with("sk-")
+            || rest.starts_with("AIza")
+            || rest.starts_with("Bearer ");
+
+        if is_secret_prefix {
+            if rest.starts_with("Bearer ") {
+                out.push_str("Bearer [REDACTED]");
+                // Advance past "Bearer " + token chars
+                for _ in 0..6 {
+                    chars.next();
+                }
+                while let Some(&(_, c)) = chars.peek() {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                out.push_str("[REDACTED_KEY]");
+                while let Some(&(_, c)) = chars.peek() {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_headers_and_key_prefixes() {
+        let sample = "Authorization: Bearer sk-ant-api03-1234567890\nx-api-key: secret\nurl?key=AIzaSyAbCdEf123456&ok=1";
+        let cleaned = redact_secrets(sample);
+        assert!(!cleaned.contains("sk-ant"));
+        assert!(!cleaned.contains("secret"));
+        assert!(!cleaned.contains("AIzaSy"));
+        assert!(cleaned.contains("Authorization: [REDACTED]"));
+        assert!(cleaned.contains("x-api-key: [REDACTED]"));
+        assert!(cleaned.contains("[REDACTED_KEY]"));
+    }
+}
