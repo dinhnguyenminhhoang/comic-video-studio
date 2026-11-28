@@ -10,8 +10,8 @@ use crate::db::{
 };
 use crate::job::{JobEngine, JobError, ResourceKind};
 use crate::models::{
-    ChapterMetadataSuggestion, PipelineStep, SceneDialogue, ScenePanelSummary, ScriptSegmentRecord,
-    TaskProfile, TextRegionRecord,
+    ChapterMetadataSuggestion, FilterPanelsResult, FilteredPanelReason, PipelineStep,
+    SceneDialogue, ScenePanelSummary, ScriptSegmentRecord, TaskProfile, TextRegionRecord,
 };
 use crate::settings::load_settings;
 use crate::workspace::{sha256_hex, write_atomic, Workspace};
@@ -902,3 +902,208 @@ pub async fn generate_chapter_metadata(
 
 #[allow(dead_code)]
 fn _keep_scene_dialogue_used(_d: &SceneDialogue) {}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct PanelFilterItem {
+    panel_id: String,
+    is_story: bool,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct PanelFilterOutput {
+    decisions: Vec<PanelFilterItem>,
+}
+
+/// Uses AI Vision (1 cheap call inspecting the first 3 & last 3 unlocked panels of a chapter)
+/// to detect and remove non-story promo banners, scanlation credit cards, Discord ads, etc.
+pub async fn filter_non_story_panels_chapter(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+) -> Result<FilterPanelsResult> {
+    let settings = load_settings(pool).await?;
+    engine.check_api_budget(chapter_id, &settings.budgets).await?;
+    let profile = require_profile(&settings.task_profiles, "vision_scene")?;
+    let base_url = settings
+        .provider_base_urls
+        .get(&profile.provider)
+        .map(String::as_str);
+    let provider = HttpLlmProvider::from_keyring_with_base(profile.provider, base_url)?;
+
+    let pages = list_pages(pool, chapter_id, ws.root()).await?;
+    let page_map: HashMap<String, _> = pages.iter().map(|p| (p.id.clone(), p)).collect();
+    let panels = list_chapter_panels(pool, chapter_id).await?;
+    if panels.is_empty() {
+        return Err(anyhow!(
+            "Chưa có khung nào. Hãy bấm 'Tách cả chương' ở Bước 2 trước khi lọc."
+        ));
+    }
+
+    // Check first 3 + last 3 panels (where intro/outro credit banners live), or all if <= 6
+    let mut candidate_indices: Vec<usize> = Vec::new();
+    if panels.len() <= 6 {
+        candidate_indices.extend(0..panels.len());
+    } else {
+        candidate_indices.extend(0..3);
+        candidate_indices.extend((panels.len() - 3)..panels.len());
+    }
+
+    let temp_dir = ws.cache_dir().join("panel_filter");
+    std::fs::create_dir_all(&temp_dir)?;
+
+    let mut parts = vec![ContentPart {
+        text: Some(
+            "Inspect each comic panel image below. Classify whether it is actual comic story content (`is_story: true`) or a non-story promo/credit/advertisement/Discord recruitment/website banner (`is_story: false`). Title art that is part of the chapter artwork itself counts as `is_story: true`. Return strictly valid JSON `{ \"decisions\": [{ \"panel_id\": \"...\", \"is_story\": true/false, \"reason\": \"...\" }] }`."
+                .into(),
+        ),
+        image_path: None,
+    }];
+
+    let mut checked_panels = Vec::new();
+    for idx in candidate_indices {
+        let p = &panels[idx];
+        if p.locked {
+            continue;
+        }
+        let Some(page) = page_map.get(&p.page_id) else {
+            continue;
+        };
+        let b64 = prepare_image_jpeg_base64(&PathBuf::from(&page.abs_path), Some(&p.bbox))?;
+        let crop_path = temp_dir.join(format!("{}.jpg", p.id));
+        std::fs::write(
+            &crop_path,
+            base64::engine::general_purpose::STANDARD.decode(&b64)?,
+        )?;
+        parts.push(ContentPart {
+            text: Some(format!("Panel ID: {} (position #{}/{})", p.id, idx + 1, panels.len())),
+            image_path: None,
+        });
+        parts.push(ContentPart {
+            text: None,
+            image_path: Some(crop_path),
+        });
+        checked_panels.push(p.id.clone());
+    }
+
+    if checked_panels.is_empty() {
+        return Ok(FilterPanelsResult {
+            checked_count: 0,
+            removed_count: 0,
+            removed: vec![],
+        });
+    }
+
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "decisions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "panel_id": { "type": "string" },
+                        "is_story": { "type": "boolean" },
+                        "reason": { "type": "string" }
+                    },
+                    "required": ["panel_id", "is_story", "reason"]
+                }
+            }
+        },
+        "required": ["decisions"]
+    });
+
+    let job_id = engine
+        .enqueue_job(
+            chapter_id,
+            PipelineStep::PanelSplit,
+            "ai_filter_non_story",
+            &sha256_hex(checked_panels.join(",").as_bytes()),
+        )
+        .await?;
+
+    let req = UnifiedRequest {
+        model: profile.model.clone(),
+        system: "You are a comic panel quality filter. Detect non-story credit banners, website promos, and recruitment ads accurately.".into(),
+        messages: vec![ChatMessage {
+            role: "user".into(),
+            parts,
+        }],
+        json_schema: Some(schema),
+        temperature: Some(0.1),
+        max_tokens: Some(1024),
+    };
+
+    let pool_clone = pool.clone();
+    let model_name = profile.model.clone();
+    let jid = job_id.clone();
+
+    let out_str = engine
+        .execute_job(
+            &job_id,
+            chapter_id,
+            PipelineStep::PanelSplit,
+            "ai_filter_non_story",
+            ResourceKind::Api,
+            move |_token| {
+                let provider = provider.clone();
+                let req = req.clone();
+                let pool = pool_clone.clone();
+                let model_name = model_name.clone();
+                let jid = jid.clone();
+                async move {
+                    let t0 = Instant::now();
+                    let (parsed, resp) =
+                        generate_validated_json::<PanelFilterOutput>(&provider, req)
+                            .await
+                            .map_err(classify_llm_error)?;
+                    let cost = estimate_cost_usd(profile.provider, &model_name, &resp.usage);
+                    let _ = record_api_call(
+                        &pool,
+                        Some(&jid),
+                        profile.provider,
+                        &model_name,
+                        "panel_filter.v1",
+                        resp.usage.input_tokens,
+                        resp.usage.output_tokens,
+                        cost,
+                        t0.elapsed().as_millis() as u64,
+                    )
+                    .await;
+                    serde_json::to_string(&parsed)
+                        .map_err(|e| JobError::Permanent(e.to_string()))
+                }
+            },
+        )
+        .await
+        .map_err(|e| anyhow!(e.to_string()))?;
+
+    let out: PanelFilterOutput = serde_json::from_str(&out_str)?;
+    let mut removed = Vec::new();
+    for dec in out.decisions {
+        if !dec.is_story && checked_panels.iter().any(|id| id == &dec.panel_id) {
+            sqlx::query("DELETE FROM panels WHERE id = ? AND locked = 0")
+                .bind(&dec.panel_id)
+                .execute(pool)
+                .await?;
+            removed.push(FilteredPanelReason {
+                panel_id: dec.panel_id,
+                reason: dec.reason,
+            });
+        }
+    }
+
+    if !removed.is_empty() {
+        let _ = engine
+            .mark_downstream_stale(chapter_id, PipelineStep::PanelSplit)
+            .await;
+    }
+
+    Ok(FilterPanelsResult {
+        checked_count: checked_panels.len(),
+        removed_count: removed.len(),
+        removed,
+    })
+}

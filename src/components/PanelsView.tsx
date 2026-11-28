@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
+  Filter,
   Loader2,
   Lock,
   Save,
@@ -93,6 +94,31 @@ export function PanelsView() {
       setNotice(`Đã tách xong ${total} khung trên toàn bộ ${pages.length} trang.`);
     } catch (err) {
       setNotice(`Lỗi tách khung cả chương: ${String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleFilterNonStory = async () => {
+    if (!isTauriRuntime() || !selectedChapterId) return;
+    setBusy(true);
+    setNotice("AI Vision đang kiểm tra các khung đầu & cuối để lọc banner/quảng cáo...");
+    try {
+      const res = await tauriApi.filterNonStoryPanels(selectedChapterId);
+      if (currentPage) {
+        const refreshed = await tauriApi.listPagePanels(currentPage.id);
+        setPanels(refreshed);
+      }
+      if (res.removed_count > 0) {
+        const reasons = res.removed.map((r) => r.reason).join("; ");
+        setNotice(
+          `AI đã kiểm tra ${res.checked_count} khung và tự động cắt bỏ ${res.removed_count} khung quảng cáo/credit (${reasons}).`
+        );
+      } else {
+        setNotice(`AI đã kiểm tra ${res.checked_count} khung — không phát hiện banner quảng cáo nào.`);
+      }
+    } catch (err) {
+      setNotice(`Lỗi AI lọc khung: ${String(err)}`);
     } finally {
       setBusy(false);
     }
@@ -251,6 +277,15 @@ export function PanelsView() {
             className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
           >
             Tách cả chương
+          </button>
+          <button
+            type="button"
+            onClick={handleFilterNonStory}
+            disabled={busy}
+            className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+          >
+            <Filter className="h-3.5 w-3.5" />
+            AI lọc quảng cáo/credit
           </button>
           <button
             type="button"

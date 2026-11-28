@@ -88,9 +88,9 @@ def _detect_webtoon_strips(img: np.ndarray) -> list[tuple[int, int, int, int]]:
     else:
         cuts[-1] = h
 
-    # Fallback: if a resulting strip is still very tall (> 2.2 * width), slice evenly
+    # Fallback: if a resulting strip is still very tall (> 1.65 * width), slice evenly
     final_boxes: list[tuple[int, int, int, int]] = []
-    max_strip_h = int(w * 2.2)
+    max_strip_h = int(w * 1.65)
     for y0, y1 in zip(cuts[:-1], cuts[1:]):
         seg_h = y1 - y0
         if seg_h <= 0:
@@ -171,7 +171,9 @@ def split_panels(image_path: Path, reading_dir: str = "rtl") -> list[dict]:
     if img is None:
         raise FileNotFoundError(f"Could not read image: {image_path}")
 
-    if reading_dir == "vertical":
+    h, w = img.shape[:2]
+    # Auto-use webtoon strip cutting for very tall vertical manhua/webtoon strips
+    if reading_dir == "vertical" or (w > 0 and h > w * 2.2):
         boxes = _detect_webtoon_strips(img)
     else:
         boxes = _detect_manga_panels(img, reading_dir)

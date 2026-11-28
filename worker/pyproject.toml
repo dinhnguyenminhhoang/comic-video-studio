@@ -12,6 +12,7 @@ dependencies = [
     "numpy>=1.26.0,<2.3",
     "opencv-python-headless>=4.10.0",
     "onnxruntime>=1.20.0",
+    "edge-tts>=7.0.0",
 ]
 
 [project.optional-dependencies]

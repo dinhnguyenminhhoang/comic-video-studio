@@ -5,6 +5,7 @@ import {
   Cpu,
   FileText,
   Film,
+  ImagePlus,
   Loader2,
   Music,
   RefreshCw,
@@ -16,6 +17,7 @@ import {
   tauriApi,
   toAssetUrl,
   type FfmpegCapabilities,
+  type LogoPosition,
   type MotionPreset,
   type RenderResult,
   type TimelineDocument,
@@ -23,11 +25,12 @@ import {
 import { useAppStore } from "../store/useAppStore";
 
 const MOTION_OPTIONS: Array<{ value: MotionPreset; label: string }> = [
+  { value: "scroll_down", label: "Cuộn dọc đọc truyện (Manhua/Webtoon)" },
   { value: "zoom_in", label: "Zoom In chậm" },
   { value: "zoom_out", label: "Zoom Out chậm" },
   { value: "pan_right", label: "Pan trái → phải" },
   { value: "pan_left", label: "Pan phải → trái" },
-  { value: "pan_down", label: "Pan trên → dưới (Webtoon)" },
+  { value: "pan_down", label: "Pan trên → dưới" },
   { value: "static", label: "Tĩnh" },
 ];
 
@@ -109,6 +112,18 @@ export function TimelineView() {
     });
     if (typeof selected === "string") {
       setTimeline({ ...timeline, bgm_path: selected });
+    }
+  };
+
+  const handlePickLogo = async () => {
+    if (!isTauriRuntime() || !timeline) return;
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      filters: [{ name: "Logo PNG", extensions: ["png", "webp", "jpg", "jpeg"] }],
+    });
+    if (typeof selected === "string") {
+      setTimeline({ ...timeline, logo_path: selected });
     }
   };
 
@@ -300,6 +315,69 @@ export function TimelineView() {
                   />
                   Gắn cứng phụ đề (burn-in SRT vào video)
                 </label>
+
+                <div className="border-t border-zinc-800 pt-3 space-y-2.5">
+                  <div className="font-semibold text-zinc-200">Logo kênh (Watermark)</div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handlePickLogo}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800"
+                    >
+                      <ImagePlus className="h-3.5 w-3.5" />
+                      Chọn logo PNG
+                    </button>
+                    {timeline.logo_path && (
+                      <button
+                        type="button"
+                        onClick={() => setTimeline({ ...timeline, logo_path: null })}
+                        className="rounded px-2 py-1 text-[11px] text-zinc-400 hover:bg-zinc-800 hover:text-red-300"
+                      >
+                        Bỏ logo
+                      </button>
+                    )}
+                    <span className="truncate font-mono text-[11px] text-zinc-400">
+                      {timeline.logo_path ?? "Chưa chọn logo"}
+                    </span>
+                  </div>
+
+                  {timeline.logo_path && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <select
+                        value={timeline.logo_position ?? "top_right"}
+                        onChange={(e) =>
+                          setTimeline({
+                            ...timeline,
+                            logo_position: e.target.value as LogoPosition,
+                          })
+                        }
+                        className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-zinc-100"
+                      >
+                        <option value="top_right">Góc trên-phải</option>
+                        <option value="top_left">Góc trên-trái</option>
+                        <option value="bottom_right">Góc dưới-phải</option>
+                        <option value="bottom_left">Góc dưới-trái</option>
+                      </select>
+                      <label className="flex items-center gap-1.5 text-zinc-300">
+                        <span>Mờ {Math.round((timeline.logo_opacity ?? 0.85) * 100)}%</span>
+                        <input
+                          type="range"
+                          min={0.2}
+                          max={1.0}
+                          step={0.05}
+                          value={timeline.logo_opacity ?? 0.85}
+                          onChange={(e) =>
+                            setTimeline({
+                              ...timeline,
+                              logo_opacity: Number(e.target.value),
+                            })
+                          }
+                          className="w-20 accent-indigo-500"
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           )}

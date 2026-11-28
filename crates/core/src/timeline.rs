@@ -4,7 +4,7 @@ use crate::db::{
 };
 use crate::image_ops::page_artifact_paths;
 use crate::models::{
-    MotionPreset, Page, PanelRecord, TimelineClip, TimelineDocument, TimelineSegment,
+    MotionPreset, Page, PanelBbox, PanelRecord, TimelineClip, TimelineDocument, TimelineSegment,
 };
 use crate::workspace::{write_atomic, Workspace};
 use anyhow::{anyhow, Result};
@@ -12,12 +12,21 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_PAUSE_MS: u64 = 300;
-const MOTION_CYCLE: [MotionPreset; 4] = [
+const LANDSCAPE_MOTION_CYCLE: [MotionPreset; 4] = [
     MotionPreset::ZoomIn,
     MotionPreset::PanRight,
     MotionPreset::ZoomOut,
     MotionPreset::PanLeft,
 ];
+
+fn pick_motion_for_aspect(w: i64, h: i64, fallback_idx: usize) -> MotionPreset {
+    // Tall panels or vertical manhua/webtoon strips should scroll smoothly top-to-bottom
+    if w > 0 && (h as f64 / w as f64) >= 0.92 {
+        MotionPreset::ScrollDown
+    } else {
+        LANDSCAPE_MOTION_CYCLE[fallback_idx % LANDSCAPE_MOTION_CYCLE.len()]
+    }
+}
 
 pub async fn chapter_render_dir(
     pool: &SqlitePool,
@@ -35,6 +44,9 @@ pub async fn chapter_render_dir(
 }
 
 /// Builds a fresh timeline from `script_segments`, `panels`, and `clean/` (or `pages/`) images.
+/// - Tall panels / webtoon strips automatically default to `ScrollDown` (smooth vertical reading scroll).
+/// - If a segment's `panel_ids` are missing or unmapped, slices all chapter panels/pages proportionally
+///   in reading order across segments so the visual flow matches narration from start to finish.
 pub async fn build_chapter_timeline(
     pool: &SqlitePool,
     ws: &Workspace,
@@ -63,23 +75,67 @@ pub async fn build_chapter_timeline(
         }
     };
 
+    // Build unified ordered visual units (panels if split, otherwise whole pages)
+    struct VisualUnit {
+        id: String,
+        image_abs_path: String,
+        bbox: Option<PanelBbox>,
+        w: i64,
+        h: i64,
+    }
+
+    let all_units: Vec<VisualUnit> = if !panels.is_empty() {
+        panels
+            .iter()
+            .filter_map(|p| {
+                let page = page_map.get(&p.page_id)?;
+                Some(VisualUnit {
+                    id: p.id.clone(),
+                    image_abs_path: best_image_for_page(page),
+                    bbox: Some(p.bbox.clone()),
+                    w: p.bbox.w as i64,
+                    h: p.bbox.h as i64,
+                })
+            })
+            .collect()
+    } else {
+        pages
+            .iter()
+            .map(|pg| VisualUnit {
+                id: pg.id.clone(),
+                image_abs_path: best_image_for_page(pg),
+                bbox: None,
+                w: pg.width,
+                h: pg.height,
+            })
+            .collect()
+    };
+
+    // Precompute segment spoken durations so proportional unit slicing matches narration length
+    let seg_durations: Vec<u64> = segments
+        .iter()
+        .map(|seg| {
+            seg.duration_ms
+                .map(|d| d.max(600) as u64)
+                .unwrap_or_else(|| {
+                    let words = seg.text.split_whitespace().count().max(1);
+                    ((words as f64 / 2.6) * 1000.0).round() as u64
+                })
+        })
+        .collect();
+    let total_chapter_ms: u64 = seg_durations.iter().sum::<u64>().max(1);
+
     let mut tl_segments = Vec::with_capacity(segments.len());
+    let mut cumulative_ms: u64 = 0;
+
     for (seg_pos, seg) in segments.iter().enumerate() {
         let audio_abs = seg
             .audio_file
             .as_ref()
             .map(|rel| ws.root().join(rel).display().to_string());
-        let duration_ms = seg
-            .duration_ms
-            .map(|d| d.max(600) as u64)
-            .unwrap_or_else(|| {
-                let words = seg.text.split_whitespace().count().max(1);
-                ((words as f64 / 2.6) * 1000.0).round() as u64
-            });
+        let duration_ms = seg_durations[seg_pos];
         let total_seg_ms = duration_ms + DEFAULT_PAUSE_MS;
-        let seg_motion = MOTION_CYCLE[seg_pos % MOTION_CYCLE.len()];
 
-        // Resolve attached panels; if none attached, round-robin pages/panels across segments
         let mut clips = Vec::new();
         let attached: Vec<&PanelRecord> = seg
             .panel_ids
@@ -101,35 +157,50 @@ pub async fn build_chapter_timeline(
                         image_abs_path: best_image_for_page(page),
                         bbox: Some(p.bbox.clone()),
                         duration_ms: clip_dur,
-                        motion: MOTION_CYCLE[(seg_pos + ci) % MOTION_CYCLE.len()],
+                        motion: pick_motion_for_aspect(
+                            p.bbox.w as i64,
+                            p.bbox.h as i64,
+                            seg_pos + ci,
+                        ),
                     });
                 }
             }
         }
 
-        if clips.is_empty() {
-            if !panels.is_empty() {
-                let fallback_panel = &panels[seg_pos % panels.len()];
-                if let Some(page) = page_map.get(&fallback_panel.page_id) {
-                    clips.push(TimelineClip {
-                        panel_id: fallback_panel.id.clone(),
-                        image_abs_path: best_image_for_page(page),
-                        bbox: Some(fallback_panel.bbox.clone()),
-                        duration_ms: total_seg_ms,
-                        motion: seg_motion,
-                    });
-                }
-            } else {
-                let fallback_page = &pages[seg_pos % pages.len()];
+        // Proportional slice across `all_units` in reading order when no explicit panel UUIDs matched
+        if clips.is_empty() && !all_units.is_empty() {
+            let n = all_units.len();
+            let start_frac = cumulative_ms as f64 / total_chapter_ms as f64;
+            let end_frac = (cumulative_ms + duration_ms) as f64 / total_chapter_ms as f64;
+            let start_idx = ((start_frac * n as f64).floor() as usize).min(n - 1);
+            let end_idx = ((end_frac * n as f64).ceil() as usize).clamp(start_idx + 1, n);
+            let slice = &all_units[start_idx..end_idx];
+
+            // Distribute segment time proportionally to each unit's height so scroll speed stays consistent
+            let total_h: f64 = slice.iter().map(|u| (u.h.max(1)) as f64).sum::<f64>().max(1.0);
+            let mut assigned_ms = 0u64;
+            for (ci, unit) in slice.iter().enumerate() {
+                let clip_dur = if ci == slice.len() - 1 {
+                    total_seg_ms.saturating_sub(assigned_ms).max(500)
+                } else {
+                    ((total_seg_ms as f64 * (unit.h.max(1) as f64 / total_h)).round() as u64)
+                        .max(500)
+                };
+                assigned_ms += clip_dur;
                 clips.push(TimelineClip {
-                    panel_id: fallback_page.id.clone(),
-                    image_abs_path: best_image_for_page(fallback_page),
-                    bbox: None,
-                    duration_ms: total_seg_ms,
-                    motion: seg_motion,
+                    panel_id: unit.id.clone(),
+                    image_abs_path: unit.image_abs_path.clone(),
+                    bbox: unit.bbox.clone(),
+                    duration_ms: clip_dur,
+                    motion: pick_motion_for_aspect(unit.w, unit.h, seg_pos + ci),
                 });
             }
         }
+
+        let seg_motion = clips
+            .first()
+            .map(|c| c.motion)
+            .unwrap_or(MotionPreset::ScrollDown);
 
         tl_segments.push(TimelineSegment {
             segment_id: seg.id.clone(),
@@ -141,6 +212,8 @@ pub async fn build_chapter_timeline(
             motion: seg_motion,
             clips,
         });
+
+        cumulative_ms += duration_ms;
     }
 
     let doc = TimelineDocument {
@@ -151,6 +224,9 @@ pub async fn build_chapter_timeline(
         bgm_path: None,
         bgm_volume: 0.12,
         burn_subtitles: true,
+        logo_path: None,
+        logo_position: crate::models::LogoPosition::TopRight,
+        logo_opacity: 0.85,
         segments: tl_segments,
     };
 
@@ -201,7 +277,6 @@ pub fn split_into_subtitle_cues(text: &str, max_chars: usize, max_lines: usize) 
         return vec![];
     }
 
-    // First split by sentence punctuation to respect natural phrasing
     let mut sentences: Vec<String> = Vec::new();
     let mut cur = String::new();
     for ch in cleaned.chars() {
@@ -264,10 +339,7 @@ pub fn build_srt_content(timeline: &TimelineDocument) -> String {
         let seg_speech_ms = seg.duration_ms.max(400);
 
         if !cues.is_empty() {
-            let total_chars: usize = cues
-                .iter()
-                .map(|c| c.chars().count().max(1))
-                .sum();
+            let total_chars: usize = cues.iter().map(|c| c.chars().count().max(1)).sum();
             let mut local_start = cursor_ms;
 
             for (i, cue) in cues.iter().enumerate() {
@@ -325,5 +397,11 @@ mod tests {
                 assert!(line.chars().count() <= 42, "line too long: {line}");
             }
         }
+    }
+
+    #[test]
+    fn picks_scroll_down_for_vertical_panels() {
+        assert_eq!(pick_motion_for_aspect(800, 1400, 0), MotionPreset::ScrollDown);
+        assert_ne!(pick_motion_for_aspect(1600, 900, 0), MotionPreset::ScrollDown);
     }
 }

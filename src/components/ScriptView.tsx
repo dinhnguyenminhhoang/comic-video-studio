@@ -30,9 +30,9 @@ export function ScriptView() {
   const [targetMinutes, setTargetMinutes] = useState(5);
   const [ttsCfg, setTtsCfg] = useState<TtsConfig>({
     backend: "local",
-    model: "tts-1",
-    voice: "alloy",
-    speed: 1.0,
+    model: "gemini-2.5-flash-preview-tts",
+    voice: "vi-VN-NamMinhNeural",
+    speed: 1.15,
   });
   const [rewriteInstructions, setRewriteInstructions] = useState<
     Record<string, string>
@@ -276,28 +276,59 @@ export function ScriptView() {
           </span>
           <select
             value={ttsCfg.backend}
-            onChange={(e) =>
+            onChange={(e) => {
+              const backend = e.target.value as TtsBackend;
               setTtsCfg((prev) => ({
                 ...prev,
-                backend: e.target.value as TtsBackend,
-              }))
-            }
+                backend,
+                voice:
+                  backend === "local"
+                    ? "vi-VN-NamMinhNeural"
+                    : backend === "gemini"
+                      ? "Kore"
+                      : "alloy",
+                model:
+                  backend === "gemini"
+                    ? "gemini-2.5-flash-preview-tts"
+                    : "gpt-4o-mini-tts",
+              }));
+            }}
             className="rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100"
           >
-            <option value="local">Local Worker (VieNeu-TTS / Windows SAPI)</option>
-            <option value="custom">Custom Proxy TTS (oxy.portfolio-platform.store)</option>
+            <option value="local">Miễn phí · Edge Neural / VieNeu-TTS</option>
+            <option value="gemini">Gemini TTS (trực tiếp / Custom Proxy)</option>
+            <option value="custom">Custom Proxy TTS (OpenAI-compatible)</option>
             <option value="open_ai">OpenAI TTS API</option>
-            <option value="gemini">Gemini TTS API</option>
           </select>
 
-          <input
-            value={ttsCfg.voice}
-            onChange={(e) =>
-              setTtsCfg((prev) => ({ ...prev, voice: e.target.value }))
-            }
-            placeholder="Giọng (vd: alloy, Kore, default)"
-            className="w-36 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100"
-          />
+          {ttsCfg.backend === "local" ? (
+            <select
+              value={ttsCfg.voice}
+              onChange={(e) =>
+                setTtsCfg((prev) => ({ ...prev, voice: e.target.value }))
+              }
+              className="rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100"
+            >
+              <option value="vi-VN-NamMinhNeural">
+                NamMinh Neural (Nam review YTB · miễn phí)
+              </option>
+              <option value="vi-VN-HoaiMyNeural">
+                Hoài My Neural (Nữ truyền cảm · miễn phí)
+              </option>
+              <option value="vieneu">
+                VieNeu-TTS Offline (cần cài `pip install vieneu`)
+              </option>
+            </select>
+          ) : (
+            <input
+              value={ttsCfg.voice}
+              onChange={(e) =>
+                setTtsCfg((prev) => ({ ...prev, voice: e.target.value }))
+              }
+              placeholder="Giọng (vd: Kore, Puck, alloy, onyx)"
+              className="w-36 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100"
+            />
+          )}
 
           <label className="flex items-center gap-1.5 text-zinc-300">
             <span>Tốc độ {ttsCfg.speed.toFixed(1)}×</span>

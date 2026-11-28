@@ -105,7 +105,7 @@ export default function App() {
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
-      <aside className="flex w-64 flex-col border-r border-zinc-800 bg-zinc-900/60">
+      <aside className="flex w-64 shrink-0 flex-col border-r border-zinc-800 bg-zinc-900/60">
         <div className="border-b border-zinc-800 px-4 py-4">
           <h1 className="text-base font-semibold tracking-tight text-white">
             Comic Video Studio
@@ -159,7 +159,7 @@ export default function App() {
         </div>
       </aside>
 
-      <main className="flex flex-1 flex-col overflow-hidden">
+      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <header className="flex items-center justify-between border-b border-zinc-800 px-6 py-4">
           <div>
             <div className="flex items-center gap-2">

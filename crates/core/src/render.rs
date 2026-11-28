@@ -1,7 +1,7 @@
 use crate::job::{JobEngine, JobError, ResourceKind};
 use crate::models::{
-    FfmpegCapabilities, JobStatus, MotionPreset, PanelBbox, PipelineStep, RenderResult,
-    TimelineClip, TimelineDocument,
+    FfmpegCapabilities, JobStatus, LogoPosition, MotionPreset, PanelBbox, PipelineStep,
+    RenderResult, TimelineClip, TimelineDocument,
 };
 use crate::process_group::ProcessGroup;
 use crate::timeline::{chapter_render_dir, load_chapter_timeline, write_chapter_srt};
@@ -69,15 +69,29 @@ pub async fn detect_ffmpeg_capabilities() -> FfmpegCapabilities {
     let mut has_nvenc = false;
 
     if let Some(ref ff) = ffmpeg {
+        // Actually probe opening h264_nvenc on a 1-frame dummy input so incompatible
+        // NVIDIA driver / NVENC API versions automatically fall back to libx264.
         if let Ok(out) = Command::new(ff)
-            .args(["-hide_banner", "-encoders"])
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=256x256:d=0.04",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "h264_nvenc",
+                "-f",
+                "null",
+                "-",
+            ])
             .output()
             .await
         {
-            if out.status.success() {
-                let txt = String::from_utf8_lossy(&out.stdout);
-                has_nvenc = txt.contains("h264_nvenc");
-            }
+            has_nvenc = out.status.success();
         }
     }
 
@@ -93,15 +107,8 @@ pub async fn detect_ffmpeg_capabilities() -> FfmpegCapabilities {
     }
 }
 
-/// Composes a single comic panel centered inside a 16:9 canvas over a zoomed, Gaussian-blurred
-/// copy of itself (Plan Section 8: no black bars!).
-fn compose_blurred_frame(
-    image_path: &Path,
-    bbox: Option<&PanelBbox>,
-    out_w: u32,
-    out_h: u32,
-    out_path: &Path,
-) -> Result<()> {
+/// Crops an optional panel bounding box from `image_path`.
+fn load_cropped_source(image_path: &Path, bbox: Option<&PanelBbox>) -> Result<DynamicImage> {
     let mut src = image::open(image_path)
         .with_context(|| format!("Cannot open clip image {}", image_path.display()))?;
 
@@ -115,8 +122,17 @@ fn compose_blurred_frame(
             src = src.crop_imm(x, y, w, h);
         }
     }
+    Ok(src)
+}
 
-    // 1. Blurred background covering full 16:9 frame (computed at 1/4 res for speed)
+/// Composes a single comic panel centered inside a 16:9 canvas over a zoomed, Gaussian-blurred
+/// copy of itself (Plan Section 8: no black bars!).
+fn compose_blurred_frame(
+    src: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+    out_path: &Path,
+) -> Result<()> {
     let bg_small = src
         .resize_to_fill((out_w / 4).max(16), (out_h / 4).max(16), FilterType::Triangle)
         .blur(8.0)
@@ -125,7 +141,6 @@ fn compose_blurred_frame(
         .resize_exact(out_w, out_h, FilterType::Triangle)
         .to_rgba8();
 
-    // 2. Sharp foreground panel fitted inside 92% of target frame
     let max_fg_w = (out_w as f32 * 0.92).round() as u32;
     let max_fg_h = (out_h as f32 * 0.92).round() as u32;
     let fg: DynamicImage = src.resize(max_fg_w, max_fg_h, FilterType::CatmullRom);
@@ -143,14 +158,60 @@ fn compose_blurred_frame(
     Ok(())
 }
 
+/// Prepares a dark blurred 16:9 backdrop AND a crisp readable-width vertical foreground strip
+/// for smooth top-to-bottom comic scrolling (`MotionPreset::ScrollDown`).
+/// Returns `Ok(true)` if the scaled strip is taller than `out_h` (scroll needed), or `Ok(false)`
+/// if it already fits inside `out_h` (caller should use standard framed zoom/pan).
+fn prepare_scroll_assets(
+    src: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+    bg_path: &Path,
+    fg_path: &Path,
+) -> Result<bool> {
+    let (sw, sh) = src.dimensions();
+    if sw == 0 || sh == 0 {
+        return Ok(false);
+    }
+
+    // Readable centered strip width (~68% of 16:9 frame width, e.g., ~1306px on 1080p)
+    let fg_w = (((out_w as f64) * 0.68).round() as u32).max(64) & !1;
+    let raw_fg_h = ((sh as f64) * (fg_w as f64) / (sw as f64)).round() as u32;
+    if raw_fg_h <= out_h + 24 {
+        return Ok(false);
+    }
+    let fg_h = raw_fg_h.min(16_000) & !1;
+
+    if let Some(parent) = bg_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    // 1. Blurred dark backdrop
+    let bg = src
+        .resize_to_fill((out_w / 4).max(16), (out_h / 4).max(16), FilterType::Triangle)
+        .blur(10.0)
+        .brighten(-44)
+        .resize_exact(out_w, out_h, FilterType::Triangle);
+    let tmp_bg = bg_path.with_extension("tmp.jpg");
+    bg.to_rgb8().save(&tmp_bg)?;
+    std::fs::rename(&tmp_bg, bg_path)?;
+
+    // 2. Crisp full-height readable foreground strip
+    let fg = src.resize_exact(fg_w, fg_h, FilterType::CatmullRom);
+    let tmp_fg = fg_path.with_extension("tmp.jpg");
+    fg.to_rgb8().save(&tmp_fg)?;
+    std::fs::rename(&tmp_fg, fg_path)?;
+
+    Ok(true)
+}
+
 fn motion_vf_filter(motion: MotionPreset, out_w: u32, out_h: u32, fps: u32, frames: u64) -> String {
     let f = frames.max(1);
-    // Upscale 2x before zoompan to prevent sub-pixel jitter (Plan Section 8)
     let up_w = out_w * 2;
     let up_h = out_h * 2;
     match motion {
         MotionPreset::Static => format!("scale={out_w}:{out_h},fps={fps},format=yuv420p"),
-        MotionPreset::ZoomIn => format!(
+        MotionPreset::ScrollDown | MotionPreset::ZoomIn => format!(
             "scale={up_w}:{up_h},zoompan=z='1+0.08*on/{f}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f}:s={out_w}x{out_h}:fps={fps},format=yuv420p"
         ),
         MotionPreset::ZoomOut => format!(
@@ -256,6 +317,7 @@ fn segment_render_hash(
     encoder: &str,
 ) -> String {
     let payload = serde_json::json!({
+        "renderer": "v2_scroll",
         "clips": clips,
         "audio": audio_path,
         "total_ms": total_ms,
@@ -335,32 +397,69 @@ pub async fn render_chapter_video(
         // Render each clip in the segment (usually 1-3 panels), then concat if >1
         let mut clip_mp4s: Vec<PathBuf> = Vec::new();
         for (ci, clip) in seg.clips.iter().enumerate() {
-            let frame_jpg = frames_dir.join(format!("seg_{:04}_clip_{:02}.jpg", seg.idx + 1, ci));
-            compose_blurred_frame(
-                Path::new(&clip.image_abs_path),
-                clip.bbox.as_ref(),
-                out_w,
-                out_h,
-                &frame_jpg,
-            )?;
-
-            let clip_frames = ((clip.duration_ms as f64 / 1000.0) * fps as f64)
-                .round()
-                .max(1.0) as u64;
-            let vf = motion_vf_filter(clip.motion, out_w, out_h, fps, clip_frames);
+            let src_img = load_cropped_source(Path::new(&clip.image_abs_path), clip.bbox.as_ref())?;
+            let (sw, sh) = src_img.dimensions();
+            let clip_secs = (clip.duration_ms as f64 / 1000.0).max(0.4);
+            let clip_secs_str = format!("{clip_secs:.3}");
             let clip_mp4 = parts_dir.join(format!("tmp_seg_{:04}_c{:02}.mp4", seg.idx + 1, ci));
 
-            let mut args = vec![
-                "-loop".to_string(),
-                "1".to_string(),
-                "-i".to_string(),
-                frame_jpg.display().to_string(),
-                "-vf".to_string(),
-                vf,
-                "-t".to_string(),
-                format!("{:.3}", clip.duration_ms as f64 / 1000.0),
-                "-an".to_string(),
-            ];
+            // Use smooth top-to-bottom comic scroll whenever preset is ScrollDown/PanDown
+            // OR whenever the panel/strip is noticeably tall (h > w * 1.15)
+            let wants_scroll = matches!(
+                clip.motion,
+                MotionPreset::ScrollDown | MotionPreset::PanDown
+            ) || (sw > 0 && (sh as f64 / sw as f64) > 1.15);
+
+            let bg_jpg = frames_dir.join(format!("seg_{:04}_clip_{:02}_bg.jpg", seg.idx + 1, ci));
+            let fg_jpg = frames_dir.join(format!("seg_{:04}_clip_{:02}_fg.jpg", seg.idx + 1, ci));
+            let use_scroll = wants_scroll
+                && prepare_scroll_assets(&src_img, out_w, out_h, &bg_jpg, &fg_jpg)?;
+
+            let mut args: Vec<String> = if use_scroll {
+                vec![
+                    "-loop".into(),
+                    "1".into(),
+                    "-framerate".into(),
+                    fps.to_string(),
+                    "-t".into(),
+                    clip_secs_str.clone(),
+                    "-i".into(),
+                    bg_jpg.display().to_string(),
+                    "-loop".into(),
+                    "1".into(),
+                    "-framerate".into(),
+                    fps.to_string(),
+                    "-t".into(),
+                    clip_secs_str.clone(),
+                    "-i".into(),
+                    fg_jpg.display().to_string(),
+                    "-filter_complex".into(),
+                    format!(
+                        "[0:v][1:v]overlay=x=(W-w)/2:y='max(H-h\\,-(h-H)*t/{clip_secs_str})':shortest=1,format=yuv420p[vout]"
+                    ),
+                    "-map".into(),
+                    "[vout]".into(),
+                    "-an".into(),
+                ]
+            } else {
+                let frame_jpg =
+                    frames_dir.join(format!("seg_{:04}_clip_{:02}.jpg", seg.idx + 1, ci));
+                compose_blurred_frame(&src_img, out_w, out_h, &frame_jpg)?;
+                let clip_frames = (clip_secs * fps as f64).round().max(1.0) as u64;
+                let vf = motion_vf_filter(clip.motion, out_w, out_h, fps, clip_frames);
+                vec![
+                    "-loop".into(),
+                    "1".into(),
+                    "-i".into(),
+                    frame_jpg.display().to_string(),
+                    "-vf".into(),
+                    vf,
+                    "-t".into(),
+                    clip_secs_str,
+                    "-an".into(),
+                ]
+            };
+
             for a in video_codec_args(caps.has_nvenc, preview_540p) {
                 args.push(a.to_string());
             }
@@ -551,51 +650,112 @@ pub async fn render_chapter_video(
         .as_deref()
         .map(|p| !p.trim().is_empty() && Path::new(p).exists())
         .unwrap_or(false);
-    let need_burn = timeline.burn_subtitles && srt_path.exists() && std::fs::metadata(&srt_path).map(|m| m.len() > 0).unwrap_or(false);
+    let has_logo = timeline
+        .logo_path
+        .as_deref()
+        .map(|p| !p.trim().is_empty() && Path::new(p).exists())
+        .unwrap_or(false);
+    let need_burn = timeline.burn_subtitles
+        && srt_path.exists()
+        && std::fs::metadata(&srt_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
 
-    if !has_bgm && !need_burn {
+    if !has_bgm && !need_burn && !has_logo {
         std::fs::rename(&joined_mp4, &final_output)?;
     } else {
         let tmp_final = final_output.with_extension("tmp.mp4");
         let mut final_args = vec!["-i".to_string(), joined_mp4.display().to_string()];
-        if has_bgm {
+        let mut next_input_idx = 1usize;
+
+        let bgm_idx = if has_bgm {
             final_args.push("-stream_loop".into());
             final_args.push("-1".into());
             final_args.push("-i".into());
             final_args.push(timeline.bgm_path.clone().unwrap_or_default());
-        }
+            let idx = next_input_idx;
+            next_input_idx += 1;
+            Some(idx)
+        } else {
+            None
+        };
+
+        let logo_idx = if has_logo {
+            final_args.push("-i".into());
+            final_args.push(timeline.logo_path.clone().unwrap_or_default());
+            let idx = next_input_idx;
+            Some(idx)
+        } else {
+            None
+        };
+
+        let mut filter_parts: Vec<String> = Vec::new();
+        let mut v_label = "0:v".to_string();
 
         if need_burn {
             let escaped_srt = escape_ffmpeg_subtitle_path(&srt_path);
-            final_args.push("-vf".into());
-            final_args.push(format!(
-                "subtitles='{escaped_srt}':force_style='FontName=Arial,FontSize=22,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2'"
+            filter_parts.push(format!(
+                "[{v_label}]subtitles='{escaped_srt}':force_style='FontName=Arial,FontSize=22,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2'[vsub]"
             ));
+            v_label = "vsub".to_string();
+        }
+
+        if let Some(l_idx) = logo_idx {
+            let logo_w = (out_w / 5).max(160);
+            let alpha = timeline.logo_opacity.clamp(0.1, 1.0);
+            let margin = if preview_540p { 14 } else { 24 };
+            let pos = match timeline.logo_position {
+                LogoPosition::TopLeft => format!("{margin}:{margin}"),
+                LogoPosition::TopRight => format!("W-w-{margin}:{margin}"),
+                LogoPosition::BottomLeft => format!("{margin}:H-h-{margin}"),
+                LogoPosition::BottomRight => format!("W-w-{margin}:H-h-{margin}"),
+            };
+            filter_parts.push(format!(
+                "[{l_idx}:v]scale={logo_w}:-1,format=rgba,colorchannelmixer=aa={alpha:.2}[lg];[{v_label}][lg]overlay={pos}[vlogo]"
+            ));
+            v_label = "vlogo".to_string();
+        }
+
+        let a_label = if let Some(b_idx) = bgm_idx {
+            let vol = timeline.bgm_volume.clamp(0.0, 1.0);
+            filter_parts.push(format!(
+                "[{b_idx}:a]volume={vol:.2}[bgm];[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+            ));
+            Some("aout".to_string())
+        } else {
+            None
+        };
+
+        if !filter_parts.is_empty() {
+            final_args.push("-filter_complex".into());
+            final_args.push(filter_parts.join(";"));
+        }
+
+        if v_label != "0:v" {
+            final_args.push("-map".into());
+            final_args.push(format!("[{v_label}]"));
             for a in video_codec_args(caps.has_nvenc, preview_540p) {
                 final_args.push(a.to_string());
             }
             final_args.push("-pix_fmt".into());
             final_args.push("yuv420p".into());
         } else {
+            final_args.push("-map".into());
+            final_args.push("0:v".into());
             final_args.push("-c:v".into());
             final_args.push("copy".into());
         }
 
-        if has_bgm {
-            let vol = timeline.bgm_volume.clamp(0.0, 1.0);
-            final_args.push("-filter_complex".into());
-            final_args.push(format!(
-                "[1:a]volume={vol:.2}[bgm];[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-            ));
+        if let Some(al) = a_label {
             final_args.push("-map".into());
-            final_args.push("0:v".into());
-            final_args.push("-map".into());
-            final_args.push("[aout]".into());
+            final_args.push(format!("[{al}]"));
             final_args.push("-c:a".into());
             final_args.push("aac".into());
             final_args.push("-b:a".into());
             final_args.push("192k".into());
         } else {
+            final_args.push("-map".into());
+            final_args.push("0:a".into());
             final_args.push("-c:a".into());
             final_args.push("copy".into());
         }

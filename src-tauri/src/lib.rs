@@ -1,7 +1,7 @@
 use pipeline_core::ai::pipeline::{
-    generate_chapter_metadata as core_generate_chapter_metadata,
-    rewrite_script_segment as core_rewrite_script_segment,
-    run_generate_script_chapter, run_translate_chapter, run_vision_scene_chapter,
+    filter_non_story_panels_chapter, generate_chapter_metadata as core_generate_chapter_metadata,
+    rewrite_script_segment as core_rewrite_script_segment, run_generate_script_chapter,
+    run_translate_chapter, run_vision_scene_chapter,
 };
 use pipeline_core::ai::verify::verify_provider_key_and_list_models;
 use pipeline_core::db::{
@@ -28,9 +28,10 @@ use pipeline_core::importer::import_chapter;
 use pipeline_core::job::{JobEngine, ResourceLimits};
 use pipeline_core::models::{
     AppSettings, Chapter, ChapterCostSummary, ChapterMetadataSuggestion, CharacterRecord,
-    FfmpegCapabilities, ImportChapterResult, JobProgressEvent, JobRecord, Page, PageCleanInfo,
-    PanelRecord, PipelineStep, ProviderCheckResult, ProviderId, ReadingDirection, RenderResult,
-    ScenePanelSummary, ScriptSegmentRecord, Series, TextRegionRecord, TimelineDocument, TtsConfig,
+    FfmpegCapabilities, FilterPanelsResult, ImportChapterResult, JobProgressEvent, JobRecord,
+    Page, PageCleanInfo, PanelRecord, PipelineStep, ProviderCheckResult, ProviderId,
+    ReadingDirection, RenderResult, ScenePanelSummary, ScriptSegmentRecord, Series,
+    TextRegionRecord, TimelineDocument, TtsConfig,
 };
 use pipeline_core::render::{detect_ffmpeg_capabilities, render_chapter_video as core_render_video};
 use pipeline_core::secrets::{
@@ -366,6 +367,17 @@ async fn save_page_panels(
         .mark_downstream_stale(&chapter_id, PipelineStep::PanelSplit)
         .await;
     Ok(saved)
+}
+
+#[tauri::command]
+async fn filter_non_story_panels(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<FilterPanelsResult, String> {
+    let ctx = state.get_or_init().await?;
+    filter_non_story_panels_chapter(&ctx.pool, &ctx.workspace, &ctx.job_engine, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -902,6 +914,7 @@ pub fn run() {
             list_page_panels,
             detect_page_panels,
             save_page_panels,
+            filter_non_story_panels,
             list_page_text_regions,
             detect_page_text,
             update_text_region,

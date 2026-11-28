@@ -176,6 +176,7 @@ export interface ChapterMetadataSuggestion {
 
 export type TtsBackend = "open_ai" | "gemini" | "custom" | "local";
 export type MotionPreset =
+  | "scroll_down"
   | "zoom_in"
   | "zoom_out"
   | "pan_left"
@@ -209,6 +210,12 @@ export interface TimelineSegment {
   clips: TimelineClip[];
 }
 
+export type LogoPosition =
+  | "top_left"
+  | "top_right"
+  | "bottom_left"
+  | "bottom_right";
+
 export interface TimelineDocument {
   chapter_id: string;
   fps: number;
@@ -217,7 +224,21 @@ export interface TimelineDocument {
   bgm_path: string | null;
   bgm_volume: number;
   burn_subtitles: boolean;
+  logo_path?: string | null;
+  logo_position?: LogoPosition;
+  logo_opacity?: number;
   segments: TimelineSegment[];
+}
+
+export interface FilteredPanelReason {
+  panel_id: string;
+  reason: string;
+}
+
+export interface FilterPanelsResult {
+  checked_count: number;
+  removed_count: number;
+  removed: FilteredPanelReason[];
 }
 
 export interface RenderResult {
@@ -342,6 +363,8 @@ export const tauriApi = {
     invoke<PanelRecord[]>("detect_page_panels", { pageId, readingDir }),
   savePagePanels: (chapterId: string, pageId: string, panels: PanelRecord[]) =>
     invoke<PanelRecord[]>("save_page_panels", { chapterId, pageId, panels }),
+  filterNonStoryPanels: (chapterId: string) =>
+    invoke<FilterPanelsResult>("filter_non_story_panels", { chapterId }),
   listPageTextRegions: (pageId: string) =>
     invoke<TextRegionRecord[]>("list_page_text_regions", { pageId }),
   detectPageText: (pageId: string, lang: string) =>

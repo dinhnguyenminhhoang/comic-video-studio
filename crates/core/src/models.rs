@@ -317,6 +317,7 @@ impl Default for TtsConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MotionPreset {
+    ScrollDown,
     ZoomIn,
     ZoomOut,
     PanLeft,
@@ -346,6 +347,25 @@ pub struct TimelineSegment {
     pub clips: Vec<TimelineClip>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogoPosition {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Default for LogoPosition {
+    fn default() -> Self {
+        Self::TopRight
+    }
+}
+
+fn default_logo_opacity() -> f32 {
+    0.85
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimelineDocument {
     pub chapter_id: String,
@@ -355,7 +375,26 @@ pub struct TimelineDocument {
     pub bgm_path: Option<String>,
     pub bgm_volume: f32,
     pub burn_subtitles: bool,
+    #[serde(default)]
+    pub logo_path: Option<String>,
+    #[serde(default)]
+    pub logo_position: LogoPosition,
+    #[serde(default = "default_logo_opacity")]
+    pub logo_opacity: f32,
     pub segments: Vec<TimelineSegment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilteredPanelReason {
+    pub panel_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilterPanelsResult {
+    pub checked_count: usize,
+    pub removed_count: usize,
+    pub removed: Vec<FilteredPanelReason>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

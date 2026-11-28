@@ -173,9 +173,20 @@ async fn synthesize_openai_tts(
     Ok(resp.bytes().await?.to_vec())
 }
 
-async fn synthesize_gemini_tts(text: &str, cfg: &TtsConfig) -> Result<Vec<u8>> {
-    let api_key = get_provider_api_key(ProviderId::Gemini)?
-        .ok_or_else(|| anyhow!("Chưa lưu Gemini API key trong Cài đặt."))?;
+async fn synthesize_gemini_tts(
+    text: &str,
+    cfg: &TtsConfig,
+    custom_base: Option<&str>,
+) -> Result<Vec<u8>> {
+    let (provider_id, api_key) = match get_provider_api_key(ProviderId::Gemini)? {
+        Some(k) => (ProviderId::Gemini, k),
+        None => {
+            let k = get_provider_api_key(ProviderId::Custom)?.ok_or_else(|| {
+                anyhow!("Chưa lưu API key Gemini hoặc Custom Proxy trong Cài đặt.")
+            })?;
+            (ProviderId::Custom, k)
+        }
+    };
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(90))
@@ -192,9 +203,18 @@ async fn synthesize_gemini_tts(text: &str, cfg: &TtsConfig) -> Result<Vec<u8>> {
         cfg.voice.as_str()
     };
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    );
+    let base = custom_base
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://generativelanguage.googleapis.com");
+    let url = if base.ends_with(":generateContent") {
+        base.to_string()
+    } else if base.ends_with("/v1beta") {
+        format!("{base}/models/{model}:generateContent")
+    } else {
+        format!("{base}/v1beta/models/{model}:generateContent")
+    };
+
     let body = json!({
         "contents": [{ "parts": [{ "text": text }] }],
         "generationConfig": {
@@ -207,12 +227,19 @@ async fn synthesize_gemini_tts(text: &str, cfg: &TtsConfig) -> Result<Vec<u8>> {
         }
     });
 
-    let resp = client
-        .post(&url)
-        .header("x-goog-api-key", &api_key)
-        .json(&body)
-        .send()
-        .await?;
+    let req = if provider_id == ProviderId::Custom {
+        client
+            .post(&url)
+            .bearer_auth(&api_key)
+            .header("x-goog-api-key", &api_key)
+            .json(&body)
+    } else {
+        client
+            .post(&url)
+            .header("x-goog-api-key", &api_key)
+            .json(&body)
+    };
+    let resp = req.send().await?;
     let status = resp.status();
     let txt = resp.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -393,8 +420,13 @@ pub async fn synthesize_segment_tts(
     let settings = load_settings(pool).await.unwrap_or_default();
     let custom_base = match cfg.backend {
         TtsBackend::OpenAi => settings.provider_base_urls.get(&ProviderId::OpenAi).cloned(),
+        TtsBackend::Gemini => settings
+            .provider_base_urls
+            .get(&ProviderId::Gemini)
+            .or_else(|| settings.provider_base_urls.get(&ProviderId::Custom))
+            .cloned(),
         TtsBackend::Custom => settings.provider_base_urls.get(&ProviderId::Custom).cloned(),
-        _ => None,
+        TtsBackend::Local => None,
     };
 
     let job_id = engine
@@ -452,7 +484,10 @@ pub async fn synthesize_segment_tts(
                                     .map_err(|e| JobError::Permanent(e.to_string()))?;
                             }
                             TtsBackend::Gemini => {
-                                let bytes = synthesize_gemini_tts(&text, &cfg).await.map_err(|e| {
+                                let bytes =
+                                    synthesize_gemini_tts(&text, &cfg, custom_base.as_deref())
+                                        .await
+                                        .map_err(|e| {
                                     let msg = e.to_string();
                                     if msg.contains("HTTP 429") || msg.contains("HTTP 5") {
                                         JobError::Retryable {
