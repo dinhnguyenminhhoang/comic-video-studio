@@ -45,12 +45,48 @@ export interface BudgetConfig {
   pause_on_exceed: boolean;
 }
 
+export interface GoogleDriveSettings {
+  enabled: boolean;
+  folder_id: string;
+  auto_upload_1080p: boolean;
+  upload_srt: boolean;
+}
+
+export interface GoogleDriveStatus {
+  enabled: boolean;
+  configured: boolean;
+  source: string;
+  folder_id: string;
+  auto_upload_1080p: boolean;
+  upload_srt: boolean;
+  client_id_last4: string | null;
+  refresh_token_last4: string | null;
+}
+
+export interface GoogleDriveCheckResult {
+  ok: boolean;
+  account_email: string | null;
+  folder_name: string | null;
+  folder_url: string | null;
+  error: string | null;
+}
+
+export interface GoogleDriveUploadResult {
+  file_id: string;
+  file_name: string;
+  size_bytes: number;
+  web_view_link: string;
+  srt_file_id: string | null;
+  srt_web_view_link: string | null;
+}
+
 export interface AppSettings {
   workspace_root: string | null;
   api_concurrency: number;
   budgets: BudgetConfig;
   provider_base_urls: Partial<Record<ProviderId, string>>;
   task_profiles: Record<string, TaskProfile>;
+  google_drive?: GoogleDriveSettings;
 }
 
 export interface Series {
@@ -466,6 +502,22 @@ export const tauriApi = {
     invoke<string>("generate_chapter_srt", { chapterId }),
   renderChapterVideo: (chapterId: string, preview540p: boolean) =>
     invoke<RenderResult>("render_chapter_video", { chapterId, preview540p }),
+  getGoogleDriveStatus: () =>
+    invoke<GoogleDriveStatus>("get_google_drive_status"),
+  saveGoogleDriveCredentials: (params: {
+    clientId?: string | null;
+    clientSecret?: string | null;
+    refreshToken?: string | null;
+  }) => invoke<GoogleDriveStatus>("save_google_drive_credentials", params),
+  clearGoogleDriveCredentials: () =>
+    invoke<GoogleDriveStatus>("clear_google_drive_credentials"),
+  testGoogleDriveConnection: () =>
+    invoke<GoogleDriveCheckResult>("test_google_drive_connection"),
+  uploadChapterToGoogleDrive: (params: {
+    chapterId: string;
+    preview540p: boolean;
+    filePath?: string | null;
+  }) => invoke<GoogleDriveUploadResult>("upload_chapter_to_google_drive", params),
   listJobs: (chapterId?: string) =>
     invoke<JobRecord[]>("list_jobs", { chapterId: chapterId ?? null }),
   cancelJob: (jobId: string) => invoke<boolean>("cancel_job", { jobId }),

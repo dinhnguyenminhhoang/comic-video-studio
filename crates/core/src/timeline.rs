@@ -12,20 +12,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_PAUSE_MS: u64 = 300;
-const LANDSCAPE_MOTION_CYCLE: [MotionPreset; 4] = [
-    MotionPreset::ZoomIn,
-    MotionPreset::PanRight,
-    MotionPreset::ZoomOut,
-    MotionPreset::PanLeft,
-];
 
-fn pick_motion_for_aspect(w: i64, h: i64, fallback_idx: usize) -> MotionPreset {
-    // Tall panels or vertical manhua/webtoon strips should scroll smoothly top-to-bottom
-    if w > 0 && (h as f64 / w as f64) >= 0.92 {
-        MotionPreset::ScrollDown
-    } else {
-        LANDSCAPE_MOTION_CYCLE[fallback_idx % LANDSCAPE_MOTION_CYCLE.len()]
-    }
+fn default_clip_motion() -> MotionPreset {
+    // Hold each panel cleanly on a blurred 16:9 backdrop by default (zero shake/jitter).
+    // Users can opt into ScrollDown or smooth Zoom/Pan per segment or for the whole chapter.
+    MotionPreset::Static
 }
 
 pub async fn chapter_render_dir(
@@ -157,11 +148,7 @@ pub async fn build_chapter_timeline(
                         image_abs_path: best_image_for_page(page),
                         bbox: Some(p.bbox.clone()),
                         duration_ms: clip_dur,
-                        motion: pick_motion_for_aspect(
-                            p.bbox.w as i64,
-                            p.bbox.h as i64,
-                            seg_pos + ci,
-                        ),
+                        motion: default_clip_motion(),
                     });
                 }
             }
@@ -192,7 +179,7 @@ pub async fn build_chapter_timeline(
                     image_abs_path: unit.image_abs_path.clone(),
                     bbox: unit.bbox.clone(),
                     duration_ms: clip_dur,
-                    motion: pick_motion_for_aspect(unit.w, unit.h, seg_pos + ci),
+                    motion: default_clip_motion(),
                 });
             }
         }
@@ -200,7 +187,7 @@ pub async fn build_chapter_timeline(
         let seg_motion = clips
             .first()
             .map(|c| c.motion)
-            .unwrap_or(MotionPreset::ScrollDown);
+            .unwrap_or(MotionPreset::Static);
 
         tl_segments.push(TimelineSegment {
             segment_id: seg.id.clone(),
@@ -400,8 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn picks_scroll_down_for_vertical_panels() {
-        assert_eq!(pick_motion_for_aspect(800, 1400, 0), MotionPreset::ScrollDown);
-        assert_ne!(pick_motion_for_aspect(1600, 900, 0), MotionPreset::ScrollDown);
+    fn defaults_to_static_without_auto_scroll() {
+        assert_eq!(default_clip_motion(), MotionPreset::Static);
     }
 }

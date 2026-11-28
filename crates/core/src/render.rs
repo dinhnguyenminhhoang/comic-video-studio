@@ -141,9 +141,8 @@ fn compose_blurred_frame(
         .resize_exact(out_w, out_h, FilterType::Triangle)
         .to_rgba8();
 
-    let max_fg_w = (out_w as f32 * 0.92).round() as u32;
-    let max_fg_h = (out_h as f32 * 0.92).round() as u32;
-    let fg: DynamicImage = src.resize(max_fg_w, max_fg_h, FilterType::CatmullRom);
+    // Fit foreground cleanly to full frame height/width (edge-to-edge vertically, no awkward top/bottom gap)
+    let fg: DynamicImage = src.resize(out_w, out_h, FilterType::CatmullRom);
     let (fw, fh) = fg.dimensions();
     let ox = ((out_w.saturating_sub(fw)) / 2) as i64;
     let oy = ((out_h.saturating_sub(fh)) / 2) as i64;
@@ -206,25 +205,29 @@ fn prepare_scroll_assets(
 }
 
 fn motion_vf_filter(motion: MotionPreset, out_w: u32, out_h: u32, fps: u32, frames: u64) -> String {
-    let f = frames.max(1);
-    let up_w = out_w * 2;
-    let up_h = out_h * 2;
+    let f = frames.max(2);
+    let denom = f - 1;
+    // High supersampling (6x for 540p -> 5760x3240, 4x for 1080p -> 7680x4320) eliminates
+    // FFmpeg zoompan's integer-pixel quantization jitter/vibration. Runs ONCE on single-frame input.
+    let mult = if out_w < 1280 { 6 } else { 4 };
+    let up_w = out_w * mult;
+    let up_h = out_h * mult;
     match motion {
-        MotionPreset::Static => format!("scale={out_w}:{out_h},fps={fps},format=yuv420p"),
+        MotionPreset::Static => format!("scale={out_w}:{out_h},format=yuv420p"),
         MotionPreset::ScrollDown | MotionPreset::ZoomIn => format!(
-            "scale={up_w}:{up_h},zoompan=z='1+0.08*on/{f}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f}:s={out_w}x{out_h}:fps={fps},format=yuv420p"
+            "scale={up_w}:{up_h}:flags=bicubic,zoompan=z='1+0.06*on/{denom}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f}:s={out_w}x{out_h}:fps={fps},format=yuv420p"
         ),
         MotionPreset::ZoomOut => format!(
-            "scale={up_w}:{up_h},zoompan=z='1.08-0.08*on/{f}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f}:s={out_w}x{out_h}:fps={fps},format=yuv420p"
+            "scale={up_w}:{up_h}:flags=bicubic,zoompan=z='1.06-0.06*on/{denom}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={f}:s={out_w}x{out_h}:fps={fps},format=yuv420p"
         ),
         MotionPreset::PanRight => format!(
-            "scale={up_w}:{up_h},zoompan=z='1.08':x='(iw-iw/zoom)*on/{f}':y='ih/2-(ih/zoom/2)':d={f}:s={out_w}x{out_h}:fps={fps},format=yuv420p"
+            "scale={up_w}:{up_h}:flags=bicubic,zoompan=z='1.06':x='(iw-iw/zoom)*on/{denom}':y='ih/2-(ih/zoom/2)':d={f}:s={out_w}x{out_h}:fps={fps},format=yuv420p"
         ),
         MotionPreset::PanLeft => format!(
-            "scale={up_w}:{up_h},zoompan=z='1.08':x='(iw-iw/zoom)*(1-on/{f})':y='ih/2-(ih/zoom/2)':d={f}:s={out_w}x{out_h}:fps={fps},format=yuv420p"
+            "scale={up_w}:{up_h}:flags=bicubic,zoompan=z='1.06':x='(iw-iw/zoom)*(1-on/{denom})':y='ih/2-(ih/zoom/2)':d={f}:s={out_w}x{out_h}:fps={fps},format=yuv420p"
         ),
         MotionPreset::PanDown => format!(
-            "scale={up_w}:{up_h},zoompan=z='1.08':x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*on/{f}':d={f}:s={out_w}x{out_h}:fps={fps},format=yuv420p"
+            "scale={up_w}:{up_h}:flags=bicubic,zoompan=z='1.06':x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*on/{denom}':d={f}:s={out_w}x{out_h}:fps={fps},format=yuv420p"
         ),
     }
 }
@@ -317,7 +320,7 @@ fn segment_render_hash(
     encoder: &str,
 ) -> String {
     let payload = serde_json::json!({
-        "renderer": "v2_scroll",
+        "renderer": "v3_smooth",
         "clips": clips,
         "audio": audio_path,
         "total_ms": total_ms,
@@ -398,17 +401,12 @@ pub async fn render_chapter_video(
         let mut clip_mp4s: Vec<PathBuf> = Vec::new();
         for (ci, clip) in seg.clips.iter().enumerate() {
             let src_img = load_cropped_source(Path::new(&clip.image_abs_path), clip.bbox.as_ref())?;
-            let (sw, sh) = src_img.dimensions();
             let clip_secs = (clip.duration_ms as f64 / 1000.0).max(0.4);
             let clip_secs_str = format!("{clip_secs:.3}");
             let clip_mp4 = parts_dir.join(format!("tmp_seg_{:04}_c{:02}.mp4", seg.idx + 1, ci));
 
-            // Use smooth top-to-bottom comic scroll whenever preset is ScrollDown/PanDown
-            // OR whenever the panel/strip is noticeably tall (h > w * 1.15)
-            let wants_scroll = matches!(
-                clip.motion,
-                MotionPreset::ScrollDown | MotionPreset::PanDown
-            ) || (sw > 0 && (sh as f64 / sw as f64) > 1.15);
+            // ScrollDown is strictly opt-in — never force scroll when user chooses Static/Zoom/Pan
+            let wants_scroll = matches!(clip.motion, MotionPreset::ScrollDown);
 
             let bg_jpg = frames_dir.join(format!("seg_{:04}_clip_{:02}_bg.jpg", seg.idx + 1, ci));
             let fg_jpg = frames_dir.join(format!("seg_{:04}_clip_{:02}_fg.jpg", seg.idx + 1, ci));
@@ -441,15 +439,34 @@ pub async fn render_chapter_video(
                     "[vout]".into(),
                     "-an".into(),
                 ]
-            } else {
+            } else if matches!(clip.motion, MotionPreset::Static) {
+                // Rock-solid static frame: zero zoompan, zero vibration, super fast encode
                 let frame_jpg =
                     frames_dir.join(format!("seg_{:04}_clip_{:02}.jpg", seg.idx + 1, ci));
                 compose_blurred_frame(&src_img, out_w, out_h, &frame_jpg)?;
-                let clip_frames = (clip_secs * fps as f64).round().max(1.0) as u64;
-                let vf = motion_vf_filter(clip.motion, out_w, out_h, fps, clip_frames);
                 vec![
                     "-loop".into(),
                     "1".into(),
+                    "-framerate".into(),
+                    fps.to_string(),
+                    "-i".into(),
+                    frame_jpg.display().to_string(),
+                    "-t".into(),
+                    clip_secs_str,
+                    "-vf".into(),
+                    "format=yuv420p".into(),
+                    "-r".into(),
+                    fps.to_string(),
+                    "-an".into(),
+                ]
+            } else {
+                // Single-frame input (NO `-loop 1`) into supersampled zoompan for jitter-free motion
+                let frame_jpg =
+                    frames_dir.join(format!("seg_{:04}_clip_{:02}.jpg", seg.idx + 1, ci));
+                compose_blurred_frame(&src_img, out_w, out_h, &frame_jpg)?;
+                let clip_frames = (clip_secs * fps as f64).round().max(2.0) as u64;
+                let vf = motion_vf_filter(clip.motion, out_w, out_h, fps, clip_frames);
+                vec![
                     "-i".into(),
                     frame_jpg.display().to_string(),
                     "-vf".into(),

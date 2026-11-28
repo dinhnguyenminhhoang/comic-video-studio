@@ -1033,7 +1033,7 @@ pub async fn filter_non_story_panels_chapter(
         }],
         json_schema: Some(schema),
         temperature: Some(0.1),
-        max_tokens: Some(1024),
+        max_tokens: Some(4096),
     };
 
     let pool_clone = pool.clone();

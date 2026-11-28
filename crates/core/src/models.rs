@@ -485,6 +485,56 @@ impl Default for BudgetConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoogleDriveSettings {
+    pub enabled: bool,
+    pub folder_id: String,
+    pub auto_upload_1080p: bool,
+    pub upload_srt: bool,
+}
+
+impl Default for GoogleDriveSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            folder_id: String::new(),
+            auto_upload_1080p: true,
+            upload_srt: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoogleDriveStatus {
+    pub enabled: bool,
+    pub configured: bool,
+    pub source: String,
+    pub folder_id: String,
+    pub auto_upload_1080p: bool,
+    pub upload_srt: bool,
+    pub client_id_last4: Option<String>,
+    pub refresh_token_last4: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoogleDriveCheckResult {
+    pub ok: bool,
+    pub account_email: Option<String>,
+    pub folder_name: Option<String>,
+    pub folder_url: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoogleDriveUploadResult {
+    pub file_id: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub web_view_link: String,
+    pub srt_file_id: Option<String>,
+    pub srt_web_view_link: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub workspace_root: Option<String>,
     pub api_concurrency: usize,
@@ -494,6 +544,8 @@ pub struct AppSettings {
     pub provider_base_urls: HashMap<ProviderId, String>,
     /// Keys: `vision_scene`, `translate`, `script`, `metadata`, `tts`
     pub task_profiles: HashMap<String, TaskProfile>,
+    #[serde(default)]
+    pub google_drive: GoogleDriveSettings,
 }
 
 fn default_provider_base_urls() -> HashMap<ProviderId, String> {
@@ -554,6 +606,7 @@ impl Default for AppSettings {
             budgets: BudgetConfig::default(),
             provider_base_urls: default_provider_base_urls(),
             task_profiles: profiles,
+            google_drive: GoogleDriveSettings::default(),
         }
     }
 }

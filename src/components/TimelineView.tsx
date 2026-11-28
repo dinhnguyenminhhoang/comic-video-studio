@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   Clapperboard,
+  CloudUpload,
   Cpu,
+  ExternalLink,
   FileText,
   Film,
   ImagePlus,
@@ -17,6 +19,8 @@ import {
   tauriApi,
   toAssetUrl,
   type FfmpegCapabilities,
+  type GoogleDriveStatus,
+  type GoogleDriveUploadResult,
   type LogoPosition,
   type MotionPreset,
   type RenderResult,
@@ -25,13 +29,13 @@ import {
 import { useAppStore } from "../store/useAppStore";
 
 const MOTION_OPTIONS: Array<{ value: MotionPreset; label: string }> = [
-  { value: "scroll_down", label: "Cuộn dọc đọc truyện (Manhua/Webtoon)" },
-  { value: "zoom_in", label: "Zoom In chậm" },
-  { value: "zoom_out", label: "Zoom Out chậm" },
+  { value: "static", label: "Giữ nguyên khung (Tĩnh - mặc định)" },
+  { value: "zoom_in", label: "Zoom In mượt" },
+  { value: "zoom_out", label: "Zoom Out mượt" },
   { value: "pan_right", label: "Pan trái → phải" },
   { value: "pan_left", label: "Pan phải → trái" },
   { value: "pan_down", label: "Pan trên → dưới" },
-  { value: "static", label: "Tĩnh" },
+  { value: "scroll_down", label: "Cuộn dọc (Scroll - tùy chọn)" },
 ];
 
 export function TimelineView() {
@@ -40,6 +44,11 @@ export function TimelineView() {
   const [caps, setCaps] = useState<FfmpegCapabilities | null>(null);
   const [srtPreview, setSrtPreview] = useState<string>("");
   const [lastRender, setLastRender] = useState<RenderResult | null>(null);
+  const [driveStatus, setDriveStatus] = useState<GoogleDriveStatus | null>(null);
+  const [autoUploadDrive, setAutoUploadDrive] = useState(true);
+  const [uploadingDrive, setUploadingDrive] = useState(false);
+  const [lastDriveUpload, setLastDriveUpload] =
+    useState<GoogleDriveUploadResult | null>(null);
   const [videoVersion, setVideoVersion] = useState(0);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -47,6 +56,13 @@ export function TimelineView() {
   useEffect(() => {
     if (!isTauriRuntime()) return;
     tauriApi.getFfmpegCapabilities().then(setCaps).catch(() => {});
+    tauriApi
+      .getGoogleDriveStatus()
+      .then((st) => {
+        setDriveStatus(st);
+        setAutoUploadDrive(st.enabled && st.auto_upload_1080p);
+      })
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -127,6 +143,33 @@ export function TimelineView() {
     }
   };
 
+  const handleUploadToDrive = async (
+    preview540p: boolean,
+    explicitPath?: string
+  ) => {
+    if (!isTauriRuntime() || !selectedChapterId) return;
+    setUploadingDrive(true);
+    setNotice("Đang tải video lên Google Drive...");
+    try {
+      const up = await tauriApi.uploadChapterToGoogleDrive({
+        chapterId: selectedChapterId,
+        preview540p,
+        filePath: explicitPath ?? lastRender?.output_abs_path ?? null,
+      });
+      setLastDriveUpload(up);
+      const mb = (up.size_bytes / (1024 * 1024)).toFixed(1);
+      setNotice(
+        `Đã đẩy "${up.file_name}" (${mb} MB) lên Google Drive${
+          up.srt_file_id ? " kèm file phụ đề .srt" : ""
+        }!`
+      );
+    } catch (err) {
+      setNotice(`Lỗi đẩy Google Drive: ${String(err)}`);
+    } finally {
+      setUploadingDrive(false);
+    }
+  };
+
   const handleRender = async (preview540p: boolean) => {
     if (!isTauriRuntime() || !selectedChapterId) return;
     setBusy(true);
@@ -148,6 +191,9 @@ export function TimelineView() {
       setNotice(
         `Render xong (${res.encoder_used}): ${res.segments_rendered} đoạn mới, tái sử dụng ${res.segments_reused_from_cache} đoạn cache.`
       );
+      if (!preview540p && autoUploadDrive && driveStatus?.configured) {
+        await handleUploadToDrive(false, res.output_abs_path);
+      }
     } catch (err) {
       setNotice(`Lỗi render: ${String(err)}`);
     } finally {
@@ -237,11 +283,29 @@ export function TimelineView() {
           <button
             type="button"
             onClick={() => handleRender(false)}
-            disabled={busy || !timeline}
+            disabled={busy || uploadingDrive || !timeline}
             className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
           >
             <Film className="h-3.5 w-3.5" />
             Render 1080p
+          </button>
+          <button
+            type="button"
+            onClick={() => handleUploadToDrive(false)}
+            disabled={busy || uploadingDrive || !driveStatus?.configured}
+            title={
+              driveStatus?.configured
+                ? `Đẩy thẳng lên Google Drive (Thư mục: ${driveStatus.folder_id || "Root"})`
+                : "Chưa cấu hình Google Drive (vào tab Cài đặt)"
+            }
+            className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+          >
+            {uploadingDrive ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <CloudUpload className="h-3.5 w-3.5" />
+            )}
+            Đẩy Google Drive
           </button>
         </div>
       </div>
@@ -262,10 +326,44 @@ export function TimelineView() {
                 <span className="truncate">{lastRender.output_abs_path}</span>
                 <span>{(lastRender.total_duration_ms / 1000).toFixed(1)}s</span>
               </div>
+              {lastDriveUpload && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                  <span className="truncate">
+                    Drive: <strong>{lastDriveUpload.file_name}</strong>
+                  </span>
+                  <a
+                    href={lastDriveUpload.web_view_link}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 font-medium text-emerald-300 underline hover:text-emerald-100"
+                  >
+                    Mở trên Google Drive
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </div>
+              )}
             </div>
           ) : (
-            <div className="mt-3 flex aspect-video items-center justify-center rounded-lg border border-dashed border-zinc-800 bg-zinc-950 text-xs text-zinc-500">
-              Bấm &quot;Xem trước 540p&quot; hoặc &quot;Render 1080p&quot; để phát video tại đây.
+            <div className="mt-3 space-y-2">
+              <div className="flex aspect-video items-center justify-center rounded-lg border border-dashed border-zinc-800 bg-zinc-950 text-xs text-zinc-500">
+                Bấm &quot;Xem trước 540p&quot; hoặc &quot;Render 1080p&quot; để phát video tại đây.
+              </div>
+              {lastDriveUpload && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                  <span className="truncate">
+                    Drive: <strong>{lastDriveUpload.file_name}</strong>
+                  </span>
+                  <a
+                    href={lastDriveUpload.web_view_link}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 font-medium text-emerald-300 underline hover:text-emerald-100"
+                  >
+                    Mở trên Google Drive
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -314,6 +412,26 @@ export function TimelineView() {
                     className="h-4 w-4 accent-indigo-500"
                   />
                   Gắn cứng phụ đề (burn-in SRT vào video)
+                </label>
+
+                <label className="flex items-center gap-2 text-emerald-200">
+                  <input
+                    type="checkbox"
+                    checked={autoUploadDrive}
+                    disabled={!driveStatus?.configured}
+                    onChange={(e) => setAutoUploadDrive(e.target.checked)}
+                    className="h-4 w-4 accent-emerald-500"
+                  />
+                  <span>
+                    Tự đẩy lên Google Drive sau khi Render 1080p{" "}
+                    {driveStatus?.configured ? (
+                      <span className="font-mono text-[10px] text-emerald-400">
+                        (OK · {driveStatus.source})
+                      </span>
+                    ) : (
+                      <span className="text-[10px] text-zinc-500">(chưa cấu hình)</span>
+                    )}
+                  </span>
                 </label>
 
                 <div className="border-t border-zinc-800 pt-3 space-y-2.5">
@@ -397,9 +515,42 @@ export function TimelineView() {
       {/* Segment timeline tracks */}
       {timeline && (
         <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
-          <h3 className="text-sm font-semibold text-white">
-            Track đoạn kịch bản ({timeline.segments.length})
-          </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-white">
+              Track đoạn kịch bản ({timeline.segments.length})
+            </h3>
+            <label className="flex items-center gap-2 text-xs text-zinc-400">
+              <span>Áp dụng cả chương:</span>
+              <select
+                defaultValue=""
+                onChange={(e) => {
+                  const val = e.target.value as MotionPreset | "";
+                  if (!val) return;
+                  setTimeline({
+                    ...timeline,
+                    segments: timeline.segments.map((s) => ({
+                      ...s,
+                      motion: val,
+                      clips: s.clips.map((c) => ({ ...c, motion: val })),
+                    })),
+                  });
+                  setNotice(
+                    `Đã chuyển toàn bộ ${timeline.segments.length} đoạn sang chế độ "${
+                      MOTION_OPTIONS.find((o) => o.value === val)?.label ?? val
+                    }".`
+                  );
+                }}
+                className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100"
+              >
+                <option value="">-- Chọn kiểu cho tất cả --</option>
+                {MOTION_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
           <div className="mt-3 space-y-2">
             {timeline.segments.map((seg, i) => (
               <div

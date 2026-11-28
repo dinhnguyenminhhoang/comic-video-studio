@@ -557,17 +557,51 @@ impl LlmProvider for HttpLlmProvider {
     }
 }
 
-/// Strips optional markdown ```json fences and parses JSON.
+/// Extracts valid JSON even if the model wraps it with `<think>...</think>`,
+/// prose preamble, or markdown ```json fences anywhere in the response.
 pub fn parse_json_lenient(raw: &str) -> Result<Value> {
-    let trimmed = raw.trim();
-    let cleaned = if let Some(rest) = trimmed.strip_prefix("```json") {
-        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
-    } else if let Some(rest) = trimmed.strip_prefix("```") {
-        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
-    } else {
-        trimmed
-    };
-    Ok(serde_json::from_str(cleaned)?)
+    let mut text = raw.trim();
+
+    // 1. Strip <think>...</think> reasoning blocks if present
+    let stripped_think;
+    if let Some(end_idx) = text.rfind("</think>") {
+        stripped_think = text[end_idx + "</think>".len()..].trim();
+        text = stripped_think;
+    }
+
+    // 2. Direct parse
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        return Ok(v);
+    }
+
+    // 3. Extract inside ```json ... ``` or ``` ... ``` fence anywhere in text
+    if let Some(fence_start) = text.find("```") {
+        let after = &text[fence_start + 3..];
+        let body_start = after.find('\n').map(|i| i + 1).unwrap_or(0);
+        let body = &after[body_start..];
+        let inner = if let Some(fence_end) = body.find("```") {
+            body[..fence_end].trim()
+        } else {
+            body.trim()
+        };
+        if let Ok(v) = serde_json::from_str::<Value>(inner) {
+            return Ok(v);
+        }
+    }
+
+    // 4. Fallback: find outermost `{ ... }` JSON object slice
+    if let (Some(first_brace), Some(last_brace)) = (text.find('{'), text.rfind('}')) {
+        if last_brace > first_brace {
+            if let Ok(v) = serde_json::from_str::<Value>(&text[first_brace..=last_brace]) {
+                return Ok(v);
+            }
+        }
+    }
+
+    Err(anyhow!(
+        "response was not valid JSON (preview: {})",
+        text.chars().take(180).collect::<String>()
+    ))
 }
 
 /// Calls `provider.generate` and deserializes into `T`.
@@ -621,7 +655,16 @@ pub async fn generate_validated_json<T: DeserializeOwned>(
         .json
         .clone()
         .or_else(|| second.text.as_deref().and_then(|s| parse_json_lenient(s).ok()))
-        .ok_or_else(|| anyhow!("JSON validation failed twice: response was not valid JSON"))?;
+        .ok_or_else(|| {
+            let preview = second
+                .text
+                .as_deref()
+                .unwrap_or("<empty>")
+                .chars()
+                .take(200)
+                .collect::<String>();
+            anyhow!("JSON validation failed twice: response was not valid JSON (preview: {preview})")
+        })?;
     let parsed: T = serde_json::from_value(second_val)
         .map_err(|e| anyhow!("JSON validation failed twice: {e}"))?;
     Ok((parsed, second))
@@ -637,6 +680,10 @@ mod tests {
         let v = parse_json_lenient(fenced).unwrap();
         assert_eq!(v["ok"], true);
         assert_eq!(v["n"], 3);
+
+        let with_think = "<think>checking panel 1...</think>\nHere is the result:\n```json\n{\"decisions\":[{\"panel_id\":\"p1\",\"is_story\":false,\"reason\":\"credit\"}]}\n```";
+        let v2 = parse_json_lenient(with_think).unwrap();
+        assert_eq!(v2["decisions"][0]["is_story"], false);
     }
 
     #[test]

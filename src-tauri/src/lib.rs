@@ -20,6 +20,11 @@ use pipeline_core::db::{
     update_series_glossary as db_update_series_glossary, update_text_region as db_update_text_region,
     upsert_character as db_upsert_character, SqlitePool,
 };
+use pipeline_core::gdrive::{
+    clear_google_drive_secrets, get_google_drive_status as core_get_gdrive_status,
+    save_google_drive_secrets, test_google_drive_connection as core_test_gdrive,
+    upload_chapter_render_to_drive as core_upload_chapter_to_drive,
+};
 use pipeline_core::image_ops::{
     detect_page_text_ocr, get_page_clean_info, inpaint_page_clean, save_user_mask_png,
     split_page_panels,
@@ -28,7 +33,8 @@ use pipeline_core::importer::import_chapter;
 use pipeline_core::job::{JobEngine, ResourceLimits};
 use pipeline_core::models::{
     AppSettings, Chapter, ChapterCostSummary, ChapterMetadataSuggestion, CharacterRecord,
-    FfmpegCapabilities, FilterPanelsResult, ImportChapterResult, JobProgressEvent, JobRecord,
+    FfmpegCapabilities, FilterPanelsResult, GoogleDriveCheckResult, GoogleDriveStatus,
+    GoogleDriveUploadResult, ImportChapterResult, JobProgressEvent, JobRecord,
     Page, PageCleanInfo, PanelRecord, PipelineStep, ProviderCheckResult, ProviderId,
     ReadingDirection, RenderResult, ScenePanelSummary, ScriptSegmentRecord, Series,
     TextRegionRecord, TimelineDocument, TtsConfig,
@@ -833,6 +839,74 @@ async fn render_chapter_video(
     .map_err(|e| e.to_string())
 }
 
+// --- Google Drive Storage ---
+
+#[tauri::command]
+async fn get_google_drive_status(state: State<'_, AppState>) -> Result<GoogleDriveStatus, String> {
+    let ctx = state.get_or_init().await?;
+    core_get_gdrive_status(&ctx.pool, &ctx.workspace)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_google_drive_credentials(
+    state: State<'_, AppState>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    refresh_token: Option<String>,
+) -> Result<GoogleDriveStatus, String> {
+    save_google_drive_secrets(
+        client_id.as_deref(),
+        client_secret.as_deref(),
+        refresh_token.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    let ctx = state.get_or_init().await?;
+    core_get_gdrive_status(&ctx.pool, &ctx.workspace)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_google_drive_credentials(
+    state: State<'_, AppState>,
+) -> Result<GoogleDriveStatus, String> {
+    clear_google_drive_secrets().map_err(|e| e.to_string())?;
+    let ctx = state.get_or_init().await?;
+    core_get_gdrive_status(&ctx.pool, &ctx.workspace)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn test_google_drive_connection(
+    state: State<'_, AppState>,
+) -> Result<GoogleDriveCheckResult, String> {
+    let ctx = state.get_or_init().await?;
+    Ok(core_test_gdrive(&ctx.pool, &ctx.workspace).await)
+}
+
+#[tauri::command]
+async fn upload_chapter_to_google_drive(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    preview_540p: bool,
+    file_path: Option<String>,
+) -> Result<GoogleDriveUploadResult, String> {
+    let ctx = state.get_or_init().await?;
+    core_upload_chapter_to_drive(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &chapter_id,
+        preview_540p,
+        file_path.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
 // --- Jobs ---
 
 #[tauri::command]
@@ -948,6 +1022,11 @@ pub fn run() {
             save_chapter_timeline,
             generate_chapter_srt,
             render_chapter_video,
+            get_google_drive_status,
+            save_google_drive_credentials,
+            clear_google_drive_credentials,
+            test_google_drive_connection,
+            upload_chapter_to_google_drive,
             list_jobs,
             cancel_job,
             retry_job,

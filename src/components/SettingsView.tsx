@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   CheckCircle2,
+  CloudUpload,
   Globe,
   KeyRound,
   Loader2,
@@ -13,6 +14,8 @@ import {
   isTauriRuntime,
   tauriApi,
   type AppSettings,
+  type GoogleDriveCheckResult,
+  type GoogleDriveStatus,
   type ProviderCheckResult,
   type ProviderId,
 } from "../lib/tauriApi";
@@ -121,23 +124,42 @@ export function SettingsView() {
   const [checkResults, setCheckResults] = useState<
     Partial<Record<ProviderId, ProviderCheckResult>>
   >({});
+  const [driveStatus, setDriveStatus] = useState<GoogleDriveStatus | null>(null);
+  const [driveCheck, setDriveCheck] = useState<GoogleDriveCheckResult | null>(null);
+  const [checkingDrive, setCheckingDrive] = useState(false);
+  const [driveClientId, setDriveClientId] = useState("");
+  const [driveClientSecret, setDriveClientSecret] = useState("");
+  const [driveRefreshToken, setDriveRefreshToken] = useState("");
   const [savingSettings, setSavingSettings] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    Promise.all([tauriApi.getSettings(), tauriApi.listApiKeyStatuses()])
-      .then(([loadedSettings, statuses]) => {
+    Promise.all([
+      tauriApi.getSettings(),
+      tauriApi.listApiKeyStatuses(),
+      tauriApi.getGoogleDriveStatus(),
+    ])
+      .then(([loadedSettings, statuses, gdrive]) => {
         const merged: AppSettings = {
           ...loadedSettings,
           provider_base_urls: {
             custom: DEFAULT_CUSTOM_PROXY_URL,
             ...(loadedSettings.provider_base_urls ?? {}),
           },
+          google_drive: {
+            enabled: loadedSettings.google_drive?.enabled ?? gdrive.enabled,
+            folder_id:
+              loadedSettings.google_drive?.folder_id || gdrive.folder_id || "",
+            auto_upload_1080p:
+              loadedSettings.google_drive?.auto_upload_1080p ?? true,
+            upload_srt: loadedSettings.google_drive?.upload_srt ?? true,
+          },
         };
         setSettings(merged);
         setDraftSettings(merged);
         setKeyStatuses(statuses);
+        setDriveStatus(gdrive);
       })
       .catch((err) => setNotice(`Không tải được cài đặt: ${String(err)}`));
   }, [setKeyStatuses, setSettings]);
@@ -203,6 +225,41 @@ export function SettingsView() {
       setNotice(`Lỗi kiểm tra key: ${String(err)}`);
     } finally {
       setChecking((prev) => ({ ...prev, [provider]: false }));
+    }
+  };
+
+  const handleSaveDriveSecrets = async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      await tauriApi.updateSettings(draftSettings);
+      const st = await tauriApi.saveGoogleDriveCredentials({
+        clientId: driveClientId.trim() || null,
+        clientSecret: driveClientSecret.trim() || null,
+        refreshToken: driveRefreshToken.trim() || null,
+      });
+      setDriveStatus(st);
+      setDriveClientId("");
+      setDriveClientSecret("");
+      setDriveRefreshToken("");
+      setNotice("Đã lưu thông tin Google Drive vào Windows Credential Manager.");
+    } catch (err) {
+      setNotice(`Lỗi lưu Google Drive: ${String(err)}`);
+    }
+  };
+
+  const handleTestDrive = async () => {
+    if (!isTauriRuntime()) return;
+    setCheckingDrive(true);
+    try {
+      await tauriApi.updateSettings(draftSettings);
+      const res = await tauriApi.testGoogleDriveConnection();
+      setDriveCheck(res);
+      const st = await tauriApi.getGoogleDriveStatus();
+      setDriveStatus(st);
+    } catch (err) {
+      setNotice(`Lỗi kiểm tra Google Drive: ${String(err)}`);
+    } finally {
+      setCheckingDrive(false);
     }
   };
 
@@ -491,6 +548,188 @@ export function SettingsView() {
             );
           })}
         </div>
+      </section>
+
+      {/* 4. Google Drive Storage */}
+      <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CloudUpload className="h-4 w-4 text-emerald-400" />
+            <h3 className="text-sm font-semibold text-white">
+              Lưu trữ Google Drive (Đẩy thẳng video sau khi render)
+            </h3>
+          </div>
+          {driveStatus?.configured ? (
+            <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] text-emerald-300">
+              Đã cấu hình ({driveStatus.source === "dotenv" ? "từ .env" : "Credential Manager"} · ••••
+              {driveStatus.refresh_token_last4})
+            </span>
+          ) : (
+            <span className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">
+              Chưa cấu hình
+            </span>
+          )}
+        </div>
+
+        <div className="mt-4 grid gap-3 md:grid-cols-2">
+          <label className="block text-xs">
+            <span className="text-zinc-400">Google Drive Folder ID</span>
+            <input
+              value={draftSettings.google_drive?.folder_id ?? ""}
+              onChange={(e) =>
+                setDraftSettings((prev) => ({
+                  ...prev,
+                  google_drive: {
+                    enabled: prev.google_drive?.enabled ?? true,
+                    auto_upload_1080p: prev.google_drive?.auto_upload_1080p ?? true,
+                    upload_srt: prev.google_drive?.upload_srt ?? true,
+                    folder_id: e.target.value,
+                  },
+                }))
+              }
+              placeholder="1yfIV_0A5AIkePVgFiyAj3f6r3xF-ybVI"
+              className="mt-1 w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100"
+            />
+          </label>
+
+          <div className="flex flex-wrap items-center gap-4 pt-4 text-xs text-zinc-300">
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={draftSettings.google_drive?.enabled ?? true}
+                onChange={(e) =>
+                  setDraftSettings((prev) => ({
+                    ...prev,
+                    google_drive: {
+                      folder_id: prev.google_drive?.folder_id ?? "",
+                      auto_upload_1080p: prev.google_drive?.auto_upload_1080p ?? true,
+                      upload_srt: prev.google_drive?.upload_srt ?? true,
+                      enabled: e.target.checked,
+                    },
+                  }))
+                }
+                className="h-4 w-4 accent-emerald-500"
+              />
+              Bật Google Drive
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={draftSettings.google_drive?.auto_upload_1080p ?? true}
+                onChange={(e) =>
+                  setDraftSettings((prev) => ({
+                    ...prev,
+                    google_drive: {
+                      enabled: prev.google_drive?.enabled ?? true,
+                      folder_id: prev.google_drive?.folder_id ?? "",
+                      upload_srt: prev.google_drive?.upload_srt ?? true,
+                      auto_upload_1080p: e.target.checked,
+                    },
+                  }))
+                }
+                className="h-4 w-4 accent-emerald-500"
+              />
+              Tự đẩy sau khi Render 1080p
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={draftSettings.google_drive?.upload_srt ?? true}
+                onChange={(e) =>
+                  setDraftSettings((prev) => ({
+                    ...prev,
+                    google_drive: {
+                      enabled: prev.google_drive?.enabled ?? true,
+                      folder_id: prev.google_drive?.folder_id ?? "",
+                      auto_upload_1080p: prev.google_drive?.auto_upload_1080p ?? true,
+                      upload_srt: e.target.checked,
+                    },
+                  }))
+                }
+                className="h-4 w-4 accent-emerald-500"
+              />
+              Đẩy kèm .srt
+            </label>
+          </div>
+        </div>
+
+        <div className="mt-3 grid gap-2 md:grid-cols-3">
+          <input
+            type="password"
+            value={driveClientId}
+            onChange={(e) => setDriveClientId(e.target.value)}
+            placeholder="Client ID mới (tùy chọn)"
+            className="rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+          />
+          <input
+            type="password"
+            value={driveClientSecret}
+            onChange={(e) => setDriveClientSecret(e.target.value)}
+            placeholder="Client Secret mới (tùy chọn)"
+            className="rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+          />
+          <input
+            type="password"
+            value={driveRefreshToken}
+            onChange={(e) => setDriveRefreshToken(e.target.value)}
+            placeholder="Refresh Token mới (tùy chọn)"
+            className="rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+          />
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleTestDrive}
+            disabled={checkingDrive}
+            className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+          >
+            {checkingDrive ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+            Kiểm tra kết nối Google Drive
+          </button>
+          {(driveClientId || driveClientSecret || driveRefreshToken) && (
+            <button
+              type="button"
+              onClick={handleSaveDriveSecrets}
+              className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              Lưu token vào Credential Manager
+            </button>
+          )}
+        </div>
+
+        {driveCheck && (
+          <div
+            className={`mt-3 flex items-start gap-2 rounded-md p-2.5 text-xs ${
+              driveCheck.ok
+                ? "bg-emerald-500/10 text-emerald-300"
+                : "bg-red-500/10 text-red-300"
+            }`}
+          >
+            {driveCheck.ok ? (
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+            ) : (
+              <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            )}
+            <div className="break-all">
+              {driveCheck.ok ? (
+                <>
+                  Kết nối thành công! Tài khoản:{" "}
+                  <strong>{driveCheck.account_email ?? "Google Drive"}</strong>
+                  {driveCheck.folder_name && (
+                    <>
+                      {" "}
+                      · Thư mục đích: <strong>{driveCheck.folder_name}</strong>
+                    </>
+                  )}
+                </>
+              ) : (
+                driveCheck.error ?? "Kết nối thất bại"
+              )}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* 3. Budgets & Concurrency */}

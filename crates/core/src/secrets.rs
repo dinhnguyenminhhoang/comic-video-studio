@@ -57,6 +57,34 @@ pub fn get_provider_key_status(provider: ProviderId) -> Result<KeyStatus> {
     })
 }
 
+/// Generic named secret helpers (e.g., Google Drive OAuth client_id / client_secret / refresh_token).
+pub fn set_named_secret(name: &str, value: &str) -> Result<()> {
+    let account = format!("secret:{name}");
+    let entry = entry_for(&account)?;
+    if value.trim().is_empty() {
+        let _ = entry.delete_credential();
+    } else {
+        entry.set_password(value.trim())?;
+    }
+    Ok(())
+}
+
+pub fn get_named_secret(name: &str) -> Result<Option<String>> {
+    let account = format!("secret:{name}");
+    let entry = entry_for(&account)?;
+    match entry.get_password() {
+        Ok(secret) if !secret.is_empty() => Ok(Some(secret)),
+        Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn mask_last4(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let start = chars.len().saturating_sub(4);
+    chars[start..].iter().collect()
+}
+
 /// Redacts sensitive headers and API key-like tokens before writing logs or error bundles.
 pub fn redact_secrets(input: &str) -> String {
     let mut result = String::with_capacity(input.len());
@@ -87,6 +115,8 @@ fn redact_inline_tokens(line: &str) -> String {
         let rest = &line[idx..];
         let is_secret_prefix = rest.starts_with("sk-")
             || rest.starts_with("AIza")
+            || rest.starts_with("GOCSPX-")
+            || rest.starts_with("1//")
             || rest.starts_with("Bearer ");
 
         if is_secret_prefix {
