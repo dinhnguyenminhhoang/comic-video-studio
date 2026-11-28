@@ -4,7 +4,7 @@ use crate::db::{
 };
 use crate::image_ops::page_artifact_paths;
 use crate::models::{
-    MotionPreset, Page, PanelBbox, PanelRecord, TimelineClip, TimelineDocument, TimelineSegment,
+    MotionPreset, Page, PanelBbox, TimelineClip, TimelineDocument, TimelineSegment,
 };
 use crate::workspace::{write_atomic, Workspace};
 use anyhow::{anyhow, Result};
@@ -53,10 +53,6 @@ pub async fn build_chapter_timeline(
     }
     let panels = list_chapter_panels(pool, chapter_id).await?;
 
-    let page_map: HashMap<String, &Page> = pages.iter().map(|p| (p.id.clone(), p)).collect();
-    let panel_map: HashMap<String, &PanelRecord> =
-        panels.iter().map(|p| (p.id.clone(), p)).collect();
-
     let best_image_for_page = |page: &Page| -> String {
         let paths = page_artifact_paths(ws, page);
         if paths.clean_path.exists() {
@@ -66,41 +62,36 @@ pub async fn build_chapter_timeline(
         }
     };
 
-    // Build unified ordered visual units (panels if split, otherwise whole pages)
+    // Build unified ordered visual units page-by-page: use split panels for each page if present,
+    // otherwise fall back to the whole page so unsplit pages are never skipped.
     struct VisualUnit {
         id: String,
         image_abs_path: String,
         bbox: Option<PanelBbox>,
-        w: i64,
         h: i64,
     }
 
-    let all_units: Vec<VisualUnit> = if !panels.is_empty() {
-        panels
-            .iter()
-            .filter_map(|p| {
-                let page = page_map.get(&p.page_id)?;
-                Some(VisualUnit {
-                    id: p.id.clone(),
-                    image_abs_path: best_image_for_page(page),
-                    bbox: Some(p.bbox.clone()),
-                    w: p.bbox.w as i64,
-                    h: p.bbox.h as i64,
-                })
-            })
-            .collect()
-    } else {
-        pages
-            .iter()
-            .map(|pg| VisualUnit {
+    let mut all_units: Vec<VisualUnit> = Vec::new();
+    for pg in &pages {
+        let pg_panels: Vec<_> = panels.iter().filter(|p| p.page_id == pg.id).collect();
+        if pg_panels.is_empty() {
+            all_units.push(VisualUnit {
                 id: pg.id.clone(),
                 image_abs_path: best_image_for_page(pg),
                 bbox: None,
-                w: pg.width,
                 h: pg.height,
-            })
-            .collect()
-    };
+            });
+        } else {
+            for p in pg_panels {
+                all_units.push(VisualUnit {
+                    id: p.id.clone(),
+                    image_abs_path: best_image_for_page(pg),
+                    bbox: Some(p.bbox.clone()),
+                    h: p.bbox.h as i64,
+                });
+            }
+        }
+    }
 
     // Precompute segment spoken durations so proportional unit slicing matches narration length
     let seg_durations: Vec<u64> = segments
@@ -128,29 +119,29 @@ pub async fn build_chapter_timeline(
         let total_seg_ms = duration_ms + DEFAULT_PAUSE_MS;
 
         let mut clips = Vec::new();
-        let attached: Vec<&PanelRecord> = seg
+        let unit_map: HashMap<&str, &VisualUnit> =
+            all_units.iter().map(|u| (u.id.as_str(), u)).collect();
+        let attached: Vec<&VisualUnit> = seg
             .panel_ids
             .iter()
-            .filter_map(|pid| panel_map.get(pid).copied())
+            .filter_map(|pid| unit_map.get(pid.as_str()).copied())
             .collect();
 
         if !attached.is_empty() {
             let per_clip = (total_seg_ms / attached.len() as u64).max(500);
-            for (ci, p) in attached.iter().enumerate() {
-                if let Some(page) = page_map.get(&p.page_id) {
-                    let clip_dur = if ci == attached.len() - 1 {
-                        total_seg_ms.saturating_sub(per_clip * ci as u64).max(500)
-                    } else {
-                        per_clip
-                    };
-                    clips.push(TimelineClip {
-                        panel_id: p.id.clone(),
-                        image_abs_path: best_image_for_page(page),
-                        bbox: Some(p.bbox.clone()),
-                        duration_ms: clip_dur,
-                        motion: default_clip_motion(),
-                    });
-                }
+            for (ci, u) in attached.iter().enumerate() {
+                let clip_dur = if ci == attached.len() - 1 {
+                    total_seg_ms.saturating_sub(per_clip * ci as u64).max(500)
+                } else {
+                    per_clip
+                };
+                clips.push(TimelineClip {
+                    panel_id: u.id.clone(),
+                    image_abs_path: u.image_abs_path.clone(),
+                    bbox: u.bbox.clone(),
+                    duration_ms: clip_dur,
+                    motion: default_clip_motion(),
+                });
             }
         }
 

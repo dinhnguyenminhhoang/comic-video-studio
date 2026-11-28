@@ -41,6 +41,7 @@ const MOTION_OPTIONS: Array<{ value: MotionPreset; label: string }> = [
 export function TimelineView() {
   const { selectedChapterId } = useAppStore();
   const [timeline, setTimeline] = useState<TimelineDocument | null>(null);
+  const [chapterPageCount, setChapterPageCount] = useState<number>(0);
   const [caps, setCaps] = useState<FfmpegCapabilities | null>(null);
   const [srtPreview, setSrtPreview] = useState<string>("");
   const [lastRender, setLastRender] = useState<RenderResult | null>(null);
@@ -68,11 +69,16 @@ export function TimelineView() {
   useEffect(() => {
     if (!isTauriRuntime() || !selectedChapterId) {
       setTimeline(null);
+      setChapterPageCount(0);
       return;
     }
     tauriApi
       .getChapterTimeline(selectedChapterId)
       .then(setTimeline)
+      .catch(() => {});
+    tauriApi
+      .listChapterPages(selectedChapterId)
+      .then((pgs) => setChapterPageCount(pgs.length))
       .catch(() => {});
   }, [selectedChapterId]);
 
@@ -212,12 +218,29 @@ export function TimelineView() {
   const totalSec = timeline
     ? timeline.segments.reduce((acc, s) => acc + (s.duration_ms + s.pause_ms) / 1000, 0)
     : 0;
+  const totalClips = timeline
+    ? timeline.segments.reduce((acc, s) => acc + s.clips.length, 0)
+    : 0;
+  const coveredPages = timeline
+    ? new Set(
+        timeline.segments.flatMap((s) =>
+          s.clips.map((c) => c.image_abs_path.split(/[\\/]/).pop() ?? c.image_abs_path)
+        )
+      ).size
+    : 0;
 
   return (
     <div className="space-y-4">
       {notice && (
         <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-4 py-2 text-xs text-indigo-200">
           {notice}
+        </div>
+      )}
+
+      {timeline && chapterPageCount > 1 && coveredPages < chapterPageCount && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs text-amber-200">
+          ⚠️ Timeline hiện mới dùng ảnh của <strong>{coveredPages}/{chapterPageCount} trang</strong> ({totalClips} khung).
+          Hãy bấm <strong>Đồng bộ Timeline</strong> (hoặc chạy lại <strong>Bước 5 → Bước 7</strong> nếu trước đó bạn mới tách khung 1 trang) để lấy đủ cả {chapterPageCount} trang!
         </div>
       )}
 
@@ -238,7 +261,7 @@ export function TimelineView() {
           </span>
           {timeline && (
             <span className="font-mono text-zinc-400">
-              {timeline.segments.length} đoạn · Tổng ~{totalSec.toFixed(1)}s
+              {timeline.segments.length} đoạn · {totalClips} khung ({coveredPages}/{chapterPageCount || coveredPages} trang) · Tổng ~{totalSec.toFixed(1)}s
             </span>
           )}
         </div>

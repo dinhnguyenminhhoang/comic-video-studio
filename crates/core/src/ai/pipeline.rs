@@ -128,10 +128,11 @@ pub async fn run_vision_scene_chapter(
     }
 
     let mut items: Vec<PanelItem> = Vec::new();
-    let page_map: HashMap<String, _> = pages.iter().map(|p| (p.id.clone(), p)).collect();
-
-    if panels.is_empty() {
-        for page in &pages {
+    // Iterate page-by-page in reading order: use split panels for each page if present,
+    // otherwise fall back to the whole page so unsplit pages are NEVER silently skipped.
+    for page in &pages {
+        let page_panels: Vec<_> = panels.iter().filter(|p| p.page_id == page.id).collect();
+        if page_panels.is_empty() {
             let b64 = prepare_image_jpeg_base64(&PathBuf::from(&page.abs_path), None)?;
             let crop_path = temp_crops_dir.join(format!("{}.jpg", page.id));
             std::fs::write(
@@ -149,30 +150,27 @@ pub async fn run_vision_scene_chapter(
                 crop_path,
                 ocr_lines,
             });
-        }
-    } else {
-        for panel in &panels {
-            let Some(page) = page_map.get(&panel.page_id) else {
-                continue;
-            };
-            let b64 =
-                prepare_image_jpeg_base64(&PathBuf::from(&page.abs_path), Some(&panel.bbox))?;
-            let crop_path = temp_crops_dir.join(format!("{}.jpg", panel.id));
-            std::fs::write(
-                &crop_path,
-                base64::engine::general_purpose::STANDARD.decode(&b64)?,
-            )?;
-            let ocr_lines = regions
-                .iter()
-                .filter(|r| r.panel_id.as_deref() == Some(&panel.id))
-                .map(|r| (r.id.clone(), r.src_text.clone()))
-                .collect();
-            items.push(PanelItem {
-                panel_id: panel.id.clone(),
-                page_id: page.id.clone(),
-                crop_path,
-                ocr_lines,
-            });
+        } else {
+            for panel in page_panels {
+                let b64 =
+                    prepare_image_jpeg_base64(&PathBuf::from(&page.abs_path), Some(&panel.bbox))?;
+                let crop_path = temp_crops_dir.join(format!("{}.jpg", panel.id));
+                std::fs::write(
+                    &crop_path,
+                    base64::engine::general_purpose::STANDARD.decode(&b64)?,
+                )?;
+                let ocr_lines = regions
+                    .iter()
+                    .filter(|r| r.panel_id.as_deref() == Some(&panel.id))
+                    .map(|r| (r.id.clone(), r.src_text.clone()))
+                    .collect();
+                items.push(PanelItem {
+                    panel_id: panel.id.clone(),
+                    page_id: page.id.clone(),
+                    crop_path,
+                    ocr_lines,
+                });
+            }
         }
     }
 
@@ -211,7 +209,7 @@ pub async fn run_vision_scene_chapter(
     });
 
     let mut all_scenes: Vec<ScenePanelSummary> = Vec::new();
-    for (batch_idx, chunk) in items.chunks(4).enumerate() {
+    for (batch_idx, chunk) in items.chunks(6).enumerate() {
         engine.check_api_budget(chapter_id, &settings.budgets).await?;
         let batch_key = format!("batch_{:03}", batch_idx + 1);
         let batch_hash = sha256_hex(
@@ -522,13 +520,27 @@ pub async fn run_generate_script_chapter(
     let chapter_dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
     let scenes_raw = std::fs::read_to_string(chapter_dir.join("ai").join("scenes.json"))
         .unwrap_or_else(|_| "[]".to_string());
+    let pages = list_pages(pool, chapter_id, ws.root()).await?;
     let regions = list_chapter_text_regions(pool, chapter_id).await?;
     let panels = list_chapter_panels(pool, chapter_id).await?;
     let characters = list_characters(pool, &series.id).await?;
     let prev_summaries =
         list_previous_chapter_summaries(pool, &series.id, chapter_id, 3).await?;
 
-    let panel_ids: Vec<String> = panels.iter().map(|p| p.id.clone()).collect();
+    // Include split panels per page, or whole-page ID for any unsplit page
+    let mut panel_ids: Vec<String> = Vec::new();
+    for page in &pages {
+        let p_ids: Vec<String> = panels
+            .iter()
+            .filter(|p| p.page_id == page.id)
+            .map(|p| p.id.clone())
+            .collect();
+        if p_ids.is_empty() {
+            panel_ids.push(page.id.clone());
+        } else {
+            panel_ids.extend(p_ids);
+        }
+    }
     let dialogue_lines: Vec<serde_json::Value> = regions
         .iter()
         .map(|r| {
@@ -548,12 +560,15 @@ pub async fn run_generate_script_chapter(
 
     let prompt = load_prompt("script");
     let user_payload = format!(
-        "Series: {} (Chapter {})\nStyle prompt: {}\nTarget duration: {:.1} minutes (~{} Vietnamese words)\nGlossary (strict): {}\nCharacters: {}\nPrevious chapters summary: {}\nAvailable panel IDs in reading order: {}\nVision scenes: {}\nTranslated dialogues: {}",
+        "Series: {} (Chapter {}, {} pages, {} panels total)\nStyle prompt: {}\nTarget duration: {:.1} minutes (~{} Vietnamese words)\nIMPORTANT COVERAGE RULE: You MUST narrate the ENTIRE chapter from the first panel to the last panel across ALL {} pages, assigning EVERY panel_id in reading order across your segments (group multiple consecutive panel_ids per segment when there are many panels). Do NOT stop after page 1.\nGlossary (strict): {}\nCharacters: {}\nPrevious chapters summary: {}\nAvailable panel IDs in reading order: {}\nVision scenes: {}\nTranslated dialogues: {}",
         series.name,
         chapter.number,
+        pages.len(),
+        panel_ids.len(),
         series.style_prompt,
         target_minutes,
         (target_minutes * 155.0).round() as u32,
+        pages.len(),
         series.glossary_json,
         serde_json::to_string(&characters)?,
         prev_text,
