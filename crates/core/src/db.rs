@@ -1201,6 +1201,44 @@ pub async fn update_script_segment(
     })
 }
 
+pub async fn update_script_segment_audio(
+    pool: &SqlitePool,
+    segment_id: &str,
+    audio_rel_path: &str,
+    duration_ms: i64,
+) -> Result<ScriptSegmentRecord> {
+    sqlx::query(
+        "UPDATE script_segments SET audio_file = ?, duration_ms = ? WHERE id = ?",
+    )
+    .bind(audio_rel_path)
+    .bind(duration_ms)
+    .bind(segment_id)
+    .execute(pool)
+    .await?;
+
+    let r = sqlx::query(
+        r#"
+        SELECT id, chapter_id, idx, text, panel_ids_json, edited, audio_file, duration_ms, input_hash
+        FROM script_segments WHERE id = ?
+        "#,
+    )
+    .bind(segment_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(ScriptSegmentRecord {
+        id: r.get("id"),
+        chapter_id: r.get("chapter_id"),
+        idx: r.get("idx"),
+        text: r.get("text"),
+        panel_ids: serde_json::from_str(&r.get::<String, _>("panel_ids_json")).unwrap_or_default(),
+        edited: r.get::<i64, _>("edited") != 0,
+        audio_file: r.get("audio_file"),
+        duration_ms: r.get("duration_ms"),
+        input_hash: r.get("input_hash"),
+    })
+}
+
 pub async fn delete_script_segment(
     pool: &SqlitePool,
     chapter_id: &str,

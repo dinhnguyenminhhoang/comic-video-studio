@@ -28,14 +28,24 @@ use pipeline_core::importer::import_chapter;
 use pipeline_core::job::{JobEngine, ResourceLimits};
 use pipeline_core::models::{
     AppSettings, Chapter, ChapterCostSummary, ChapterMetadataSuggestion, CharacterRecord,
-    ImportChapterResult, JobProgressEvent, JobRecord, Page, PageCleanInfo, PanelRecord,
-    PipelineStep, ProviderCheckResult, ProviderId, ReadingDirection, ScenePanelSummary,
-    ScriptSegmentRecord, Series, TextRegionRecord,
+    FfmpegCapabilities, ImportChapterResult, JobProgressEvent, JobRecord, Page, PageCleanInfo,
+    PanelRecord, PipelineStep, ProviderCheckResult, ProviderId, ReadingDirection, RenderResult,
+    ScenePanelSummary, ScriptSegmentRecord, Series, TextRegionRecord, TimelineDocument, TtsConfig,
 };
+use pipeline_core::render::{detect_ffmpeg_capabilities, render_chapter_video as core_render_video};
 use pipeline_core::secrets::{
     delete_provider_api_key, get_provider_key_status, set_provider_api_key, KeyStatus,
 };
 use pipeline_core::settings::{load_settings, save_settings};
+use pipeline_core::timeline::{
+    build_chapter_timeline as core_build_timeline, build_srt_content, chapter_render_dir,
+    load_chapter_timeline as core_load_timeline, save_chapter_timeline as core_save_timeline,
+    write_chapter_srt,
+};
+use pipeline_core::tts::{
+    synthesize_chapter_tts as core_synth_chapter_tts,
+    synthesize_segment_tts as core_synth_segment_tts,
+};
 use pipeline_core::workspace::sha256_hex;
 use pipeline_core::Workspace;
 use serde::Serialize;
@@ -638,6 +648,134 @@ async fn generate_chapter_metadata(
         .map_err(|e| e.to_string())
 }
 
+// --- Phase 4: TTS, Timeline, Subtitles & FFmpeg Render ---
+
+#[tauri::command]
+async fn get_ffmpeg_capabilities() -> Result<FfmpegCapabilities, String> {
+    Ok(detect_ffmpeg_capabilities().await)
+}
+
+#[tauri::command]
+async fn resolve_workspace_file(
+    state: State<'_, AppState>,
+    rel_path: String,
+) -> Result<String, String> {
+    let ctx = state.get_or_init().await?;
+    Ok(ctx.workspace.root().join(rel_path).display().to_string())
+}
+
+#[tauri::command]
+async fn synthesize_segment_tts(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    segment_id: String,
+    config: TtsConfig,
+) -> Result<ScriptSegmentRecord, String> {
+    let ctx = state.get_or_init().await?;
+    core_synth_segment_tts(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &chapter_id,
+        &segment_id,
+        &config,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn synthesize_chapter_tts(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    config: TtsConfig,
+) -> Result<Vec<ScriptSegmentRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    core_synth_chapter_tts(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &chapter_id,
+        &config,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn build_chapter_timeline(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<TimelineDocument, String> {
+    let ctx = state.get_or_init().await?;
+    core_build_timeline(&ctx.pool, &ctx.workspace, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_chapter_timeline(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<Option<TimelineDocument>, String> {
+    let ctx = state.get_or_init().await?;
+    core_load_timeline(&ctx.pool, &ctx.workspace, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_chapter_timeline(
+    state: State<'_, AppState>,
+    timeline: TimelineDocument,
+) -> Result<TimelineDocument, String> {
+    let ctx = state.get_or_init().await?;
+    core_save_timeline(&ctx.pool, &ctx.workspace, &timeline)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(timeline)
+}
+
+#[tauri::command]
+async fn generate_chapter_srt(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<String, String> {
+    let ctx = state.get_or_init().await?;
+    let tl = match core_load_timeline(&ctx.pool, &ctx.workspace, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        Some(t) => t,
+        None => core_build_timeline(&ctx.pool, &ctx.workspace, &chapter_id)
+            .await
+            .map_err(|e| e.to_string())?,
+    };
+    let render_dir = chapter_render_dir(&ctx.pool, &ctx.workspace, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    write_chapter_srt(&render_dir, &tl).map_err(|e| e.to_string())?;
+    Ok(build_srt_content(&tl))
+}
+
+#[tauri::command]
+async fn render_chapter_video(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    preview_540p: bool,
+) -> Result<RenderResult, String> {
+    let ctx = state.get_or_init().await?;
+    core_render_video(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &chapter_id,
+        preview_540p,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
 // --- Jobs ---
 
 #[tauri::command]
@@ -742,6 +880,15 @@ pub fn run() {
             reorder_script_segments,
             get_chapter_cost,
             generate_chapter_metadata,
+            get_ffmpeg_capabilities,
+            resolve_workspace_file,
+            synthesize_segment_tts,
+            synthesize_chapter_tts,
+            build_chapter_timeline,
+            get_chapter_timeline,
+            save_chapter_timeline,
+            generate_chapter_srt,
+            render_chapter_video,
             list_jobs,
             cancel_job,
             retry_job,

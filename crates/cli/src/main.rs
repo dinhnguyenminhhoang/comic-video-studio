@@ -12,7 +12,10 @@ use pipeline_core::db::{
 use pipeline_core::image_ops::{detect_page_text_ocr, inpaint_page_clean, split_page_panels};
 use pipeline_core::importer::import_chapter;
 use pipeline_core::job::{JobEngine, ResourceLimits};
-use pipeline_core::models::{ProviderId, ReadingDirection};
+use pipeline_core::models::{ProviderId, ReadingDirection, TtsBackend, TtsConfig};
+use pipeline_core::render::{detect_ffmpeg_capabilities, render_chapter_video};
+use pipeline_core::timeline::build_chapter_timeline;
+use pipeline_core::tts::synthesize_chapter_tts;
 use pipeline_core::worker::WorkerClient;
 use pipeline_core::Workspace;
 use std::path::PathBuf;
@@ -108,6 +111,15 @@ enum Commands {
         #[arg(long, default_value_t = 5.0)]
         target_minutes: f32,
     },
+    /// Run Phase 4 (TTS + Timeline + SRT + FFmpeg render) for a chapter
+    Render {
+        #[arg(long)]
+        chapter_id: String,
+        #[arg(long, default_value_t = false)]
+        preview: bool,
+        #[arg(long, default_value_t = false)]
+        skip_tts: bool,
+    },
     /// Verify a stored API key in Windows Credential Manager and list available models
     VerifyKey {
         #[arg(long, value_enum)]
@@ -163,6 +175,13 @@ async fn main() -> Result<()> {
             if let Ok(models_dir) = Workspace::default_models_dir() {
                 println!("Models dir: {}", models_dir.display());
             }
+            let ff = detect_ffmpeg_capabilities().await;
+            println!(
+                "FFmpeg: {} | NVENC: {} | Encoder: {}",
+                ff.ffmpeg_path.unwrap_or_else(|| "NOT FOUND".into()),
+                ff.has_nvenc,
+                ff.recommended_encoder
+            );
         }
         Commands::CreateSeries {
             name,
@@ -253,6 +272,27 @@ async fn main() -> Result<()> {
                 cost.total_cost_usd,
                 cost.total_calls
             );
+        }
+        Commands::Render {
+            chapter_id,
+            preview,
+            skip_tts,
+        } => {
+            ws.ensure_initialized()?;
+            let pool = connect_and_migrate(&ws.db_path()).await?;
+            let engine = JobEngine::new(pool.clone(), ResourceLimits::default());
+            if !skip_tts {
+                let cfg = TtsConfig {
+                    backend: TtsBackend::Local,
+                    ..TtsConfig::default()
+                };
+                let segs = synthesize_chapter_tts(&pool, &ws, &engine, &chapter_id, &cfg).await?;
+                println!("Step 8 TTS: {} audio segments ready.", segs.len());
+            }
+            let tl = build_chapter_timeline(&pool, &ws, &chapter_id).await?;
+            println!("Step 9 Timeline: {} segments built.", tl.segments.len());
+            let res = render_chapter_video(&pool, &ws, &engine, &chapter_id, preview).await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::VerifyKey { provider } => {
             let res = verify_provider_key_and_list_models(provider.into()).await;

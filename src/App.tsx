@@ -16,6 +16,7 @@ import { JobsView } from "./components/JobsView";
 import { PanelsView } from "./components/PanelsView";
 import { ScriptView } from "./components/ScriptView";
 import { SettingsView } from "./components/SettingsView";
+import { TimelineView } from "./components/TimelineView";
 import { TranslateView } from "./components/TranslateView";
 import { isTauriRuntime, tauriApi } from "./lib/tauriApi";
 import { useAppStore, type WorkspaceTab } from "./store/useAppStore";
@@ -88,6 +89,7 @@ export default function App() {
     if (activeTab === "clean") return <CleanView />;
     if (activeTab === "translate") return <TranslateView />;
     if (activeTab === "script") return <ScriptView />;
+    if (activeTab === "timeline") return <TimelineView />;
     if (activeTab === "settings") return <SettingsView />;
     if (activeTab === "jobs") return <JobsView />;
 
@@ -95,8 +97,7 @@ export default function App() {
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-6 text-sm text-zinc-300">
         <h3 className="font-semibold text-white">{currentItem.label}</h3>
         <p className="mt-2 text-xs text-zinc-400">
-          Màn hình này thuộc các giai đoạn tiếp theo (GĐ 4–5: TTS, Timeline/Render, YouTube).
-          Giai đoạn 1–3 đã hoàn thiện toàn bộ từ Nhập chương → Xử lý ảnh → Hiểu ảnh/Dịch/Kịch bản AI.
+          Màn hình Đăng YouTube sẽ được triển khai ở Giai đoạn 5 (OAuth Desktop loopback + PKCE, upload resumable, thumbnail, metadata).
         </p>
       </div>
     );

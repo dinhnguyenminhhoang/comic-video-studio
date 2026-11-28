@@ -273,6 +273,105 @@ pub struct ChapterMetadataSuggestion {
     pub tags: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsBackend {
+    OpenAi,
+    Gemini,
+    Local,
+}
+
+impl TtsBackend {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TtsBackend::OpenAi => "openai",
+            TtsBackend::Gemini => "gemini",
+            TtsBackend::Local => "local",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TtsConfig {
+    pub backend: TtsBackend,
+    pub model: String,
+    pub voice: String,
+    pub speed: f32,
+}
+
+impl Default for TtsConfig {
+    fn default() -> Self {
+        Self {
+            backend: TtsBackend::Local,
+            model: "tts-1".into(),
+            voice: "alloy".into(),
+            speed: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionPreset {
+    ZoomIn,
+    ZoomOut,
+    PanLeft,
+    PanRight,
+    PanDown,
+    Static,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineClip {
+    pub panel_id: String,
+    pub image_abs_path: String,
+    pub bbox: Option<PanelBbox>,
+    pub duration_ms: u64,
+    pub motion: MotionPreset,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineSegment {
+    pub segment_id: String,
+    pub idx: i64,
+    pub text: String,
+    pub audio_abs_path: Option<String>,
+    pub duration_ms: u64,
+    pub pause_ms: u64,
+    pub motion: MotionPreset,
+    pub clips: Vec<TimelineClip>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineDocument {
+    pub chapter_id: String,
+    pub fps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub bgm_path: Option<String>,
+    pub bgm_volume: f32,
+    pub burn_subtitles: bool,
+    pub segments: Vec<TimelineSegment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderResult {
+    pub output_abs_path: String,
+    pub srt_abs_path: String,
+    pub encoder_used: String,
+    pub segments_rendered: usize,
+    pub segments_reused_from_cache: usize,
+    pub total_duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FfmpegCapabilities {
+    pub ffmpeg_path: Option<String>,
+    pub ffprobe_path: Option<String>,
+    pub has_nvenc: bool,
+    pub recommended_encoder: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportChapterResult {
     pub chapter: Chapter,

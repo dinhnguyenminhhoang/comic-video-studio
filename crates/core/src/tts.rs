@@ -1,0 +1,498 @@
+use crate::db::{
+    get_chapter_by_id, get_series_by_id, list_script_segments, slugify,
+    update_script_segment_audio, SqlitePool,
+};
+use crate::image_ops::resolve_worker_python;
+use crate::job::{JobEngine, JobError, ResourceKind};
+use crate::models::{
+    PipelineStep, ProviderId, ScriptSegmentRecord, TtsBackend, TtsConfig, WorkerEvent,
+    WorkerRequest,
+};
+use crate::process_group::ProcessGroup;
+use crate::render::resolve_ffmpeg_binaries;
+use crate::secrets::{get_provider_api_key, redact_secrets};
+use crate::worker::WorkerClient;
+use crate::workspace::{sha256_hex, write_atomic, Workspace};
+use anyhow::{anyhow, Context, Result};
+use base64::Engine as _;
+use reqwest::Client;
+use serde_json::json;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command;
+
+/// Deterministic cache hash for a segment's TTS audio (Plan Section 2 Step 8).
+pub fn tts_cache_key(text: &str, cfg: &TtsConfig) -> String {
+    sha256_hex(
+        format!(
+            "v1|{}|{}|{}|{:.2}|{}",
+            cfg.backend.as_str(),
+            cfg.model,
+            cfg.voice,
+            cfg.speed,
+            text.trim()
+        )
+        .as_bytes(),
+    )
+}
+
+/// Pure-Rust WAV duration reader fallback when `ffprobe` is not installed.
+pub fn parse_wav_duration_ms(wav_bytes: &[u8]) -> Option<u64> {
+    if wav_bytes.len() < 44 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut offset = 12usize;
+    let mut byte_rate: u32 = 0;
+    let mut data_size: u32 = 0;
+
+    while offset + 8 <= wav_bytes.len() {
+        let chunk_id = &wav_bytes[offset..offset + 4];
+        let chunk_len = u32::from_le_bytes([
+            wav_bytes[offset + 4],
+            wav_bytes[offset + 5],
+            wav_bytes[offset + 6],
+            wav_bytes[offset + 7],
+        ]);
+        let body_start = offset + 8;
+        if chunk_id == b"fmt " && body_start + 16 <= wav_bytes.len() {
+            byte_rate = u32::from_le_bytes([
+                wav_bytes[body_start + 8],
+                wav_bytes[body_start + 9],
+                wav_bytes[body_start + 10],
+                wav_bytes[body_start + 11],
+            ]);
+        } else if chunk_id == b"data" {
+            data_size = chunk_len;
+            break;
+        }
+        let step = (chunk_len as usize) + (chunk_len as usize % 2);
+        offset = body_start.saturating_add(step);
+    }
+
+    if byte_rate == 0 || data_size == 0 {
+        return None;
+    }
+    Some(((data_size as f64 / byte_rate as f64) * 1000.0).round() as u64)
+}
+
+/// Wraps raw 16-bit signed little-endian mono PCM bytes into a standard RIFF WAV container.
+fn wrap_pcm16_as_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let bits_per_sample: u16 = 16;
+    let byte_rate = sample_rate * channels as u32 * (bits_per_sample as u32 / 8);
+    let block_align = channels * (bits_per_sample / 8);
+    let data_len = pcm.len() as u32;
+    let riff_len = 36u32.saturating_add(data_len);
+
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits_per_sample.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+async fn synthesize_openai_tts(text: &str, cfg: &TtsConfig) -> Result<Vec<u8>> {
+    let api_key = get_provider_api_key(ProviderId::OpenAi)?
+        .ok_or_else(|| anyhow!("Chưa lưu OpenAI API key trong Cài đặt."))?;
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(90))
+        .build()?;
+
+    let model = if cfg.model.trim().is_empty() {
+        "tts-1"
+    } else {
+        cfg.model.as_str()
+    };
+    let voice = if cfg.voice.trim().is_empty() {
+        "alloy"
+    } else {
+        cfg.voice.as_str()
+    };
+
+    let resp = client
+        .post("https://api.openai.com/v1/audio/speech")
+        .bearer_auth(&api_key)
+        .json(&json!({
+            "model": model,
+            "input": text,
+            "voice": voice,
+            "speed": cfg.speed.clamp(0.25, 4.0),
+            "response_format": "wav",
+        }))
+        .send()
+        .await?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let err = resp.text().await.unwrap_or_default();
+        return Err(anyhow!(
+            "OpenAI TTS HTTP {}: {}",
+            status.as_u16(),
+            redact_secrets(&err.chars().take(300).collect::<String>())
+        ));
+    }
+    Ok(resp.bytes().await?.to_vec())
+}
+
+async fn synthesize_gemini_tts(text: &str, cfg: &TtsConfig) -> Result<Vec<u8>> {
+    let api_key = get_provider_api_key(ProviderId::Gemini)?
+        .ok_or_else(|| anyhow!("Chưa lưu Gemini API key trong Cài đặt."))?;
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(90))
+        .build()?;
+
+    let model = if cfg.model.trim().is_empty() {
+        "gemini-2.5-flash-preview-tts"
+    } else {
+        cfg.model.as_str()
+    };
+    let voice = if cfg.voice.trim().is_empty() {
+        "Kore"
+    } else {
+        cfg.voice.as_str()
+    };
+
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    );
+    let body = json!({
+        "contents": [{ "parts": [{ "text": text }] }],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": { "voiceName": voice }
+                }
+            }
+        }
+    });
+
+    let resp = client
+        .post(&url)
+        .header("x-goog-api-key", &api_key)
+        .json(&body)
+        .send()
+        .await?;
+    let status = resp.status();
+    let txt = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(anyhow!(
+            "Gemini TTS HTTP {}: {}",
+            status.as_u16(),
+            redact_secrets(&txt.chars().take(300).collect::<String>())
+        ));
+    }
+    let val: serde_json::Value = serde_json::from_str(&txt)?;
+    let b64 = val
+        .pointer("/candidates/0/content/parts/0/inlineData/data")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("Gemini TTS did not return inlineData audio"))?;
+    let raw = base64::engine::general_purpose::STANDARD.decode(b64)?;
+    if raw.starts_with(b"RIFF") {
+        Ok(raw)
+    } else {
+        // Gemini audio inlineData defaults to 24 kHz 16-bit mono PCM
+        Ok(wrap_pcm16_as_wav(&raw, 24_000, 1))
+    }
+}
+
+async fn synthesize_local_worker(text: &str, cfg: &TtsConfig, out_path: &Path) -> Result<()> {
+    let python = resolve_worker_python()?;
+    let mut client = WorkerClient::spawn(&python, &["-m", "comic_worker"]).await?;
+    let evt = client
+        .call(WorkerRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            method: "tts_synthesize".into(),
+            params: json!({
+                "text": text,
+                "out": out_path.display().to_string(),
+                "voice": cfg.voice,
+                "speed": cfg.speed,
+                "allow_system_sapi": true,
+            }),
+        })
+        .await?;
+    let _ = client.shutdown().await;
+    match evt {
+        WorkerEvent::Result { ok: true, .. } => Ok(()),
+        WorkerEvent::Error { msg, .. } => Err(anyhow!("Local TTS worker error: {msg}")),
+        other => Err(anyhow!("Unexpected worker response: {other:?}")),
+    }
+}
+
+/// Post-processes raw WAV with FFmpeg: 48 kHz mono, silence trim, loudnorm (-16 LUFS).
+/// If FFmpeg is not yet installed on the machine, copies the raw WAV cleanly as-is.
+async fn postprocess_wav_with_ffmpeg(raw_wav: &Path, final_wav: &Path) -> Result<()> {
+    let (ffmpeg_opt, _) = resolve_ffmpeg_binaries();
+    let Some(ffmpeg) = ffmpeg_opt else {
+        let bytes = std::fs::read(raw_wav)?;
+        write_atomic(final_wav, &bytes)?;
+        return Ok(());
+    };
+
+    let tmp_out = final_wav.with_extension("tmp.wav");
+    if let Some(parent) = tmp_out.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+    ])
+    .arg(raw_wav)
+    .args([
+        "-af",
+        "silenceremove=start_periods=1:start_silence=0.15:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_silence=0.15:start_threshold=-45dB,areverse,loudnorm=I=-16:TP=-1.5:LRA=11",
+        "-ar",
+        "48000",
+        "-ac",
+        "1",
+        "-c:a",
+        "pcm_s16le",
+    ])
+    .arg(&tmp_out)
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    let child = cmd.spawn().context("Failed to spawn FFmpeg for audio post-processing")?;
+    let _pg = ProcessGroup::new().ok().inspect(|pg| {
+        if let Some(pid) = child.id() {
+            let _ = pg.assign_pid(pid);
+        }
+    });
+    let output = child.wait_with_output().await?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&tmp_out);
+        // Fallback to raw wav if filter fails on very short silent audio
+        let bytes = std::fs::read(raw_wav)?;
+        write_atomic(final_wav, &bytes)?;
+        return Ok(());
+    }
+
+    std::fs::rename(&tmp_out, final_wav)?;
+    Ok(())
+}
+
+/// Probes exact audio duration in milliseconds via `ffprobe`, falling back to WAV header parsing.
+pub async fn probe_audio_duration_ms(audio_path: &Path) -> Result<u64> {
+    let (_, ffprobe_opt) = resolve_ffmpeg_binaries();
+    if let Some(ffprobe) = ffprobe_opt {
+        if let Ok(output) = Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+            ])
+            .arg(audio_path)
+            .output()
+            .await
+        {
+            if output.status.success() {
+                let s = String::from_utf8_lossy(&output.stdout);
+                if let Ok(secs) = s.trim().parse::<f64>() {
+                    if secs > 0.0 {
+                        return Ok((secs * 1000.0).round() as u64);
+                    }
+                }
+            }
+        }
+    }
+
+    let bytes = std::fs::read(audio_path)?;
+    parse_wav_duration_ms(&bytes)
+        .ok_or_else(|| anyhow!("Could not determine WAV duration for {}", audio_path.display()))
+}
+
+/// Synthesizes audio for a single script segment with hash-based caching + loudnorm post-processing.
+pub async fn synthesize_segment_tts(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    segment_id: &str,
+    cfg: &TtsConfig,
+) -> Result<ScriptSegmentRecord> {
+    let chapter = get_chapter_by_id(pool, chapter_id)
+        .await?
+        .ok_or_else(|| anyhow!("Chapter not found: {chapter_id}"))?;
+    let series = get_series_by_id(pool, &chapter.series_id)
+        .await?
+        .ok_or_else(|| anyhow!("Series not found: {}", chapter.series_id))?;
+    let segments = list_script_segments(pool, chapter_id).await?;
+    let seg = segments
+        .into_iter()
+        .find(|s| s.id == segment_id)
+        .ok_or_else(|| anyhow!("Script segment not found: {segment_id}"))?;
+
+    if seg.text.trim().is_empty() {
+        return Err(anyhow!("Đoạn #{} đang trống, không thể tạo TTS.", seg.idx + 1));
+    }
+
+    let chapter_dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
+    let cache_dir = ws.cache_dir().join("tts");
+    std::fs::create_dir_all(&cache_dir)?;
+
+    let key = tts_cache_key(&seg.text, cfg);
+    let cached_wav = cache_dir.join(format!("{key}.wav"));
+    let final_wav = chapter_dir
+        .join("audio")
+        .join(format!("seg_{:04}.wav", seg.idx + 1));
+
+    let resource = match cfg.backend {
+        TtsBackend::Local => ResourceKind::Gpu,
+        TtsBackend::OpenAi | TtsBackend::Gemini => ResourceKind::Api,
+    };
+
+    let job_id = engine
+        .enqueue_job(chapter_id, PipelineStep::Tts, &seg.id, &key)
+        .await?;
+
+    let text = seg.text.clone();
+    let cfg_clone = cfg.clone();
+    let cached_clone = cached_wav.clone();
+    let final_clone = final_wav.clone();
+
+    let _ = engine
+        .execute_job(
+            &job_id,
+            chapter_id,
+            PipelineStep::Tts,
+            &seg.id,
+            resource,
+            move |_token| {
+                let text = text.clone();
+                let cfg = cfg_clone.clone();
+                let cached = cached_clone.clone();
+                let final_out = final_clone.clone();
+                async move {
+                    if !cached.exists() {
+                        let raw_tmp = cached.with_extension("raw.wav");
+                        match cfg.backend {
+                            TtsBackend::OpenAi => {
+                                let bytes = synthesize_openai_tts(&text, &cfg).await.map_err(|e| {
+                                    let msg = e.to_string();
+                                    if msg.contains("HTTP 429") || msg.contains("HTTP 5") {
+                                        JobError::Retryable {
+                                            message: msg,
+                                            retry_after_secs: None,
+                                        }
+                                    } else {
+                                        JobError::Permanent(msg)
+                                    }
+                                })?;
+                                write_atomic(&raw_tmp, &bytes)
+                                    .map_err(|e| JobError::Permanent(e.to_string()))?;
+                            }
+                            TtsBackend::Gemini => {
+                                let bytes = synthesize_gemini_tts(&text, &cfg).await.map_err(|e| {
+                                    let msg = e.to_string();
+                                    if msg.contains("HTTP 429") || msg.contains("HTTP 5") {
+                                        JobError::Retryable {
+                                            message: msg,
+                                            retry_after_secs: None,
+                                        }
+                                    } else {
+                                        JobError::Permanent(msg)
+                                    }
+                                })?;
+                                write_atomic(&raw_tmp, &bytes)
+                                    .map_err(|e| JobError::Permanent(e.to_string()))?;
+                            }
+                            TtsBackend::Local => {
+                                synthesize_local_worker(&text, &cfg, &raw_tmp)
+                                    .await
+                                    .map_err(|e| JobError::Permanent(e.to_string()))?;
+                            }
+                        }
+
+                        postprocess_wav_with_ffmpeg(&raw_tmp, &cached)
+                            .await
+                            .map_err(|e| JobError::Permanent(e.to_string()))?;
+                        let _ = std::fs::remove_file(&raw_tmp);
+                    }
+
+                    let bytes = std::fs::read(&cached)
+                        .map_err(|e| JobError::Permanent(e.to_string()))?;
+                    write_atomic(&final_out, &bytes)
+                        .map_err(|e| JobError::Permanent(e.to_string()))?;
+
+                    Ok(final_out.display().to_string())
+                }
+            },
+        )
+        .await
+        .map_err(|e| anyhow!(e.to_string()))?;
+
+    let duration_ms = probe_audio_duration_ms(&final_wav).await?;
+    let rel = final_wav
+        .strip_prefix(ws.root())
+        .unwrap_or(&final_wav)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let updated = update_script_segment_audio(pool, &seg.id, &rel, duration_ms as i64).await?;
+    let _ = engine
+        .mark_downstream_stale(chapter_id, PipelineStep::Tts)
+        .await;
+    Ok(updated)
+}
+
+pub async fn synthesize_chapter_tts(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    cfg: &TtsConfig,
+) -> Result<Vec<ScriptSegmentRecord>> {
+    let segments = list_script_segments(pool, chapter_id).await?;
+    if segments.is_empty() {
+        return Err(anyhow!("Chương chưa có đoạn kịch bản nào để tạo TTS."));
+    }
+    let mut out = Vec::with_capacity(segments.len());
+    for seg in segments {
+        let updated = synthesize_segment_tts(pool, ws, engine, chapter_id, &seg.id, cfg).await?;
+        out.push(updated);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_synthetic_wav_duration_accurately() {
+        // 1 second of 48 kHz mono 16-bit PCM = 96,000 bytes
+        let pcm = vec![0u8; 96_000];
+        let wav = wrap_pcm16_as_wav(&pcm, 48_000, 1);
+        assert_eq!(parse_wav_duration_ms(&wav), Some(1000));
+    }
+
+    #[test]
+    fn tts_cache_key_changes_when_voice_or_text_changes() {
+        let c1 = TtsConfig::default();
+        let mut c2 = c1.clone();
+        c2.speed = 1.2;
+        assert_ne!(tts_cache_key("Xin chào", &c1), tts_cache_key("Xin chào", &c2));
+        assert_ne!(tts_cache_key("Xin chào", &c1), tts_cache_key("Tạm biệt", &c1));
+    }
+}

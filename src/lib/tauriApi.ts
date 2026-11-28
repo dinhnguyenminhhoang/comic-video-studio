@@ -173,6 +173,68 @@ export interface ChapterMetadataSuggestion {
   tags: string[];
 }
 
+export type TtsBackend = "open_ai" | "gemini" | "local";
+export type MotionPreset =
+  | "zoom_in"
+  | "zoom_out"
+  | "pan_left"
+  | "pan_right"
+  | "pan_down"
+  | "static";
+
+export interface TtsConfig {
+  backend: TtsBackend;
+  model: string;
+  voice: string;
+  speed: number;
+}
+
+export interface TimelineClip {
+  panel_id: string;
+  image_abs_path: string;
+  bbox: PanelBbox | null;
+  duration_ms: number;
+  motion: MotionPreset;
+}
+
+export interface TimelineSegment {
+  segment_id: string;
+  idx: number;
+  text: string;
+  audio_abs_path: string | null;
+  duration_ms: number;
+  pause_ms: number;
+  motion: MotionPreset;
+  clips: TimelineClip[];
+}
+
+export interface TimelineDocument {
+  chapter_id: string;
+  fps: number;
+  width: number;
+  height: number;
+  bgm_path: string | null;
+  bgm_volume: number;
+  burn_subtitles: boolean;
+  segments: TimelineSegment[];
+}
+
+export interface RenderResult {
+  output_abs_path: string;
+  srt_abs_path: string;
+  encoder_used: string;
+  segments_rendered: number;
+  segments_reused_from_cache: number;
+  total_duration_ms: number;
+}
+
+export interface FfmpegCapabilities {
+  ffmpeg_path: string | null;
+  ffprobe_path: string | null;
+  has_nvenc: boolean;
+  recommended_encoder: string;
+}
+
 export interface ImportChapterResult {
   chapter: Chapter;
   imported_count: number;
@@ -345,6 +407,30 @@ export const tauriApi = {
     invoke<ChapterCostSummary>("get_chapter_cost", { chapterId }),
   generateChapterMetadata: (chapterId: string) =>
     invoke<ChapterMetadataSuggestion>("generate_chapter_metadata", { chapterId }),
+  getFfmpegCapabilities: () =>
+    invoke<FfmpegCapabilities>("get_ffmpeg_capabilities"),
+  resolveWorkspaceFile: (relPath: string) =>
+    invoke<string>("resolve_workspace_file", { relPath }),
+  synthesizeSegmentTts: (params: {
+    chapterId: string;
+    segmentId: string;
+    config: TtsConfig;
+  }) => invoke<ScriptSegmentRecord>("synthesize_segment_tts", params),
+  synthesizeChapterTts: (chapterId: string, config: TtsConfig) =>
+    invoke<ScriptSegmentRecord[]>("synthesize_chapter_tts", {
+      chapterId,
+      config,
+    }),
+  buildChapterTimeline: (chapterId: string) =>
+    invoke<TimelineDocument>("build_chapter_timeline", { chapterId }),
+  getChapterTimeline: (chapterId: string) =>
+    invoke<TimelineDocument | null>("get_chapter_timeline", { chapterId }),
+  saveChapterTimeline: (timeline: TimelineDocument) =>
+    invoke<TimelineDocument>("save_chapter_timeline", { timeline }),
+  generateChapterSrt: (chapterId: string) =>
+    invoke<string>("generate_chapter_srt", { chapterId }),
+  renderChapterVideo: (chapterId: string, preview540p: boolean) =>
+    invoke<RenderResult>("render_chapter_video", { chapterId, preview540p }),
   listJobs: (chapterId?: string) =>
     invoke<JobRecord[]>("list_jobs", { chapterId: chapterId ?? null }),
   cancelJob: (jobId: string) => invoke<boolean>("cancel_job", { jobId }),

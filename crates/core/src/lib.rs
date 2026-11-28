@@ -5,8 +5,11 @@ pub mod importer;
 pub mod job;
 pub mod models;
 pub mod process_group;
+pub mod render;
 pub mod secrets;
 pub mod settings;
+pub mod timeline;
+pub mod tts;
 pub mod worker;
 pub mod workspace;
 
