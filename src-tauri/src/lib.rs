@@ -46,6 +46,7 @@ use pipeline_core::tts::{
     synthesize_chapter_tts as core_synth_chapter_tts,
     synthesize_segment_tts as core_synth_segment_tts,
 };
+use pipeline_core::web_import::import_chapter_from_url as core_import_chapter_from_url;
 use pipeline_core::workspace::sha256_hex;
 use pipeline_core::Workspace;
 use serde::Serialize;
@@ -234,6 +235,31 @@ async fn import_chapter_from_path(
         &chapter_number,
         &chapter_title,
         &path,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_chapter_from_url(
+    state: State<'_, AppState>,
+    series_id: String,
+    chapter_number: String,
+    chapter_title: String,
+    url: String,
+    url_filter: Option<String>,
+    min_dimension: Option<u32>,
+) -> Result<ImportChapterResult, String> {
+    let ctx = state.get_or_init().await?;
+    core_import_chapter_from_url(
+        &ctx.pool,
+        &ctx.workspace,
+        &series_id,
+        &chapter_number,
+        &chapter_title,
+        &url,
+        url_filter.as_deref(),
+        min_dimension.unwrap_or(250),
     )
     .await
     .map_err(|e| e.to_string())
@@ -850,6 +876,7 @@ pub fn run() {
             update_series_config,
             list_chapters,
             import_chapter_from_path,
+            import_chapter_from_url,
             list_chapter_pages,
             reorder_chapter_pages,
             delete_chapter_page,

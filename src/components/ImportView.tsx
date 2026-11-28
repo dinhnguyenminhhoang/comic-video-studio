@@ -5,6 +5,8 @@ import {
   ArrowRight,
   FileArchive,
   FolderOpen,
+  Globe,
+  HardDrive,
   Loader2,
   Plus,
   Trash2,
@@ -35,9 +37,13 @@ export function ImportView() {
   const [newReadingDir, setNewReadingDir] = useState<ReadingDirection>("rtl");
   const [newSourceLang, setNewSourceLang] = useState("auto");
 
+  const [importMode, setImportMode] = useState<"local" | "url">("url");
   const [chapterNumber, setChapterNumber] = useState("1");
   const [chapterTitle, setChapterTitle] = useState("");
   const [sourcePath, setSourcePath] = useState("");
+  const [webUrl, setWebUrl] = useState("");
+  const [urlFilter, setUrlFilter] = useState("");
+  const [minDimension, setMinDimension] = useState(250);
   const [importing, setImporting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
@@ -124,7 +130,7 @@ export function ImportView() {
     }
   };
 
-  const handleImport = async () => {
+  const handleImportLocal = async () => {
     if (!selectedSeriesId || !chapterNumber.trim() || !sourcePath.trim()) {
       setStatusMsg("Vui lòng chọn bộ truyện, số chương và đường dẫn thư mục / .zip / .cbz.");
       return;
@@ -132,6 +138,7 @@ export function ImportView() {
     if (!isTauriRuntime()) return;
 
     setImporting(true);
+    setStatusMsg(null);
     try {
       const res = await tauriApi.importChapterFromPath({
         seriesId: selectedSeriesId,
@@ -148,6 +155,41 @@ export function ImportView() {
       );
     } catch (err) {
       setStatusMsg(`Lỗi nhập chương: ${String(err)}`);
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleImportUrl = async () => {
+    if (!selectedSeriesId || !chapterNumber.trim() || !webUrl.trim()) {
+      setStatusMsg("Vui lòng chọn bộ truyện, số chương và dán đường dẫn web truyện.");
+      return;
+    }
+    if (!isTauriRuntime()) {
+      setStatusMsg("Tính năng tải từ link web chạy qua Rust backend trong `pnpm tauri dev`.");
+      return;
+    }
+
+    setImporting(true);
+    setStatusMsg("Đang tải trang và trích xuất ảnh truyện...");
+    try {
+      const res = await tauriApi.importChapterFromUrl({
+        seriesId: selectedSeriesId,
+        chapterNumber: chapterNumber.trim(),
+        chapterTitle: chapterTitle.trim(),
+        url: webUrl.trim(),
+        urlFilter: urlFilter.trim() || null,
+        minDimension,
+      });
+      const updatedChapters = await tauriApi.listChapters(selectedSeriesId);
+      setChapters(updatedChapters);
+      setSelectedChapterId(res.chapter.id);
+      setPages(res.pages);
+      setStatusMsg(
+        `Đã tải & nhập chương ${res.chapter.number} từ web: ${res.imported_count} trang mới, bỏ qua ${res.skipped_duplicates} trang trùng.`
+      );
+    } catch (err) {
+      setStatusMsg(`Lỗi tải từ link web: ${String(err)}`);
     } finally {
       setImporting(false);
     }
@@ -243,9 +285,35 @@ export function ImportView() {
         </section>
 
         <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
-          <h3 className="text-sm font-semibold text-white">
-            2. Nhập chương (Thư mục / .zip / .cbz)
-          </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-white">2. Nhập chương</h3>
+            <div className="flex rounded-lg bg-zinc-950 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setImportMode("url")}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 ${
+                  importMode === "url"
+                    ? "bg-indigo-600 text-white"
+                    : "text-zinc-400 hover:text-white"
+                }`}
+              >
+                <Globe className="h-3.5 w-3.5" />
+                Từ link web
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportMode("local")}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 ${
+                  importMode === "local"
+                    ? "bg-indigo-600 text-white"
+                    : "text-zinc-400 hover:text-white"
+                }`}
+              >
+                <HardDrive className="h-3.5 w-3.5" />
+                Từ máy
+              </button>
+            </div>
+          </div>
 
           <div className="mt-3 space-y-3">
             <div className="grid gap-2 sm:grid-cols-3">
@@ -263,41 +331,88 @@ export function ImportView() {
               />
             </div>
 
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => handlePickSource(true)}
-                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 hover:bg-zinc-800"
-              >
-                <FolderOpen className="h-3.5 w-3.5" />
-                Chọn thư mục ảnh
-              </button>
-              <button
-                type="button"
-                onClick={() => handlePickSource(false)}
-                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 hover:bg-zinc-800"
-              >
-                <FileArchive className="h-3.5 w-3.5" />
-                Chọn file .zip / .cbz
-              </button>
-            </div>
+            {importMode === "url" ? (
+              <>
+                <textarea
+                  rows={2}
+                  value={webUrl}
+                  onChange={(e) => setWebUrl(e.target.value)}
+                  placeholder="Dán link trang chương truyện, link .zip/.cbz, hoặc danh sách link ảnh (mỗi dòng 1 URL)..."
+                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-500"
+                />
+                <div className="grid gap-2 sm:grid-cols-3">
+                  <input
+                    value={urlFilter}
+                    onChange={(e) => setUrlFilter(e.target.value)}
+                    placeholder="Lọc URL ảnh (tùy chọn, vd: cdn.)"
+                    className="rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 sm:col-span-2"
+                  />
+                  <label className="flex items-center gap-1.5 text-xs text-zinc-400">
+                    <span>Min px:</span>
+                    <input
+                      type="number"
+                      min={64}
+                      max={1000}
+                      step={50}
+                      value={minDimension}
+                      onChange={(e) => setMinDimension(Number(e.target.value))}
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-100"
+                    />
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleImportUrl}
+                  disabled={importing || !selectedSeriesId || !webUrl.trim()}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
+                >
+                  {importing ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Globe className="h-4 w-4" />
+                  )}
+                  Tải ảnh từ web &amp; chuẩn hóa PNG
+                </button>
+              </>
+            ) : (
+              <>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handlePickSource(true)}
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 hover:bg-zinc-800"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    Chọn thư mục ảnh
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handlePickSource(false)}
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 hover:bg-zinc-800"
+                  >
+                    <FileArchive className="h-3.5 w-3.5" />
+                    Chọn file .zip / .cbz
+                  </button>
+                </div>
 
-            <input
-              value={sourcePath}
-              onChange={(e) => setSourcePath(e.target.value)}
-              placeholder="Hoặc dán đường dẫn thư mục / .zip / .cbz..."
-              className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-200 placeholder-zinc-500"
-            />
+                <input
+                  value={sourcePath}
+                  onChange={(e) => setSourcePath(e.target.value)}
+                  placeholder="Hoặc dán đường dẫn thư mục / .zip / .cbz..."
+                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-200 placeholder-zinc-500"
+                />
 
-            <button
-              type="button"
-              onClick={handleImport}
-              disabled={importing || !selectedSeriesId || !sourcePath.trim()}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
-            >
-              {importing ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-              Nhập chương & chuẩn hóa PNG
-            </button>
+                <button
+                  type="button"
+                  onClick={handleImportLocal}
+                  disabled={importing || !selectedSeriesId || !sourcePath.trim()}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
+                >
+                  {importing ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                  Nhập chương &amp; chuẩn hóa PNG
+                </button>
+              </>
+            )}
           </div>
         </section>
       </div>
@@ -326,7 +441,7 @@ export function ImportView() {
 
         {pages.length === 0 ? (
           <p className="mt-4 text-xs text-zinc-500">
-            Chưa có trang nào. Hãy chọn bộ truyện và nhập một thư mục ảnh hoặc file .zip/.cbz ở trên.
+            Chưa có trang nào. Hãy chọn bộ truyện rồi dán link web hoặc chọn thư mục / .zip / .cbz ở trên.
           </p>
         ) : (
           <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6">

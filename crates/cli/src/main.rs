@@ -16,6 +16,7 @@ use pipeline_core::models::{ProviderId, ReadingDirection, TtsBackend, TtsConfig}
 use pipeline_core::render::{detect_ffmpeg_capabilities, render_chapter_video};
 use pipeline_core::timeline::build_chapter_timeline;
 use pipeline_core::tts::synthesize_chapter_tts;
+use pipeline_core::web_import::import_chapter_from_url;
 use pipeline_core::worker::WorkerClient;
 use pipeline_core::Workspace;
 use std::path::PathBuf;
@@ -94,6 +95,21 @@ enum Commands {
         title: String,
         #[arg(long)]
         input: PathBuf,
+    },
+    /// Import a chapter from a comic webpage URL or .zip/.cbz URL
+    ImportUrl {
+        #[arg(long)]
+        series_slug: String,
+        #[arg(long)]
+        number: String,
+        #[arg(long, default_value = "")]
+        title: String,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long, default_value_t = 250)]
+        min_dim: u32,
     },
     /// Run Phase 2 image pipeline (panel split + text detect + tile inpaint) for all pages in a chapter
     ProcessImages {
@@ -216,6 +232,35 @@ async fn main() -> Result<()> {
             let res = import_chapter(&pool, &ws, &series.id, &number, &title, &input).await?;
             println!(
                 "Imported chapter '{}' ({}): {} pages imported, {} duplicates skipped.",
+                res.chapter.number, res.chapter.id, res.imported_count, res.skipped_duplicates
+            );
+        }
+        Commands::ImportUrl {
+            series_slug,
+            number,
+            title,
+            url,
+            filter,
+            min_dim,
+        } => {
+            ws.ensure_initialized()?;
+            let pool = connect_and_migrate(&ws.db_path()).await?;
+            let series = get_series_by_slug(&pool, &series_slug)
+                .await?
+                .ok_or_else(|| anyhow!("Series slug not found: {series_slug}"))?;
+            let res = import_chapter_from_url(
+                &pool,
+                &ws,
+                &series.id,
+                &number,
+                &title,
+                &url,
+                filter.as_deref(),
+                min_dim,
+            )
+            .await?;
+            println!(
+                "Imported from URL chapter '{}' ({}): {} pages imported, {} duplicates skipped.",
                 res.chapter.number, res.chapter.id, res.imported_count, res.skipped_duplicates
             );
         }

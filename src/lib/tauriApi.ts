@@ -318,6 +318,14 @@ export const tauriApi = {
     chapterTitle: string;
     sourcePath: string;
   }) => invoke<ImportChapterResult>("import_chapter_from_path", params),
+  importChapterFromUrl: (params: {
+    seriesId: string;
+    chapterNumber: string;
+    chapterTitle: string;
+    url: string;
+    urlFilter?: string | null;
+    minDimension?: number;
+  }) => invoke<ImportChapterResult>("import_chapter_from_url", params),
   listChapterPages: (chapterId: string) =>
     invoke<PageItem[]>("list_chapter_pages", { chapterId }),
   reorderChapterPages: (chapterId: string, orderedPageIds: string[]) =>

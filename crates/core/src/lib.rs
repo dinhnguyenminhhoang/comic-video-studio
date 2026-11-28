@@ -10,6 +10,7 @@ pub mod secrets;
 pub mod settings;
 pub mod timeline;
 pub mod tts;
+pub mod web_import;
 pub mod worker;
 pub mod workspace;
 
