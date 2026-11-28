@@ -1,11 +1,17 @@
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use pipeline_core::ai::pipeline::{
+    run_generate_script_chapter, run_translate_chapter, run_vision_scene_chapter,
+};
 use pipeline_core::ai::verify::verify_provider_key_and_list_models;
 use pipeline_core::db::{
-    connect_and_migrate, create_series, get_series_by_slug, list_jobs, list_series,
+    connect_and_migrate, create_series, get_chapter_by_id, get_chapter_cost_summary,
+    get_series_by_id, get_series_by_slug, list_jobs, list_pages, list_series,
     recover_interrupted_jobs,
 };
+use pipeline_core::image_ops::{detect_page_text_ocr, inpaint_page_clean, split_page_panels};
 use pipeline_core::importer::import_chapter;
+use pipeline_core::job::{JobEngine, ResourceLimits};
 use pipeline_core::models::{ProviderId, ReadingDirection};
 use pipeline_core::worker::WorkerClient;
 use pipeline_core::Workspace;
@@ -86,6 +92,22 @@ enum Commands {
         #[arg(long)]
         input: PathBuf,
     },
+    /// Run Phase 2 image pipeline (panel split + text detect + tile inpaint) for all pages in a chapter
+    ProcessImages {
+        #[arg(long)]
+        chapter_id: String,
+        #[arg(long, default_value = "auto")]
+        lang: String,
+        #[arg(long, default_value_t = 1024)]
+        max_tile_size: u32,
+    },
+    /// Run Phase 3 AI pipeline (vision_scene -> translate -> script) for a chapter
+    RunAi {
+        #[arg(long)]
+        chapter_id: String,
+        #[arg(long, default_value_t = 5.0)]
+        target_minutes: f32,
+    },
     /// Verify a stored API key in Windows Credential Manager and list available models
     VerifyKey {
         #[arg(long, value_enum)]
@@ -101,7 +123,7 @@ enum Commands {
         #[arg(long, default_value = "worker/.venv/Scripts/python.exe")]
         python: PathBuf,
     },
-    /// Run pipeline steps for a chapter (Phase 2+ execution)
+    /// Run pipeline steps for a chapter
     Run {
         #[arg(long)]
         chapter: String,
@@ -178,6 +200,60 @@ async fn main() -> Result<()> {
                 res.chapter.number, res.chapter.id, res.imported_count, res.skipped_duplicates
             );
         }
+        Commands::ProcessImages {
+            chapter_id,
+            lang,
+            max_tile_size,
+        } => {
+            ws.ensure_initialized()?;
+            let pool = connect_and_migrate(&ws.db_path()).await?;
+            let chapter = get_chapter_by_id(&pool, &chapter_id)
+                .await?
+                .ok_or_else(|| anyhow!("Chapter not found: {chapter_id}"))?;
+            let series = get_series_by_id(&pool, &chapter.series_id)
+                .await?
+                .ok_or_else(|| anyhow!("Series not found: {}", chapter.series_id))?;
+            let pages = list_pages(&pool, &chapter.id, ws.root()).await?;
+            let engine = JobEngine::new(pool.clone(), ResourceLimits::default());
+
+            for page in pages {
+                let panels =
+                    split_page_panels(&pool, &ws, &engine, &page.id, series.reading_dir).await?;
+                let regions = detect_page_text_ocr(&pool, &ws, &engine, &page.id, &lang).await?;
+                let clean =
+                    inpaint_page_clean(&pool, &ws, &engine, &page.id, false, max_tile_size).await?;
+                println!(
+                    "Page #{} ({}): {} panels, {} text regions, clean={}",
+                    page.idx + 1,
+                    page.id,
+                    panels.len(),
+                    regions.len(),
+                    clean.clean_abs_path.unwrap_or_else(|| "none".into())
+                );
+            }
+        }
+        Commands::RunAi {
+            chapter_id,
+            target_minutes,
+        } => {
+            ws.ensure_initialized()?;
+            let pool = connect_and_migrate(&ws.db_path()).await?;
+            let engine = JobEngine::new(pool.clone(), ResourceLimits::default());
+            let scenes = run_vision_scene_chapter(&pool, &ws, &engine, &chapter_id).await?;
+            println!("Step 5 vision_scene: {} panels analyzed.", scenes.len());
+            let regions = run_translate_chapter(&pool, &ws, &engine, &chapter_id).await?;
+            println!("Step 6 translate: {} text regions total.", regions.len());
+            let segments =
+                run_generate_script_chapter(&pool, &ws, &engine, &chapter_id, target_minutes)
+                    .await?;
+            let cost = get_chapter_cost_summary(&pool, &chapter_id).await?;
+            println!(
+                "Step 7 script: {} segments generated. Chapter API cost: ${:.4} ({} calls).",
+                segments.len(),
+                cost.total_cost_usd,
+                cost.total_calls
+            );
+        }
         Commands::VerifyKey { provider } => {
             let res = verify_provider_key_and_list_models(provider.into()).await;
             println!("{}", serde_json::to_string_pretty(&res)?);
@@ -202,7 +278,7 @@ async fn main() -> Result<()> {
             client.shutdown().await?;
         }
         Commands::Run { chapter } => {
-            println!("Chapter '{chapter}' pipeline execution ready for Phase 2–4 step wiring.");
+            println!("Run `pipeline-cli process-images --chapter-id {chapter}` for Phase 2 steps.");
         }
     }
 

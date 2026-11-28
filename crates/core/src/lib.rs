@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod db;
+pub mod image_ops;
 pub mod importer;
 pub mod job;
 pub mod models;

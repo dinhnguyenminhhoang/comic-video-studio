@@ -87,6 +87,92 @@ export interface PageItem {
   height: number;
 }
 
+export interface PanelBbox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface PanelRecord {
+  id: string;
+  page_id: string;
+  idx: number;
+  bbox: PanelBbox;
+  locked: boolean;
+}
+
+export interface TextRegionRecord {
+  id: string;
+  page_id: string;
+  panel_id: string | null;
+  polygon: Array<[number, number]>;
+  src_text: string;
+  confidence: number;
+  translation: string;
+  speaker_id: string | null;
+  edited: boolean;
+}
+
+export interface PageCleanInfo {
+  page_id: string;
+  original_abs_path: string;
+  clean_abs_path: string | null;
+  auto_mask_abs_path: string | null;
+  user_mask_abs_path: string | null;
+}
+
+export interface CharacterRecord {
+  id: string;
+  series_id: string;
+  name: string;
+  aliases: string[];
+  description: string;
+  ref_panel_ids: string[];
+  created_at: string;
+}
+
+export interface ScriptSegmentRecord {
+  id: string;
+  chapter_id: string;
+  idx: number;
+  text: string;
+  panel_ids: string[];
+  edited: boolean;
+  audio_file: string | null;
+  duration_ms: number | null;
+  input_hash: string;
+}
+
+export interface ChapterCostSummary {
+  chapter_id: string;
+  total_calls: number;
+  tokens_in: number;
+  tokens_out: number;
+  total_cost_usd: number;
+}
+
+export interface SceneDialogue {
+  region_id: string | null;
+  speaker: string | null;
+  text_original: string;
+  text_vi: string;
+}
+
+export interface ScenePanelSummary {
+  panel_id: string;
+  scene_summary: string;
+  characters: string[];
+  emotion: string;
+  dialogues: SceneDialogue[];
+}
+
+export interface ChapterMetadataSuggestion {
+  title: string;
+  description: string;
+  tags: string[];
+}
+
 export interface ImportChapterResult {
   chapter: Chapter;
   imported_count: number;
@@ -176,6 +262,89 @@ export const tauriApi = {
     invoke<PageItem[]>("reorder_chapter_pages", { chapterId, orderedPageIds }),
   deleteChapterPage: (chapterId: string, pageId: string) =>
     invoke<PageItem[]>("delete_chapter_page", { chapterId, pageId }),
+  listPagePanels: (pageId: string) =>
+    invoke<PanelRecord[]>("list_page_panels", { pageId }),
+  detectPagePanels: (pageId: string, readingDir: ReadingDirection) =>
+    invoke<PanelRecord[]>("detect_page_panels", { pageId, readingDir }),
+  savePagePanels: (chapterId: string, pageId: string, panels: PanelRecord[]) =>
+    invoke<PanelRecord[]>("save_page_panels", { chapterId, pageId, panels }),
+  listPageTextRegions: (pageId: string) =>
+    invoke<TextRegionRecord[]>("list_page_text_regions", { pageId }),
+  detectPageText: (pageId: string, lang: string) =>
+    invoke<TextRegionRecord[]>("detect_page_text", { pageId, lang }),
+  updateTextRegion: (params: {
+    chapterId: string;
+    regionId: string;
+    srcText: string;
+    translation?: string | null;
+  }) => invoke<TextRegionRecord>("update_text_region", params),
+  deleteTextRegion: (pageId: string, regionId: string) =>
+    invoke<TextRegionRecord[]>("delete_text_region", { pageId, regionId }),
+  mergeTextRegions: (pageId: string, regionIds: string[]) =>
+    invoke<TextRegionRecord[]>("merge_text_regions", { pageId, regionIds }),
+  getPageClean: (pageId: string) =>
+    invoke<PageCleanInfo>("get_page_clean", { pageId }),
+  savePageMask: (pageId: string, base64Png: string) =>
+    invoke<PageCleanInfo>("save_page_mask", { pageId, base64Png }),
+  runInpaintPage: (params: {
+    pageId: string;
+    useUserMaskOnly: boolean;
+    maxTileSize?: number;
+  }) => invoke<PageCleanInfo>("run_inpaint_page", params),
+  listCharacters: (seriesId: string) =>
+    invoke<CharacterRecord[]>("list_characters", { seriesId }),
+  upsertCharacter: (params: {
+    id?: string | null;
+    seriesId: string;
+    name: string;
+    aliases: string[];
+    description: string;
+    refPanelIds: string[];
+  }) => invoke<CharacterRecord>("upsert_character", params),
+  deleteCharacter: (characterId: string) =>
+    invoke<void>("delete_character", { characterId }),
+  updateSeriesGlossary: (seriesId: string, glossaryJson: string) =>
+    invoke<Series>("update_series_glossary", { seriesId, glossaryJson }),
+  listChapterTextRegions: (chapterId: string) =>
+    invoke<TextRegionRecord[]>("list_chapter_text_regions", { chapterId }),
+  listChapterPanels: (chapterId: string) =>
+    invoke<PanelRecord[]>("list_chapter_panels", { chapterId }),
+  runVisionScene: (chapterId: string) =>
+    invoke<ScenePanelSummary[]>("run_vision_scene", { chapterId }),
+  runTranslate: (chapterId: string) =>
+    invoke<TextRegionRecord[]>("run_translate", { chapterId }),
+  listScriptSegments: (chapterId: string) =>
+    invoke<ScriptSegmentRecord[]>("list_script_segments", { chapterId }),
+  runGenerateScript: (chapterId: string, targetMinutes: number) =>
+    invoke<ScriptSegmentRecord[]>("run_generate_script", {
+      chapterId,
+      targetMinutes,
+    }),
+  updateScriptSegment: (params: {
+    chapterId: string;
+    segmentId: string;
+    text: string;
+    panelIds?: string[] | null;
+  }) => invoke<ScriptSegmentRecord>("update_script_segment", params),
+  rewriteScriptSegment: (params: {
+    chapterId: string;
+    segmentId: string;
+    instruction: string;
+  }) => invoke<ScriptSegmentRecord>("rewrite_script_segment", params),
+  deleteScriptSegment: (chapterId: string, segmentId: string) =>
+    invoke<ScriptSegmentRecord[]>("delete_script_segment", {
+      chapterId,
+      segmentId,
+    }),
+  reorderScriptSegments: (chapterId: string, orderedIds: string[]) =>
+    invoke<ScriptSegmentRecord[]>("reorder_script_segments", {
+      chapterId,
+      orderedIds,
+    }),
+  getChapterCost: (chapterId: string) =>
+    invoke<ChapterCostSummary>("get_chapter_cost", { chapterId }),
+  generateChapterMetadata: (chapterId: string) =>
+    invoke<ChapterMetadataSuggestion>("generate_chapter_metadata", { chapterId }),
   listJobs: (chapterId?: string) =>
     invoke<JobRecord[]>("list_jobs", { chapterId: chapterId ?? null }),
   cancelJob: (jobId: string) => invoke<boolean>("cancel_job", { jobId }),

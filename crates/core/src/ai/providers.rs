@@ -1,0 +1,565 @@
+use crate::ai::{
+    ChatMessage, ContentPart, LlmProvider, ModelInfo, ProviderCaps, UnifiedRequest, UnifiedResponse,
+};
+use crate::models::{PanelBbox, ProviderId, TokenUsage};
+use crate::secrets::{get_provider_api_key, redact_secrets};
+use anyhow::{anyhow, Context, Result};
+use async_trait::async_trait;
+use base64::Engine as _;
+use image::imageops::FilterType;
+use image::ImageFormat;
+use reqwest::Client;
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use std::io::Cursor;
+use std::path::Path;
+use std::time::Duration;
+
+fn build_client(read_timeout_secs: u64) -> Result<Client> {
+    Ok(Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(read_timeout_secs))
+        .build()?)
+}
+
+/// Crops an optional panel bounding box from `image_path`, resizes longest edge <= 1024 px,
+/// and encodes as JPEG base64 (Plan Section 6).
+pub fn prepare_image_jpeg_base64(image_path: &Path, bbox: Option<&PanelBbox>) -> Result<String> {
+    let mut img = image::open(image_path)
+        .with_context(|| format!("Failed to open image for Vision: {}", image_path.display()))?;
+
+    if let Some(b) = bbox {
+        let iw = img.width();
+        let ih = img.height();
+        let x = (b.x.max(0) as u32).min(iw.saturating_sub(1));
+        let y = (b.y.max(0) as u32).min(ih.saturating_sub(1));
+        let w = (b.w.max(1) as u32).min(iw.saturating_sub(x));
+        let h = (b.h.max(1) as u32).min(ih.saturating_sub(y));
+        if w > 0 && h > 0 {
+            img = img.crop_imm(x, y, w, h);
+        }
+    }
+
+    let max_dim = img.width().max(img.height());
+    if max_dim > 1024 {
+        let scale = 1024.0 / max_dim as f32;
+        let nw = ((img.width() as f32 * scale).round() as u32).max(1);
+        let nh = ((img.height() as f32 * scale).round() as u32).max(1);
+        img = img.resize(nw, nh, FilterType::Triangle);
+    }
+
+    let mut buf = Cursor::new(Vec::new());
+    img.to_rgb8().write_to(&mut buf, ImageFormat::Jpeg)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(buf.get_ref()))
+}
+
+fn encode_part_image(path: &Path) -> Result<String> {
+    prepare_image_jpeg_base64(path, None)
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpLlmProvider {
+    provider: ProviderId,
+    api_key: String,
+    base_url: Option<String>,
+}
+
+impl HttpLlmProvider {
+    pub fn from_keyring(provider: ProviderId) -> Result<Self> {
+        let api_key = get_provider_api_key(provider)?
+            .ok_or_else(|| anyhow!("Chưa cấu hình API key cho provider {:?}", provider))?;
+        Ok(Self {
+            provider,
+            api_key,
+            base_url: None,
+        })
+    }
+
+    pub fn with_key_and_base_url(
+        provider: ProviderId,
+        api_key: impl Into<String>,
+        base_url: Option<String>,
+    ) -> Self {
+        Self {
+            provider,
+            api_key: api_key.into(),
+            base_url,
+        }
+    }
+
+    async fn generate_openai(&self, req: &UnifiedRequest) -> Result<UnifiedResponse> {
+        let client = build_client(120)?;
+        let url = self
+            .base_url
+            .clone()
+            .unwrap_or_else(|| "https://api.openai.com/v1/chat/completions".to_string());
+
+        let mut messages = vec![json!({
+            "role": "system",
+            "content": req.system,
+        })];
+
+        for msg in &req.messages {
+            let mut content = Vec::new();
+            for part in &msg.parts {
+                if let Some(t) = &part.text {
+                    content.push(json!({ "type": "text", "text": t }));
+                }
+                if let Some(p) = &part.image_path {
+                    let b64 = encode_part_image(p)?;
+                    content.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": format!("data:image/jpeg;base64,{b64}") }
+                    }));
+                }
+            }
+            messages.push(json!({ "role": msg.role, "content": content }));
+        }
+
+        let mut body = json!({
+            "model": req.model,
+            "messages": messages,
+        });
+        if let Some(temp) = req.temperature {
+            body["temperature"] = json!(temp);
+        }
+        if let Some(max_tok) = req.max_tokens {
+            body["max_tokens"] = json!(max_tok);
+        }
+        if let Some(schema) = &req.json_schema {
+            body["response_format"] = json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "structured_output",
+                    "strict": false,
+                    "schema": schema,
+                }
+            });
+        }
+
+        let resp = client
+            .post(&url)
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!(
+                "OpenAI HTTP {}: {}",
+                status.as_u16(),
+                redact_secrets(&text.chars().take(400).collect::<String>())
+            ));
+        }
+
+        let val: Value = serde_json::from_str(&text)?;
+        let choice = val
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .ok_or_else(|| anyhow!("OpenAI returned empty choices"))?;
+        let finish_reason = choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("stop")
+            .to_string();
+        if finish_reason == "content_filter" {
+            return Err(anyhow!("CONTENT_REFUSED: OpenAI content_filter"));
+        }
+
+        let raw_text = choice
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        let parsed_json = raw_text
+            .as_deref()
+            .and_then(|s| parse_json_lenient(s).ok());
+        let usage = TokenUsage {
+            input_tokens: val
+                .get("usage")
+                .and_then(|u| u.get("prompt_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            output_tokens: val
+                .get("usage")
+                .and_then(|u| u.get("completion_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        };
+
+        Ok(UnifiedResponse {
+            text: raw_text,
+            json: parsed_json,
+            usage,
+            finish_reason,
+            raw_id: val.get("id").and_then(Value::as_str).map(String::from),
+        })
+    }
+
+    async fn generate_anthropic(&self, req: &UnifiedRequest) -> Result<UnifiedResponse> {
+        let client = build_client(120)?;
+        let url = self
+            .base_url
+            .clone()
+            .unwrap_or_else(|| "https://api.anthropic.com/v1/messages".to_string());
+
+        let mut messages = Vec::new();
+        for msg in &req.messages {
+            let mut content = Vec::new();
+            for part in &msg.parts {
+                if let Some(p) = &part.image_path {
+                    let b64 = encode_part_image(p)?;
+                    content.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": b64,
+                        }
+                    }));
+                }
+                if let Some(t) = &part.text {
+                    content.push(json!({ "type": "text", "text": t }));
+                }
+            }
+            messages.push(json!({ "role": msg.role, "content": content }));
+        }
+
+        let mut body = json!({
+            "model": req.model,
+            "system": req.system,
+            "max_tokens": req.max_tokens.unwrap_or(4096),
+            "messages": messages,
+        });
+        if let Some(temp) = req.temperature {
+            body["temperature"] = json!(temp);
+        }
+        if let Some(schema) = &req.json_schema {
+            body["tools"] = json!([{
+                "name": "structured_output",
+                "description": "Return the structured JSON response matching the schema.",
+                "input_schema": schema,
+            }]);
+            body["tool_choice"] = json!({ "type": "tool", "name": "structured_output" });
+        }
+
+        let resp = client
+            .post(&url)
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!(
+                "Anthropic HTTP {}: {}",
+                status.as_u16(),
+                redact_secrets(&text.chars().take(400).collect::<String>())
+            ));
+        }
+
+        let val: Value = serde_json::from_str(&text)?;
+        let finish_reason = val
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("end_turn")
+            .to_string();
+        if finish_reason == "refusal" {
+            return Err(anyhow!("CONTENT_REFUSED: Anthropic refusal"));
+        }
+
+        let mut raw_text = None;
+        let mut parsed_json = None;
+        if let Some(blocks) = val.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                match b.get("type").and_then(Value::as_str) {
+                    Some("tool_use") => {
+                        if let Some(input) = b.get("input") {
+                            parsed_json = Some(input.clone());
+                            raw_text = Some(input.to_string());
+                        }
+                    }
+                    Some("text") => {
+                        if let Some(t) = b.get("text").and_then(Value::as_str) {
+                            raw_text = Some(t.to_string());
+                            if parsed_json.is_none() {
+                                parsed_json = parse_json_lenient(t).ok();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let usage = TokenUsage {
+            input_tokens: val
+                .get("usage")
+                .and_then(|u| u.get("input_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            output_tokens: val
+                .get("usage")
+                .and_then(|u| u.get("output_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        };
+
+        Ok(UnifiedResponse {
+            text: raw_text,
+            json: parsed_json,
+            usage,
+            finish_reason,
+            raw_id: val.get("id").and_then(Value::as_str).map(String::from),
+        })
+    }
+
+    async fn generate_gemini(&self, req: &UnifiedRequest) -> Result<UnifiedResponse> {
+        let client = build_client(120)?;
+        let url = self.base_url.clone().unwrap_or_else(|| {
+            format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+                req.model
+            )
+        });
+
+        let mut contents = Vec::new();
+        for msg in &req.messages {
+            let role = if msg.role == "assistant" { "model" } else { "user" };
+            let mut parts = Vec::new();
+            for part in &msg.parts {
+                if let Some(t) = &part.text {
+                    parts.push(json!({ "text": t }));
+                }
+                if let Some(p) = &part.image_path {
+                    let b64 = encode_part_image(p)?;
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": "image/jpeg",
+                            "data": b64,
+                        }
+                    }));
+                }
+            }
+            contents.push(json!({ "role": role, "parts": parts }));
+        }
+
+        let mut gen_cfg = json!({});
+        if let Some(temp) = req.temperature {
+            gen_cfg["temperature"] = json!(temp);
+        }
+        if let Some(max_tok) = req.max_tokens {
+            gen_cfg["maxOutputTokens"] = json!(max_tok);
+        }
+        if let Some(schema) = &req.json_schema {
+            gen_cfg["responseMimeType"] = json!("application/json");
+            gen_cfg["responseSchema"] = schema.clone();
+        }
+
+        let body = json!({
+            "systemInstruction": { "parts": [{ "text": req.system }] },
+            "contents": contents,
+            "generationConfig": gen_cfg,
+        });
+
+        let resp = client
+            .post(&url)
+            .header("x-goog-api-key", &self.api_key)
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!(
+                "Gemini HTTP {}: {}",
+                status.as_u16(),
+                redact_secrets(&text.chars().take(400).collect::<String>())
+            ));
+        }
+
+        let val: Value = serde_json::from_str(&text)?;
+        let candidate = val
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .ok_or_else(|| anyhow!("Gemini returned empty candidates"))?;
+
+        let finish_reason = candidate
+            .get("finishReason")
+            .and_then(Value::as_str)
+            .unwrap_or("STOP")
+            .to_string();
+        if matches!(
+            finish_reason.as_str(),
+            "SAFETY" | "PROHIBITED_CONTENT" | "RECITATION"
+        ) {
+            return Err(anyhow!("CONTENT_REFUSED: Gemini {finish_reason}"));
+        }
+
+        let raw_text = candidate
+            .get("content")
+            .and_then(|c| c.get("parts"))
+            .and_then(Value::as_array)
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+        let parsed_json = raw_text
+            .as_deref()
+            .and_then(|s| parse_json_lenient(s).ok());
+
+        let usage = TokenUsage {
+            input_tokens: val
+                .get("usageMetadata")
+                .and_then(|u| u.get("promptTokenCount"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            output_tokens: val
+                .get("usageMetadata")
+                .and_then(|u| u.get("candidatesTokenCount"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        };
+
+        Ok(UnifiedResponse {
+            text: raw_text,
+            json: parsed_json,
+            usage,
+            finish_reason,
+            raw_id: val.get("responseId").and_then(Value::as_str).map(String::from),
+        })
+    }
+}
+
+#[async_trait]
+impl LlmProvider for HttpLlmProvider {
+    fn id(&self) -> ProviderId {
+        self.provider
+    }
+
+    fn caps(&self, _model: &str) -> ProviderCaps {
+        ProviderCaps {
+            vision: true,
+            json_schema: true,
+            max_images: 8,
+        }
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        let res = crate::ai::verify::verify_provider_key_and_list_models(self.provider).await;
+        if !res.ok {
+            return Err(anyhow!(
+                res.error.unwrap_or_else(|| "Model list failed".into())
+            ));
+        }
+        Ok(res
+            .models
+            .into_iter()
+            .map(|id| ModelInfo {
+                display_name: id.clone(),
+                caps: self.caps(&id),
+                id,
+            })
+            .collect())
+    }
+
+    async fn generate(&self, req: UnifiedRequest) -> Result<UnifiedResponse> {
+        match self.provider {
+            ProviderId::OpenAi => self.generate_openai(&req).await,
+            ProviderId::Anthropic => self.generate_anthropic(&req).await,
+            ProviderId::Gemini => self.generate_gemini(&req).await,
+        }
+    }
+}
+
+/// Strips optional markdown ```json fences and parses JSON.
+pub fn parse_json_lenient(raw: &str) -> Result<Value> {
+    let trimmed = raw.trim();
+    let cleaned = if let Some(rest) = trimmed.strip_prefix("```json") {
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else if let Some(rest) = trimmed.strip_prefix("```") {
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else {
+        trimmed
+    };
+    Ok(serde_json::from_str(cleaned)?)
+}
+
+/// Calls `provider.generate` and deserializes into `T`.
+/// Plan Section 6: if JSON fails schema/serde validation, retries ONCE with the validation error,
+/// and fails permanently if the second attempt is still invalid.
+pub async fn generate_validated_json<T: DeserializeOwned>(
+    provider: &dyn LlmProvider,
+    mut req: UnifiedRequest,
+) -> Result<(T, UnifiedResponse)> {
+    let first = provider.generate(req.clone()).await?;
+    let first_val = first
+        .json
+        .clone()
+        .or_else(|| first.text.as_deref().and_then(|s| parse_json_lenient(s).ok()));
+
+    match first_val {
+        Some(v) => match serde_json::from_value::<T>(v) {
+            Ok(parsed) => return Ok((parsed, first)),
+            Err(err) => {
+                // Retry once with validation error feedback
+                req.messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    parts: vec![ContentPart {
+                        text: first.text.clone().or_else(|| Some("{}".into())),
+                        image_path: None,
+                    }],
+                });
+                req.messages.push(ChatMessage {
+                    role: "user".into(),
+                    parts: vec![ContentPart {
+                        text: Some(format!(
+                            "Your previous JSON failed schema validation: {err}. Please return ONLY valid JSON matching the exact schema."
+                        )),
+                        image_path: None,
+                    }],
+                });
+            }
+        },
+        None => {
+            req.messages.push(ChatMessage {
+                role: "user".into(),
+                parts: vec![ContentPart {
+                    text: Some("Your previous response was not valid JSON. Return ONLY strictly valid JSON matching the schema.".into()),
+                    image_path: None,
+                }],
+            });
+        }
+    }
+
+    let second = provider.generate(req).await?;
+    let second_val = second
+        .json
+        .clone()
+        .or_else(|| second.text.as_deref().and_then(|s| parse_json_lenient(s).ok()))
+        .ok_or_else(|| anyhow!("JSON validation failed twice: response was not valid JSON"))?;
+    let parsed: T = serde_json::from_value(second_val)
+        .map_err(|e| anyhow!("JSON validation failed twice: {e}"))?;
+    Ok((parsed, second))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_fenced_and_raw_json() {
+        let fenced = "```json\n{\"ok\": true, \"n\": 3}\n```";
+        let v = parse_json_lenient(fenced).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["n"], 3);
+    }
+}

@@ -1,4 +1,7 @@
-use crate::models::{Chapter, JobRecord, JobStatus, Page, ReadingDirection, Series};
+use crate::models::{
+    Chapter, ChapterCostSummary, CharacterRecord, JobRecord, JobStatus, Page, PanelBbox,
+    PanelRecord, ProviderId, ReadingDirection, ScriptSegmentRecord, Series, TextRegionRecord,
+};
 use anyhow::{Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 pub use sqlx::SqlitePool;
@@ -495,4 +498,808 @@ pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<()
     .execute(pool)
     .await?;
     Ok(())
+}
+
+pub async fn get_page_by_id(
+    pool: &SqlitePool,
+    page_id: &str,
+    workspace_root: &Path,
+) -> Result<Option<Page>> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, chapter_id, idx, file, hash, width, height
+        FROM pages
+        WHERE id = ?
+        "#,
+    )
+    .bind(page_id)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.map(|r| {
+        let rel: String = r.get("file");
+        let abs = workspace_root.join(&rel).display().to_string();
+        Page {
+            id: r.get("id"),
+            chapter_id: r.get("chapter_id"),
+            idx: r.get("idx"),
+            file: rel,
+            abs_path: abs,
+            hash: r.get("hash"),
+            width: r.get("width"),
+            height: r.get("height"),
+        }
+    }))
+}
+
+pub async fn list_panels(pool: &SqlitePool, page_id: &str) -> Result<Vec<PanelRecord>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, page_id, idx, bbox_json, locked
+        FROM panels
+        WHERE page_id = ?
+        ORDER BY idx ASC
+        "#,
+    )
+    .bind(page_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let bbox_raw: String = r.get("bbox_json");
+            let bbox: PanelBbox = serde_json::from_str(&bbox_raw).unwrap_or(PanelBbox {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            });
+            let locked_int: i64 = r.get("locked");
+            PanelRecord {
+                id: r.get("id"),
+                page_id: r.get("page_id"),
+                idx: r.get("idx"),
+                bbox,
+                locked: locked_int != 0,
+            }
+        })
+        .collect())
+}
+
+/// Replaces unlocked panels with freshly detected panels while preserving user-locked panels.
+pub async fn replace_unlocked_panels(
+    pool: &SqlitePool,
+    page_id: &str,
+    detected: &[PanelBbox],
+) -> Result<Vec<PanelRecord>> {
+    let locked_existing: Vec<PanelRecord> = list_panels(pool, page_id)
+        .await?
+        .into_iter()
+        .filter(|p| p.locked)
+        .collect();
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM panels WHERE page_id = ? AND locked = 0")
+        .bind(page_id)
+        .execute(&mut *tx)
+        .await?;
+
+    if locked_existing.is_empty() {
+        for (i, bbox) in detected.iter().enumerate() {
+            let id = uuid::Uuid::new_v4().to_string();
+            let bbox_json = serde_json::to_string(bbox)?;
+            sqlx::query(
+                "INSERT INTO panels (id, page_id, idx, bbox_json, locked) VALUES (?, ?, ?, ?, 0)",
+            )
+            .bind(&id)
+            .bind(page_id)
+            .bind(i as i64)
+            .bind(&bbox_json)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    list_panels(pool, page_id).await
+}
+
+pub async fn save_page_panels(
+    pool: &SqlitePool,
+    page_id: &str,
+    panels: &[PanelRecord],
+) -> Result<Vec<PanelRecord>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM panels WHERE page_id = ?")
+        .bind(page_id)
+        .execute(&mut *tx)
+        .await?;
+
+    for (i, panel) in panels.iter().enumerate() {
+        let id = if panel.id.trim().is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            panel.id.clone()
+        };
+        let bbox_json = serde_json::to_string(&panel.bbox)?;
+        sqlx::query(
+            "INSERT INTO panels (id, page_id, idx, bbox_json, locked) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(page_id)
+        .bind(i as i64)
+        .bind(&bbox_json)
+        .bind(if panel.locked { 1i64 } else { 0i64 })
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    list_panels(pool, page_id).await
+}
+
+pub async fn list_text_regions(pool: &SqlitePool, page_id: &str) -> Result<Vec<TextRegionRecord>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, page_id, panel_id, polygon_json, src_text, confidence, translation, speaker_id, edited
+        FROM text_regions
+        WHERE page_id = ?
+        ORDER BY rowid ASC
+        "#,
+    )
+    .bind(page_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let poly_raw: String = r.get("polygon_json");
+            let polygon: Vec<[i32; 2]> = serde_json::from_str(&poly_raw).unwrap_or_default();
+            let edited_int: i64 = r.get("edited");
+            TextRegionRecord {
+                id: r.get("id"),
+                page_id: r.get("page_id"),
+                panel_id: r.get("panel_id"),
+                polygon,
+                src_text: r.get("src_text"),
+                confidence: r.get("confidence"),
+                translation: r.get("translation"),
+                speaker_id: r.get("speaker_id"),
+                edited: edited_int != 0,
+            }
+        })
+        .collect())
+}
+
+pub async fn replace_unedited_text_regions(
+    pool: &SqlitePool,
+    page_id: &str,
+    regions: &[(Option<String>, Vec<[i32; 2]>, String, f64)],
+) -> Result<Vec<TextRegionRecord>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM text_regions WHERE page_id = ? AND edited = 0")
+        .bind(page_id)
+        .execute(&mut *tx)
+        .await?;
+
+    for (panel_id, polygon, src_text, confidence) in regions {
+        let id = uuid::Uuid::new_v4().to_string();
+        let poly_json = serde_json::to_string(polygon)?;
+        sqlx::query(
+            r#"
+            INSERT INTO text_regions (id, page_id, panel_id, polygon_json, src_text, confidence, edited)
+            VALUES (?, ?, ?, ?, ?, ?, 0)
+            "#,
+        )
+        .bind(&id)
+        .bind(page_id)
+        .bind(panel_id)
+        .bind(&poly_json)
+        .bind(src_text)
+        .bind(confidence)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    list_text_regions(pool, page_id).await
+}
+
+pub async fn update_text_region(
+    pool: &SqlitePool,
+    region_id: &str,
+    src_text: &str,
+    translation: Option<&str>,
+) -> Result<TextRegionRecord> {
+    if let Some(tr) = translation {
+        sqlx::query(
+            "UPDATE text_regions SET src_text = ?, translation = ?, edited = 1 WHERE id = ?",
+        )
+        .bind(src_text)
+        .bind(tr)
+        .bind(region_id)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query("UPDATE text_regions SET src_text = ?, edited = 1 WHERE id = ?")
+            .bind(src_text)
+            .bind(region_id)
+            .execute(pool)
+            .await?;
+    }
+
+    let r = sqlx::query(
+        r#"
+        SELECT id, page_id, panel_id, polygon_json, src_text, confidence, translation, speaker_id, edited
+        FROM text_regions WHERE id = ?
+        "#,
+    )
+    .bind(region_id)
+    .fetch_one(pool)
+    .await?;
+
+    let poly_raw: String = r.get("polygon_json");
+    Ok(TextRegionRecord {
+        id: r.get("id"),
+        page_id: r.get("page_id"),
+        panel_id: r.get("panel_id"),
+        polygon: serde_json::from_str(&poly_raw).unwrap_or_default(),
+        src_text: r.get("src_text"),
+        confidence: r.get("confidence"),
+        translation: r.get("translation"),
+        speaker_id: r.get("speaker_id"),
+        edited: r.get::<i64, _>("edited") != 0,
+    })
+}
+
+pub async fn delete_text_region(pool: &SqlitePool, region_id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM text_regions WHERE id = ?")
+        .bind(region_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn merge_text_regions(
+    pool: &SqlitePool,
+    page_id: &str,
+    region_ids: &[String],
+) -> Result<Vec<TextRegionRecord>> {
+    if region_ids.len() < 2 {
+        return list_text_regions(pool, page_id).await;
+    }
+
+    let all = list_text_regions(pool, page_id).await?;
+    let selected: Vec<&TextRegionRecord> = all
+        .iter()
+        .filter(|r| region_ids.iter().any(|id| id == &r.id))
+        .collect();
+    if selected.len() < 2 {
+        return Ok(all);
+    }
+
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    let mut texts = Vec::new();
+    let mut conf_sum = 0.0;
+
+    for r in &selected {
+        for pt in &r.polygon {
+            min_x = min_x.min(pt[0]);
+            min_y = min_y.min(pt[1]);
+            max_x = max_x.max(pt[0]);
+            max_y = max_y.max(pt[1]);
+        }
+        if !r.src_text.trim().is_empty() {
+            texts.push(r.src_text.trim().to_string());
+        }
+        conf_sum += r.confidence;
+    }
+
+    let merged_poly = if min_x <= max_x && min_y <= max_y {
+        vec![[min_x, min_y], [max_x, min_y], [max_x, max_y], [min_x, max_y]]
+    } else {
+        vec![]
+    };
+    let merged_text = texts.join(" ");
+    let avg_conf = conf_sum / selected.len() as f64;
+    let keep_id = &selected[0].id;
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE text_regions SET polygon_json = ?, src_text = ?, confidence = ?, edited = 1 WHERE id = ?",
+    )
+    .bind(serde_json::to_string(&merged_poly)?)
+    .bind(&merged_text)
+    .bind(avg_conf)
+    .bind(keep_id)
+    .execute(&mut *tx)
+    .await?;
+
+    for other in &selected[1..] {
+        sqlx::query("DELETE FROM text_regions WHERE id = ?")
+            .bind(&other.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    list_text_regions(pool, page_id).await
+}
+
+// --- Phase 3: Characters, Glossary, Script Segments & API Costs ---
+
+pub async fn list_characters(pool: &SqlitePool, series_id: &str) -> Result<Vec<CharacterRecord>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, series_id, name, aliases_json, description, ref_panel_ids_json, created_at
+        FROM characters
+        WHERE series_id = ?
+        ORDER BY name ASC
+        "#,
+    )
+    .bind(series_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let aliases_raw: String = r.get("aliases_json");
+            let ref_raw: String = r.get("ref_panel_ids_json");
+            CharacterRecord {
+                id: r.get("id"),
+                series_id: r.get("series_id"),
+                name: r.get("name"),
+                aliases: serde_json::from_str(&aliases_raw).unwrap_or_default(),
+                description: r.get("description"),
+                ref_panel_ids: serde_json::from_str(&ref_raw).unwrap_or_default(),
+                created_at: r.get("created_at"),
+            }
+        })
+        .collect())
+}
+
+pub async fn upsert_character(
+    pool: &SqlitePool,
+    id: Option<&str>,
+    series_id: &str,
+    name: &str,
+    aliases: &[String],
+    description: &str,
+    ref_panel_ids: &[String],
+) -> Result<CharacterRecord> {
+    let aliases_json = serde_json::to_string(aliases)?;
+    let refs_json = serde_json::to_string(ref_panel_ids)?;
+    let char_id = match id {
+        Some(existing) if !existing.trim().is_empty() => {
+            sqlx::query(
+                r#"
+                UPDATE characters
+                SET name = ?, aliases_json = ?, description = ?, ref_panel_ids_json = ?
+                WHERE id = ? AND series_id = ?
+                "#,
+            )
+            .bind(name.trim())
+            .bind(&aliases_json)
+            .bind(description.trim())
+            .bind(&refs_json)
+            .bind(existing)
+            .bind(series_id)
+            .execute(pool)
+            .await?;
+            existing.to_string()
+        }
+        _ => {
+            let new_id = uuid::Uuid::new_v4().to_string();
+            sqlx::query(
+                r#"
+                INSERT INTO characters (id, series_id, name, aliases_json, description, ref_panel_ids_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&new_id)
+            .bind(series_id)
+            .bind(name.trim())
+            .bind(&aliases_json)
+            .bind(description.trim())
+            .bind(&refs_json)
+            .execute(pool)
+            .await?;
+            new_id
+        }
+    };
+
+    let r = sqlx::query(
+        "SELECT id, series_id, name, aliases_json, description, ref_panel_ids_json, created_at FROM characters WHERE id = ?",
+    )
+    .bind(&char_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(CharacterRecord {
+        id: r.get("id"),
+        series_id: r.get("series_id"),
+        name: r.get("name"),
+        aliases: serde_json::from_str(&r.get::<String, _>("aliases_json")).unwrap_or_default(),
+        description: r.get("description"),
+        ref_panel_ids: serde_json::from_str(&r.get::<String, _>("ref_panel_ids_json"))
+            .unwrap_or_default(),
+        created_at: r.get("created_at"),
+    })
+}
+
+pub async fn delete_character(pool: &SqlitePool, character_id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM characters WHERE id = ?")
+        .bind(character_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn update_series_glossary(
+    pool: &SqlitePool,
+    series_id: &str,
+    glossary_json: &str,
+) -> Result<Series> {
+    // Validate JSON object before saving
+    let _: serde_json::Value = serde_json::from_str(glossary_json)?;
+    sqlx::query(
+        "UPDATE series SET glossary_json = ?, updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(glossary_json)
+    .bind(series_id)
+    .execute(pool)
+    .await?;
+    get_series_by_id(pool, series_id)
+        .await?
+        .context("Series not found")
+}
+
+pub async fn list_previous_chapter_summaries(
+    pool: &SqlitePool,
+    series_id: &str,
+    current_chapter_id: &str,
+    limit: i64,
+) -> Result<Vec<(String, String)>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT number, summary
+        FROM chapters
+        WHERE series_id = ? AND id != ? AND TRIM(summary) != ''
+        ORDER BY created_at DESC
+        LIMIT ?
+        "#,
+    )
+    .bind(series_id)
+    .bind(current_chapter_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out: Vec<(String, String)> = rows
+        .into_iter()
+        .map(|r| (r.get("number"), r.get("summary")))
+        .collect();
+    out.reverse();
+    Ok(out)
+}
+
+pub async fn update_chapter_summary(
+    pool: &SqlitePool,
+    chapter_id: &str,
+    summary: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE chapters SET summary = ?, updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(summary.trim())
+    .bind(chapter_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn list_chapter_panels(pool: &SqlitePool, chapter_id: &str) -> Result<Vec<PanelRecord>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT pa.id, pa.page_id, pa.idx, pa.bbox_json, pa.locked
+        FROM panels pa
+        INNER JOIN pages pg ON pg.id = pa.page_id
+        WHERE pg.chapter_id = ?
+        ORDER BY pg.idx ASC, pa.idx ASC
+        "#,
+    )
+    .bind(chapter_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let bbox_raw: String = r.get("bbox_json");
+            let bbox: PanelBbox = serde_json::from_str(&bbox_raw).unwrap_or(PanelBbox {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            });
+            PanelRecord {
+                id: r.get("id"),
+                page_id: r.get("page_id"),
+                idx: r.get("idx"),
+                bbox,
+                locked: r.get::<i64, _>("locked") != 0,
+            }
+        })
+        .collect())
+}
+
+pub async fn list_chapter_text_regions(
+    pool: &SqlitePool,
+    chapter_id: &str,
+) -> Result<Vec<TextRegionRecord>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT tr.id, tr.page_id, tr.panel_id, tr.polygon_json, tr.src_text, tr.confidence,
+               tr.translation, tr.speaker_id, tr.edited
+        FROM text_regions tr
+        INNER JOIN pages pg ON pg.id = tr.page_id
+        WHERE pg.chapter_id = ?
+        ORDER BY pg.idx ASC, tr.rowid ASC
+        "#,
+    )
+    .bind(chapter_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let poly_raw: String = r.get("polygon_json");
+            TextRegionRecord {
+                id: r.get("id"),
+                page_id: r.get("page_id"),
+                panel_id: r.get("panel_id"),
+                polygon: serde_json::from_str(&poly_raw).unwrap_or_default(),
+                src_text: r.get("src_text"),
+                confidence: r.get("confidence"),
+                translation: r.get("translation"),
+                speaker_id: r.get("speaker_id"),
+                edited: r.get::<i64, _>("edited") != 0,
+            }
+        })
+        .collect())
+}
+
+pub async fn list_script_segments(
+    pool: &SqlitePool,
+    chapter_id: &str,
+) -> Result<Vec<ScriptSegmentRecord>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, chapter_id, idx, text, panel_ids_json, edited, audio_file, duration_ms, input_hash
+        FROM script_segments
+        WHERE chapter_id = ?
+        ORDER BY idx ASC
+        "#,
+    )
+    .bind(chapter_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let pids_raw: String = r.get("panel_ids_json");
+            ScriptSegmentRecord {
+                id: r.get("id"),
+                chapter_id: r.get("chapter_id"),
+                idx: r.get("idx"),
+                text: r.get("text"),
+                panel_ids: serde_json::from_str(&pids_raw).unwrap_or_default(),
+                edited: r.get::<i64, _>("edited") != 0,
+                audio_file: r.get("audio_file"),
+                duration_ms: r.get("duration_ms"),
+                input_hash: r.get("input_hash"),
+            }
+        })
+        .collect())
+}
+
+/// Replaces unedited script segments while preserving user-edited segments (`edited = 1`).
+pub async fn replace_unedited_script_segments(
+    pool: &SqlitePool,
+    chapter_id: &str,
+    segments: &[(String, Vec<String>, String)],
+) -> Result<Vec<ScriptSegmentRecord>> {
+    let edited_existing: Vec<ScriptSegmentRecord> = list_script_segments(pool, chapter_id)
+        .await?
+        .into_iter()
+        .filter(|s| s.edited)
+        .collect();
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM script_segments WHERE chapter_id = ? AND edited = 0")
+        .bind(chapter_id)
+        .execute(&mut *tx)
+        .await?;
+
+    if edited_existing.is_empty() {
+        for (i, (text, panel_ids, input_hash)) in segments.iter().enumerate() {
+            let id = uuid::Uuid::new_v4().to_string();
+            let pids_json = serde_json::to_string(panel_ids)?;
+            sqlx::query(
+                r#"
+                INSERT INTO script_segments (id, chapter_id, idx, text, panel_ids_json, edited, input_hash)
+                VALUES (?, ?, ?, ?, ?, 0, ?)
+                "#,
+            )
+            .bind(&id)
+            .bind(chapter_id)
+            .bind(i as i64)
+            .bind(text.trim())
+            .bind(&pids_json)
+            .bind(input_hash)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    list_script_segments(pool, chapter_id).await
+}
+
+pub async fn update_script_segment(
+    pool: &SqlitePool,
+    segment_id: &str,
+    text: &str,
+    panel_ids: Option<&[String]>,
+    input_hash: &str,
+) -> Result<ScriptSegmentRecord> {
+    if let Some(pids) = panel_ids {
+        let pids_json = serde_json::to_string(pids)?;
+        sqlx::query(
+            "UPDATE script_segments SET text = ?, panel_ids_json = ?, edited = 1, input_hash = ? WHERE id = ?",
+        )
+        .bind(text.trim())
+        .bind(&pids_json)
+        .bind(input_hash)
+        .bind(segment_id)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE script_segments SET text = ?, edited = 1, input_hash = ? WHERE id = ?",
+        )
+        .bind(text.trim())
+        .bind(input_hash)
+        .bind(segment_id)
+        .execute(pool)
+        .await?;
+    }
+
+    let r = sqlx::query(
+        r#"
+        SELECT id, chapter_id, idx, text, panel_ids_json, edited, audio_file, duration_ms, input_hash
+        FROM script_segments WHERE id = ?
+        "#,
+    )
+    .bind(segment_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(ScriptSegmentRecord {
+        id: r.get("id"),
+        chapter_id: r.get("chapter_id"),
+        idx: r.get("idx"),
+        text: r.get("text"),
+        panel_ids: serde_json::from_str(&r.get::<String, _>("panel_ids_json")).unwrap_or_default(),
+        edited: r.get::<i64, _>("edited") != 0,
+        audio_file: r.get("audio_file"),
+        duration_ms: r.get("duration_ms"),
+        input_hash: r.get("input_hash"),
+    })
+}
+
+pub async fn delete_script_segment(
+    pool: &SqlitePool,
+    chapter_id: &str,
+    segment_id: &str,
+) -> Result<Vec<ScriptSegmentRecord>> {
+    sqlx::query("DELETE FROM script_segments WHERE id = ? AND chapter_id = ?")
+        .bind(segment_id)
+        .bind(chapter_id)
+        .execute(pool)
+        .await?;
+    let remaining = list_script_segments(pool, chapter_id).await?;
+    let ids: Vec<String> = remaining.into_iter().map(|s| s.id).collect();
+    reorder_script_segments(pool, chapter_id, &ids).await
+}
+
+pub async fn reorder_script_segments(
+    pool: &SqlitePool,
+    chapter_id: &str,
+    ordered_ids: &[String],
+) -> Result<Vec<ScriptSegmentRecord>> {
+    let mut tx = pool.begin().await?;
+    for (pos, seg_id) in ordered_ids.iter().enumerate() {
+        let tmp_idx = -((pos as i64) + 1);
+        sqlx::query("UPDATE script_segments SET idx = ? WHERE id = ? AND chapter_id = ?")
+            .bind(tmp_idx)
+            .bind(seg_id)
+            .bind(chapter_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    for (pos, seg_id) in ordered_ids.iter().enumerate() {
+        sqlx::query("UPDATE script_segments SET idx = ? WHERE id = ? AND chapter_id = ?")
+            .bind(pos as i64)
+            .bind(seg_id)
+            .bind(chapter_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    list_script_segments(pool, chapter_id).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn record_api_call(
+    pool: &SqlitePool,
+    job_id: Option<&str>,
+    provider: ProviderId,
+    model: &str,
+    prompt_version: &str,
+    tokens_in: u64,
+    tokens_out: u64,
+    est_cost: f64,
+    latency_ms: u64,
+) -> Result<()> {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        r#"
+        INSERT INTO api_calls (id, job_id, provider, model, prompt_version, tokens_in, tokens_out, est_cost, latency_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "#,
+    )
+    .bind(&id)
+    .bind(job_id)
+    .bind(provider.as_str())
+    .bind(model)
+    .bind(prompt_version)
+    .bind(tokens_in as i64)
+    .bind(tokens_out as i64)
+    .bind(est_cost)
+    .bind(latency_ms as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_chapter_cost_summary(
+    pool: &SqlitePool,
+    chapter_id: &str,
+) -> Result<ChapterCostSummary> {
+    let row = sqlx::query(
+        r#"
+        SELECT COUNT(*) AS total_calls,
+               COALESCE(SUM(a.tokens_in), 0) AS tokens_in,
+               COALESCE(SUM(a.tokens_out), 0) AS tokens_out,
+               COALESCE(SUM(a.est_cost), 0.0) AS total_cost_usd
+        FROM api_calls a
+        INNER JOIN jobs j ON j.id = a.job_id
+        WHERE j.chapter_id = ?
+        "#,
+    )
+    .bind(chapter_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(ChapterCostSummary {
+        chapter_id: chapter_id.to_string(),
+        total_calls: row.get("total_calls"),
+        tokens_in: row.get("tokens_in"),
+        tokens_out: row.get("tokens_out"),
+        total_cost_usd: row.get("total_cost_usd"),
+    })
 }

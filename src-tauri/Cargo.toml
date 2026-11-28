@@ -8,6 +8,7 @@ edition.workspace = true
 [lib]
 name = "comic_video_studio_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+doctest = false
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

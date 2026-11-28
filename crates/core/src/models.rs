@@ -172,6 +172,108 @@ pub struct Page {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PanelBbox {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PanelRecord {
+    pub id: String,
+    pub page_id: String,
+    pub idx: i64,
+    pub bbox: PanelBbox,
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextRegionRecord {
+    pub id: String,
+    pub page_id: String,
+    pub panel_id: Option<String>,
+    pub polygon: Vec<[i32; 2]>,
+    pub src_text: String,
+    pub confidence: f64,
+    pub translation: String,
+    pub speaker_id: Option<String>,
+    pub edited: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageCleanInfo {
+    pub page_id: String,
+    pub original_abs_path: String,
+    pub clean_abs_path: Option<String>,
+    pub auto_mask_abs_path: Option<String>,
+    pub user_mask_abs_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CharacterRecord {
+    pub id: String,
+    pub series_id: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub description: String,
+    pub ref_panel_ids: Vec<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptSegmentRecord {
+    pub id: String,
+    pub chapter_id: String,
+    pub idx: i64,
+    pub text: String,
+    pub panel_ids: Vec<String>,
+    pub edited: bool,
+    pub audio_file: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub input_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChapterCostSummary {
+    pub chapter_id: String,
+    pub total_calls: i64,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub total_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SceneDialogue {
+    pub region_id: Option<String>,
+    pub speaker: Option<String>,
+    pub text_original: String,
+    pub text_vi: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScenePanelSummary {
+    pub panel_id: String,
+    pub scene_summary: String,
+    pub characters: Vec<String>,
+    pub emotion: String,
+    pub dialogues: Vec<SceneDialogue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChapterMetadataSuggestion {
+    pub title: String,
+    pub description: String,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportChapterResult {
     pub chapter: Chapter,
     pub imported_count: usize,

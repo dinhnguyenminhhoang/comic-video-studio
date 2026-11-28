@@ -1,6 +1,10 @@
+pub mod pipeline;
+pub mod pricing;
+pub mod prompts;
+pub mod providers;
 pub mod verify;
 
-use crate::models::ProviderId;
+use crate::models::{ProviderId, TokenUsage};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -40,12 +44,6 @@ pub struct UnifiedRequest {
     pub json_schema: Option<serde_json::Value>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct TokenUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

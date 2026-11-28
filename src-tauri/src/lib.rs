@@ -1,20 +1,42 @@
+use pipeline_core::ai::pipeline::{
+    generate_chapter_metadata as core_generate_chapter_metadata,
+    rewrite_script_segment as core_rewrite_script_segment,
+    run_generate_script_chapter, run_translate_chapter, run_vision_scene_chapter,
+};
 use pipeline_core::ai::verify::verify_provider_key_and_list_models;
 use pipeline_core::db::{
-    connect_and_migrate, create_series as db_create_series, delete_page as db_delete_page,
-    list_chapters_by_series, list_jobs as db_list_jobs, list_pages as db_list_pages,
-    list_series as db_list_series, recover_interrupted_jobs, reorder_pages as db_reorder_pages,
-    update_series_config as db_update_series_config, SqlitePool,
+    connect_and_migrate, create_series as db_create_series,
+    delete_character as db_delete_character, delete_page as db_delete_page,
+    delete_script_segment as db_delete_script_segment, delete_text_region as db_delete_text_region,
+    get_chapter_cost_summary, list_chapter_panels as db_list_chapter_panels,
+    list_chapter_text_regions as db_list_chapter_text_regions, list_chapters_by_series,
+    list_characters as db_list_characters, list_jobs as db_list_jobs, list_pages as db_list_pages,
+    list_panels as db_list_panels, list_script_segments as db_list_script_segments,
+    list_series as db_list_series, list_text_regions as db_list_text_regions,
+    merge_text_regions as db_merge_text_regions, recover_interrupted_jobs,
+    reorder_pages as db_reorder_pages, reorder_script_segments as db_reorder_script_segments,
+    save_page_panels as db_save_page_panels, update_script_segment as db_update_script_segment,
+    update_series_config as db_update_series_config,
+    update_series_glossary as db_update_series_glossary, update_text_region as db_update_text_region,
+    upsert_character as db_upsert_character, SqlitePool,
+};
+use pipeline_core::image_ops::{
+    detect_page_text_ocr, get_page_clean_info, inpaint_page_clean, save_user_mask_png,
+    split_page_panels,
 };
 use pipeline_core::importer::import_chapter;
 use pipeline_core::job::{JobEngine, ResourceLimits};
 use pipeline_core::models::{
-    AppSettings, Chapter, ImportChapterResult, JobProgressEvent, JobRecord, Page,
-    ProviderCheckResult, ProviderId, ReadingDirection, Series,
+    AppSettings, Chapter, ChapterCostSummary, ChapterMetadataSuggestion, CharacterRecord,
+    ImportChapterResult, JobProgressEvent, JobRecord, Page, PageCleanInfo, PanelRecord,
+    PipelineStep, ProviderCheckResult, ProviderId, ReadingDirection, ScenePanelSummary,
+    ScriptSegmentRecord, Series, TextRegionRecord,
 };
 use pipeline_core::secrets::{
     delete_provider_api_key, get_provider_key_status, set_provider_api_key, KeyStatus,
 };
 use pipeline_core::settings::{load_settings, save_settings};
+use pipeline_core::workspace::sha256_hex;
 use pipeline_core::Workspace;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -248,6 +270,376 @@ async fn delete_chapter_page(
         .map_err(|e| e.to_string())
 }
 
+// --- Phase 2: Panels, OCR & Inpainting ---
+
+#[tauri::command]
+async fn list_page_panels(
+    state: State<'_, AppState>,
+    page_id: String,
+) -> Result<Vec<PanelRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    db_list_panels(&ctx.pool, &page_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn detect_page_panels(
+    state: State<'_, AppState>,
+    page_id: String,
+    reading_dir: ReadingDirection,
+) -> Result<Vec<PanelRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    split_page_panels(&ctx.pool, &ctx.workspace, &ctx.job_engine, &page_id, reading_dir)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_page_panels(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    page_id: String,
+    panels: Vec<PanelRecord>,
+) -> Result<Vec<PanelRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    let saved = db_save_page_panels(&ctx.pool, &page_id, &panels)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = ctx
+        .job_engine
+        .mark_downstream_stale(&chapter_id, PipelineStep::PanelSplit)
+        .await;
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn list_page_text_regions(
+    state: State<'_, AppState>,
+    page_id: String,
+) -> Result<Vec<TextRegionRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    db_list_text_regions(&ctx.pool, &page_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn detect_page_text(
+    state: State<'_, AppState>,
+    page_id: String,
+    lang: String,
+) -> Result<Vec<TextRegionRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    detect_page_text_ocr(&ctx.pool, &ctx.workspace, &ctx.job_engine, &page_id, &lang)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_text_region(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    region_id: String,
+    src_text: String,
+    translation: Option<String>,
+) -> Result<TextRegionRecord, String> {
+    let ctx = state.get_or_init().await?;
+    let updated = db_update_text_region(&ctx.pool, &region_id, &src_text, translation.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = ctx
+        .job_engine
+        .mark_downstream_stale(&chapter_id, PipelineStep::TextDetectOcr)
+        .await;
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn delete_text_region(
+    state: State<'_, AppState>,
+    page_id: String,
+    region_id: String,
+) -> Result<Vec<TextRegionRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    db_delete_text_region(&ctx.pool, &region_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    db_list_text_regions(&ctx.pool, &page_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn merge_text_regions(
+    state: State<'_, AppState>,
+    page_id: String,
+    region_ids: Vec<String>,
+) -> Result<Vec<TextRegionRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    db_merge_text_regions(&ctx.pool, &page_id, &region_ids)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_page_clean(
+    state: State<'_, AppState>,
+    page_id: String,
+) -> Result<PageCleanInfo, String> {
+    let ctx = state.get_or_init().await?;
+    get_page_clean_info(&ctx.pool, &ctx.workspace, &page_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_page_mask(
+    state: State<'_, AppState>,
+    page_id: String,
+    base64_png: String,
+) -> Result<PageCleanInfo, String> {
+    let ctx = state.get_or_init().await?;
+    save_user_mask_png(&ctx.pool, &ctx.workspace, &ctx.job_engine, &page_id, &base64_png)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_inpaint_page(
+    state: State<'_, AppState>,
+    page_id: String,
+    use_user_mask_only: bool,
+    max_tile_size: Option<u32>,
+) -> Result<PageCleanInfo, String> {
+    let ctx = state.get_or_init().await?;
+    inpaint_page_clean(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &page_id,
+        use_user_mask_only,
+        max_tile_size.unwrap_or(1024),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+// --- Phase 3: AI Vision, Translation, Characters, Glossary, Script & Costs ---
+
+#[tauri::command]
+async fn list_characters(
+    state: State<'_, AppState>,
+    series_id: String,
+) -> Result<Vec<CharacterRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    db_list_characters(&ctx.pool, &series_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn upsert_character(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    series_id: String,
+    name: String,
+    aliases: Vec<String>,
+    description: String,
+    ref_panel_ids: Vec<String>,
+) -> Result<CharacterRecord, String> {
+    let ctx = state.get_or_init().await?;
+    db_upsert_character(
+        &ctx.pool,
+        id.as_deref(),
+        &series_id,
+        &name,
+        &aliases,
+        &description,
+        &ref_panel_ids,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_character(
+    state: State<'_, AppState>,
+    character_id: String,
+) -> Result<(), String> {
+    let ctx = state.get_or_init().await?;
+    db_delete_character(&ctx.pool, &character_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_series_glossary(
+    state: State<'_, AppState>,
+    series_id: String,
+    glossary_json: String,
+) -> Result<Series, String> {
+    let ctx = state.get_or_init().await?;
+    db_update_series_glossary(&ctx.pool, &series_id, &glossary_json)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_chapter_text_regions(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<Vec<TextRegionRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    db_list_chapter_text_regions(&ctx.pool, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_chapter_panels(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<Vec<PanelRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    db_list_chapter_panels(&ctx.pool, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_vision_scene(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<Vec<ScenePanelSummary>, String> {
+    let ctx = state.get_or_init().await?;
+    run_vision_scene_chapter(&ctx.pool, &ctx.workspace, &ctx.job_engine, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_translate(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<Vec<TextRegionRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    run_translate_chapter(&ctx.pool, &ctx.workspace, &ctx.job_engine, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_script_segments(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<Vec<ScriptSegmentRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    db_list_script_segments(&ctx.pool, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_generate_script(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    target_minutes: f32,
+) -> Result<Vec<ScriptSegmentRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    run_generate_script_chapter(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &chapter_id,
+        target_minutes,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_script_segment(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    segment_id: String,
+    text: String,
+    panel_ids: Option<Vec<String>>,
+) -> Result<ScriptSegmentRecord, String> {
+    let ctx = state.get_or_init().await?;
+    let hash = sha256_hex(text.as_bytes());
+    let updated =
+        db_update_script_segment(&ctx.pool, &segment_id, &text, panel_ids.as_deref(), &hash)
+            .await
+            .map_err(|e| e.to_string())?;
+    let _ = ctx
+        .job_engine
+        .mark_downstream_stale(&chapter_id, PipelineStep::Script)
+        .await;
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn rewrite_script_segment(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    segment_id: String,
+    instruction: String,
+) -> Result<ScriptSegmentRecord, String> {
+    let ctx = state.get_or_init().await?;
+    core_rewrite_script_segment(&ctx.pool, &ctx.job_engine, &chapter_id, &segment_id, &instruction)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_script_segment(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    segment_id: String,
+) -> Result<Vec<ScriptSegmentRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    db_delete_script_segment(&ctx.pool, &chapter_id, &segment_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn reorder_script_segments(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    ordered_ids: Vec<String>,
+) -> Result<Vec<ScriptSegmentRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    db_reorder_script_segments(&ctx.pool, &chapter_id, &ordered_ids)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_chapter_cost(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<ChapterCostSummary, String> {
+    let ctx = state.get_or_init().await?;
+    get_chapter_cost_summary(&ctx.pool, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn generate_chapter_metadata(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<ChapterMetadataSuggestion, String> {
+    let ctx = state.get_or_init().await?;
+    core_generate_chapter_metadata(&ctx.pool, &ctx.job_engine, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// --- Jobs ---
+
 #[tauri::command]
 async fn list_jobs(
     state: State<'_, AppState>,
@@ -323,6 +715,33 @@ pub fn run() {
             list_chapter_pages,
             reorder_chapter_pages,
             delete_chapter_page,
+            list_page_panels,
+            detect_page_panels,
+            save_page_panels,
+            list_page_text_regions,
+            detect_page_text,
+            update_text_region,
+            delete_text_region,
+            merge_text_regions,
+            get_page_clean,
+            save_page_mask,
+            run_inpaint_page,
+            list_characters,
+            upsert_character,
+            delete_character,
+            update_series_glossary,
+            list_chapter_text_regions,
+            list_chapter_panels,
+            run_vision_scene,
+            run_translate,
+            list_script_segments,
+            run_generate_script,
+            update_script_segment,
+            rewrite_script_segment,
+            delete_script_segment,
+            reorder_script_segments,
+            get_chapter_cost,
+            generate_chapter_metadata,
             list_jobs,
             cancel_job,
             retry_job,
