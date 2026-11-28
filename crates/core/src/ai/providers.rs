@@ -15,6 +15,9 @@ use std::io::Cursor;
 use std::path::Path;
 use std::time::Duration;
 
+/// Total request timeout: a full-length response at ~50 tokens/s needs close to three minutes.
+const LLM_TIMEOUT_SECS: u64 = 240;
+
 fn build_client(read_timeout_secs: u64) -> Result<Client> {
     Ok(Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -152,7 +155,7 @@ impl HttpLlmProvider {
         req: &UnifiedRequest,
         is_custom: bool,
     ) -> Result<UnifiedResponse> {
-        let client = build_client(120)?;
+        let client = build_client(LLM_TIMEOUT_SECS)?;
         let url = resolve_openai_chat_url(self.base_url.as_deref(), is_custom);
 
         let mut messages = vec![json!({
@@ -279,7 +282,7 @@ impl HttpLlmProvider {
     }
 
     async fn generate_anthropic(&self, req: &UnifiedRequest) -> Result<UnifiedResponse> {
-        let client = build_client(120)?;
+        let client = build_client(LLM_TIMEOUT_SECS)?;
         let url = resolve_anthropic_messages_url(self.base_url.as_deref());
 
         let mut messages = Vec::new();
@@ -396,7 +399,7 @@ impl HttpLlmProvider {
     }
 
     async fn generate_gemini(&self, req: &UnifiedRequest) -> Result<UnifiedResponse> {
-        let client = build_client(120)?;
+        let client = build_client(LLM_TIMEOUT_SECS)?;
         let url = resolve_gemini_generate_url(self.base_url.as_deref(), &req.model);
 
         let mut contents = Vec::new();
@@ -604,9 +607,36 @@ pub fn parse_json_lenient(raw: &str) -> Result<Value> {
     ))
 }
 
+/// The model answered, but the answer cannot be used. Callers that sent several items can
+/// retry with fewer of them.
+#[derive(Debug, thiserror::Error)]
+#[error("{detail}")]
+pub struct InvalidOutput {
+    /// The response stopped at the output token limit.
+    pub truncated: bool,
+    pub detail: String,
+}
+
+/// Whether a provider's finish reason means the output token limit was reached.
+pub fn is_truncated(finish_reason: &str) -> bool {
+    matches!(
+        finish_reason.to_ascii_lowercase().as_str(),
+        "length" | "max_tokens" | "model_length"
+    )
+}
+
+fn truncated_error() -> anyhow::Error {
+    InvalidOutput {
+        truncated: true,
+        detail: "Phản hồi của AI bị cắt vì chạm giới hạn độ dài.".into(),
+    }
+    .into()
+}
+
 /// Calls `provider.generate` and deserializes into `T`.
 /// Plan Section 6: if JSON fails schema/serde validation, retries ONCE with the validation error,
 /// and fails permanently if the second attempt is still invalid.
+/// A truncated response is not retried unchanged because it would be cut off again.
 pub async fn generate_validated_json<T: DeserializeOwned>(
     provider: &dyn LlmProvider,
     mut req: UnifiedRequest,
@@ -620,6 +650,7 @@ pub async fn generate_validated_json<T: DeserializeOwned>(
     match first_val {
         Some(v) => match serde_json::from_value::<T>(v) {
             Ok(parsed) => return Ok((parsed, first)),
+            Err(_) if is_truncated(&first.finish_reason) => return Err(truncated_error()),
             Err(err) => {
                 req.messages.push(ChatMessage {
                     role: "assistant".into(),
@@ -639,6 +670,7 @@ pub async fn generate_validated_json<T: DeserializeOwned>(
                 });
             }
         },
+        None if is_truncated(&first.finish_reason) => return Err(truncated_error()),
         None => {
             req.messages.push(ChatMessage {
                 role: "user".into(),
@@ -651,23 +683,26 @@ pub async fn generate_validated_json<T: DeserializeOwned>(
     }
 
     let second = provider.generate(req).await?;
-    let second_val = second
+    let parsed = second
         .json
         .clone()
-        .or_else(|| second.text.as_deref().and_then(|s| parse_json_lenient(s).ok()))
-        .ok_or_else(|| {
-            let preview = second
+        .or_else(|| {
+            second
                 .text
                 .as_deref()
-                .unwrap_or("<empty>")
-                .chars()
-                .take(200)
-                .collect::<String>();
-            anyhow!("JSON validation failed twice: response was not valid JSON (preview: {preview})")
-        })?;
-    let parsed: T = serde_json::from_value(second_val)
-        .map_err(|e| anyhow!("JSON validation failed twice: {e}"))?;
-    Ok((parsed, second))
+                .and_then(|s| parse_json_lenient(s).ok())
+        })
+        .ok_or_else(|| "response was not valid JSON".to_string())
+        .and_then(|v| serde_json::from_value::<T>(v).map_err(|e| e.to_string()));
+    match parsed {
+        Ok(parsed) => Ok((parsed, second)),
+        Err(_) if is_truncated(&second.finish_reason) => Err(truncated_error()),
+        Err(reason) => Err(InvalidOutput {
+            truncated: false,
+            detail: format!("JSON validation failed twice: {reason}"),
+        }
+        .into()),
+    }
 }
 
 #[cfg(test)]

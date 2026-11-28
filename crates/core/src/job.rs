@@ -214,6 +214,40 @@ impl JobEngine {
         }))
     }
 
+    /// Output of the most recent job for this exact input, only if that run succeeded.
+    /// Used to resume a partially failed step without paying for finished requests again.
+    pub async fn latest_succeeded_output(
+        &self,
+        chapter_id: &str,
+        step: PipelineStep,
+        item_key: &str,
+        input_hash: &str,
+    ) -> Result<Option<String>> {
+        let row = sqlx::query(
+            r#"
+            SELECT status, output_ref
+            FROM jobs
+            WHERE chapter_id = ? AND step = ? AND item_key = ? AND input_hash = ?
+            ORDER BY rowid DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(chapter_id)
+        .bind(step.as_str())
+        .bind(item_key)
+        .bind(input_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.and_then(|r| {
+            let succeeded =
+                JobStatus::from_db(r.get::<String, _>("status").as_str()) == JobStatus::Succeeded;
+            succeeded
+                .then(|| r.get::<Option<String>, _>("output_ref"))
+                .flatten()
+        }))
+    }
+
     pub async fn enqueue_job(
         &self,
         chapter_id: &str,

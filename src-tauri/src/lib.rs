@@ -1,7 +1,7 @@
 use pipeline_core::ai::pipeline::{
     filter_non_story_panels_chapter, generate_chapter_metadata as core_generate_chapter_metadata,
     rewrite_script_segment as core_rewrite_script_segment, run_generate_script_chapter,
-    run_translate_chapter, run_vision_scene_chapter,
+    run_translate_chapter, run_vision_scene_chapter, RunMode,
 };
 use pipeline_core::ai::verify::verify_provider_key_and_list_models;
 use pipeline_core::db::{
@@ -580,26 +580,48 @@ async fn list_chapter_panels(
         .map_err(|e| e.to_string())
 }
 
+fn run_mode(redo_all: bool) -> RunMode {
+    if redo_all {
+        RunMode::All
+    } else {
+        RunMode::MissingOnly
+    }
+}
+
 #[tauri::command]
 async fn run_vision_scene(
     state: State<'_, AppState>,
     chapter_id: String,
+    redo_all: bool,
 ) -> Result<Vec<ScenePanelSummary>, String> {
     let ctx = state.get_or_init().await?;
-    run_vision_scene_chapter(&ctx.pool, &ctx.workspace, &ctx.job_engine, &chapter_id)
-        .await
-        .map_err(|e| e.to_string())
+    run_vision_scene_chapter(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &chapter_id,
+        run_mode(redo_all),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn run_translate(
     state: State<'_, AppState>,
     chapter_id: String,
+    redo_all: bool,
 ) -> Result<Vec<TextRegionRecord>, String> {
     let ctx = state.get_or_init().await?;
-    run_translate_chapter(&ctx.pool, &ctx.workspace, &ctx.job_engine, &chapter_id)
-        .await
-        .map_err(|e| e.to_string())
+    run_translate_chapter(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &chapter_id,
+        run_mode(redo_all),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -618,6 +640,7 @@ async fn run_generate_script(
     state: State<'_, AppState>,
     chapter_id: String,
     target_minutes: f32,
+    redo_all: bool,
 ) -> Result<Vec<ScriptSegmentRecord>, String> {
     let ctx = state.get_or_init().await?;
     run_generate_script_chapter(
@@ -626,6 +649,7 @@ async fn run_generate_script(
         &ctx.job_engine,
         &chapter_id,
         target_minutes,
+        run_mode(redo_all),
     )
     .await
     .map_err(|e| e.to_string())
@@ -946,9 +970,16 @@ async fn subscribe_jobs(
     let ctx = state.get_or_init().await?;
     let mut rx = ctx.job_engine.subscribe();
     tauri::async_runtime::spawn(async move {
-        while let Ok(evt) = rx.recv().await {
-            if on_event.send(evt).is_err() {
-                break;
+        loop {
+            match rx.recv().await {
+                Ok(evt) => {
+                    if on_event.send(evt).is_err() {
+                        break;
+                    }
+                }
+                // Parallel jobs can outrun a slow UI; skipped events must not end the feed.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });

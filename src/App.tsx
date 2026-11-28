@@ -58,8 +58,14 @@ const NAV_ITEMS: Array<{
 ];
 
 export default function App() {
-  const { activeTab, setActiveTab, bootstrap, setBootstrap, setJobs } =
-    useAppStore();
+  const {
+    activeTab,
+    setActiveTab,
+    bootstrap,
+    setBootstrap,
+    setJobs,
+    setLastJobUpdate,
+  } = useAppStore();
   const [runtimeMode, setRuntimeMode] = useState<"tauri" | "browser">("browser");
   const [error, setError] = useState<string | null>(null);
 
@@ -74,11 +80,12 @@ export default function App() {
       .catch((err: unknown) => setError(String(err)));
 
     tauriApi
-      .subscribeJobs(() => {
+      .subscribeJobs((evt) => {
+        if (evt.event === "updated") setLastJobUpdate(evt.data);
         tauriApi.listJobs().then(setJobs).catch(() => {});
       })
       .catch(() => {});
-  }, [setBootstrap, setJobs]);
+  }, [setBootstrap, setJobs, setLastJobUpdate]);
 
   const currentItem =
     NAV_ITEMS.find((item) => item.id === activeTab) ?? NAV_ITEMS[0];

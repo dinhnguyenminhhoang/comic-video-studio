@@ -21,7 +21,14 @@ export default defineConfig(() => ({
         }
       : undefined,
     watch: {
-      ignored: ["**/src-tauri/**", "**/crates/**", "**/worker/**"],
+      ignored: [
+        "**/src-tauri/**",
+        "**/crates/**",
+        "**/worker/**",
+        // The Cargo workspace builds into the root `target/`; watching it stalls the dev server.
+        "**/target/**",
+        "**/third_party/**",
+      ],
     },
   },
 }));

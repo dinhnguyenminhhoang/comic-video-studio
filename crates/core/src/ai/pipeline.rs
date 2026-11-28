@@ -1,25 +1,34 @@
+use crate::ai::batch::{
+    MAX_OUTPUT_TOKENS, RecordingProvider, SCRIPT_PANELS_PER_REQUEST, TRANSLATE_LINES_PER_REQUEST,
+    VISION_PANELS_PER_REQUEST, assign_panel_coverage, assign_region_panel, generate_split,
+    page_units, relative_box,
+};
 use crate::ai::pricing::estimate_cost_usd;
 use crate::ai::prompts::load_prompt;
 use crate::ai::providers::{generate_validated_json, prepare_image_jpeg_base64, HttpLlmProvider};
 use crate::ai::{ChatMessage, ContentPart, UnifiedRequest};
 use crate::db::{
+    SqlitePool, VisionPanelDialogues, apply_vision_dialogues, assign_text_region_panels,
     get_chapter_by_id, get_series_by_id, list_chapter_panels, list_chapter_text_regions,
     list_characters, list_pages, list_previous_chapter_summaries, list_script_segments,
-    record_api_call, replace_unedited_script_segments, slugify, update_chapter_summary,
-    update_script_segment, SqlitePool,
+    record_api_call, replace_script_segments_for_panels, slugify, update_chapter_summary,
+    update_script_segment,
 };
 use crate::job::{JobEngine, JobError, ResourceKind};
 use crate::models::{
-    ChapterMetadataSuggestion, FilterPanelsResult, FilteredPanelReason, PipelineStep,
-    SceneDialogue, ScenePanelSummary, ScriptSegmentRecord, TaskProfile, TextRegionRecord,
+    BudgetConfig, ChapterMetadataSuggestion, FilterPanelsResult, FilteredPanelReason, JobStatus,
+    PanelBbox, PanelRecord, PipelineStep, ScenePanelSummary, ScriptSegmentRecord, TaskProfile,
+    TextRegionRecord,
 };
 use crate::settings::load_settings;
 use crate::workspace::{sha256_hex, write_atomic, Workspace};
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -82,13 +91,156 @@ struct RewriteSegmentOutput {
     text: String,
 }
 
+/// A finished unit: its serialized output, and the job that produced it unless it was reused.
+struct UnitOutput {
+    json: String,
+    job_id: Option<String>,
+}
+
+/// Which parts of a step to request from the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunMode {
+    /// Only parts that never succeeded with their current input.
+    MissingOnly,
+    /// Every part, replacing earlier results.
+    All,
+}
+
+/// Looks up the results that `mode` allows to be reused instead of requested again.
+async fn reusable_outputs(
+    engine: &JobEngine,
+    chapter_id: &str,
+    step: PipelineStep,
+    units: &[(String, String)],
+    mode: RunMode,
+) -> Result<Vec<Option<String>>> {
+    if mode == RunMode::All {
+        return Ok(vec![None; units.len()]);
+    }
+    let mut found = Vec::with_capacity(units.len());
+    for (key, input_hash) in units {
+        found.push(
+            engine
+                .latest_succeeded_output(chapter_id, step, key, input_hash)
+                .await?,
+        );
+    }
+    Ok(found)
+}
+
+/// Runs one unit as its own job, unless `reused` already holds its output.
+#[allow(clippy::too_many_arguments)]
+async fn run_unit<F, Fut>(
+    engine: &JobEngine,
+    budgets: &BudgetConfig,
+    chapter_id: &str,
+    step: PipelineStep,
+    key: &str,
+    input_hash: &str,
+    reused: Option<String>,
+    task: F,
+) -> std::result::Result<UnitOutput, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = std::result::Result<String, JobError>>,
+{
+    if let Some(json) = reused {
+        return Ok(UnitOutput { json, job_id: None });
+    }
+    let job_id = engine
+        .enqueue_job(chapter_id, step, key, input_hash)
+        .await
+        .map_err(|e| e.to_string())?;
+    let result = engine
+        .execute_job(
+            &job_id,
+            chapter_id,
+            step,
+            key,
+            ResourceKind::Api,
+            |_token| {
+                let work = task(job_id.clone());
+                async move {
+                    engine
+                        .check_api_budget(chapter_id, budgets)
+                        .await
+                        .map_err(|e| JobError::Permanent(e.to_string()))?;
+                    work.await
+                }
+            },
+        )
+        .await;
+    match result {
+        Ok(json) => Ok(UnitOutput {
+            json,
+            job_id: Some(job_id),
+        }),
+        Err(JobError::Permanent(msg)) => {
+            Err(msg.trim_start_matches("permanent error: ").to_string())
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn report_progress(
+    engine: &JobEngine,
+    chapter_id: &str,
+    step: PipelineStep,
+    key: &str,
+    job_id: Option<&str>,
+    done: usize,
+    total: usize,
+) {
+    engine.emit_progress(
+        job_id.unwrap_or(key),
+        chapter_id,
+        step.as_str(),
+        key,
+        JobStatus::Succeeded,
+        100,
+        Some(format!("Đã xong {done}/{total} phần")),
+        true,
+    );
+}
+
+fn unit_failure(label: &str, message: &str) -> String {
+    let short: String = message.chars().take(200).collect();
+    format!("- {label}: {short}")
+}
+
+fn finish_units(total: usize, failures: &[String]) -> Result<()> {
+    if failures.is_empty() {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "Xong {}/{total} phần (phần xong đã được lưu). Phần lỗi:\n{}\nBấm nút \"phần thiếu\" của bước này để chỉ làm tiếp phần lỗi.",
+        total - failures.len(),
+        failures.join("\n")
+    ))
+}
+
+#[derive(Clone)]
+struct VisionItem {
+    panel_id: String,
+    page_id: String,
+    /// `None` when the whole page stands in for a panel.
+    db_panel_id: Option<String>,
+    crop_path: PathBuf,
+    /// OCR regions described to the model.
+    ocr_desc: String,
+    /// Input identity used to decide whether an earlier result is still valid.
+    identity: String,
+}
+
 /// Step 5: Vision scene understanding (+ direct multilingual dialogue reading when local OCR is empty).
-/// Batches 4 panels per API call, crops & resizes <= 1024px JPEG, writes `ai/scenes.json` atomically.
+/// Sends at most one page (6 panels) per request. Each finished request is saved immediately to
+/// `text_regions` and `ai/scenes.json`, so one failing page does not lose the others.
 pub async fn run_vision_scene_chapter(
     pool: &SqlitePool,
     ws: &Workspace,
     engine: &JobEngine,
     chapter_id: &str,
+    mode: RunMode,
 ) -> Result<Vec<ScenePanelSummary>> {
     let settings = load_settings(pool).await?;
     engine.check_api_budget(chapter_id, &settings.budgets).await?;
@@ -111,68 +263,121 @@ pub async fn run_vision_scene_chapter(
     }
 
     let panels = list_chapter_panels(pool, chapter_id).await?;
-    let regions = list_chapter_text_regions(pool, chapter_id).await?;
     let characters = list_characters(pool, &series.id).await?;
     let prompt = load_prompt("vision_scene");
+
+    // Text detection may have run before the panels were split, so link regions to panels here.
+    let regions = list_chapter_text_regions(pool, chapter_id).await?;
+    for page in &pages {
+        let page_panels: Vec<PanelRecord> = panels
+            .iter()
+            .filter(|p| p.page_id == page.id)
+            .cloned()
+            .collect();
+        if page_panels.is_empty() {
+            continue;
+        }
+        let assignments: Vec<(String, String)> = regions
+            .iter()
+            .filter(|r| r.page_id == page.id)
+            .filter(|r| {
+                !page_panels
+                    .iter()
+                    .any(|p| r.panel_id.as_deref() == Some(p.id.as_str()))
+            })
+            .filter_map(|r| {
+                assign_region_panel(&r.polygon, &page_panels).map(|pid| (r.id.clone(), pid))
+            })
+            .collect();
+        assign_text_region_panels(pool, &page.id, &assignments).await?;
+    }
+    let regions = list_chapter_text_regions(pool, chapter_id).await?;
 
     let chapter_dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
     let temp_crops_dir = ws.cache_dir().join("vision_crops");
     std::fs::create_dir_all(&temp_crops_dir)?;
 
-    // Build work items: either each split panel or whole page fallback
-    struct PanelItem {
-        panel_id: String,
-        page_id: String,
-        crop_path: PathBuf,
-        ocr_lines: Vec<(String, String)>,
-    }
-
-    let mut items: Vec<PanelItem> = Vec::new();
-    // Iterate page-by-page in reading order: use split panels for each page if present,
-    // otherwise fall back to the whole page so unsplit pages are NEVER silently skipped.
-    for page in &pages {
+    // One item per split panel, or per whole page so unsplit pages are NEVER silently skipped.
+    let mut page_items: Vec<(usize, Vec<VisionItem>)> = Vec::new();
+    for (page_pos, page) in pages.iter().enumerate() {
         let page_panels: Vec<_> = panels.iter().filter(|p| p.page_id == page.id).collect();
-        if page_panels.is_empty() {
-            let b64 = prepare_image_jpeg_base64(&PathBuf::from(&page.abs_path), None)?;
-            let crop_path = temp_crops_dir.join(format!("{}.jpg", page.id));
+        let frames: Vec<(Option<&PanelRecord>, PanelBbox)> = if page_panels.is_empty() {
+            vec![(
+                None,
+                PanelBbox {
+                    x: 0,
+                    y: 0,
+                    w: page.width as i32,
+                    h: page.height as i32,
+                },
+            )]
+        } else {
+            page_panels
+                .iter()
+                .map(|p| (Some(*p), p.bbox.clone()))
+                .collect()
+        };
+
+        let mut items = Vec::with_capacity(frames.len());
+        for (panel, frame) in frames {
+            let panel_id = panel
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| page.id.clone());
+            let b64 =
+                prepare_image_jpeg_base64(&PathBuf::from(&page.abs_path), panel.map(|p| &p.bbox))?;
+            let crop_path = temp_crops_dir.join(format!("{panel_id}.jpg"));
             std::fs::write(
                 &crop_path,
                 base64::engine::general_purpose::STANDARD.decode(&b64)?,
             )?;
-            let ocr_lines = regions
+
+            // Unedited lines that an earlier Vision run added are replaced, so they are neither
+            // shown to the model nor part of the input identity.
+            let known: Vec<&TextRegionRecord> = regions
                 .iter()
                 .filter(|r| r.page_id == page.id)
-                .map(|r| (r.id.clone(), r.src_text.clone()))
+                .filter(|r| panel.is_none() || r.panel_id.as_deref() == Some(panel_id.as_str()))
+                .filter(|r| r.edited || !r.polygon.is_empty())
                 .collect();
-            items.push(PanelItem {
-                panel_id: page.id.clone(),
-                page_id: page.id.clone(),
-                crop_path,
-                ocr_lines,
-            });
-        } else {
-            for panel in page_panels {
-                let b64 =
-                    prepare_image_jpeg_base64(&PathBuf::from(&page.abs_path), Some(&panel.bbox))?;
-                let crop_path = temp_crops_dir.join(format!("{}.jpg", panel.id));
-                std::fs::write(
-                    &crop_path,
-                    base64::engine::general_purpose::STANDARD.decode(&b64)?,
-                )?;
-                let ocr_lines = regions
+            let ocr_desc = json!(
+                known
                     .iter()
-                    .filter(|r| r.panel_id.as_deref() == Some(&panel.id))
-                    .map(|r| (r.id.clone(), r.src_text.clone()))
-                    .collect();
-                items.push(PanelItem {
-                    panel_id: panel.id.clone(),
-                    page_id: page.id.clone(),
-                    crop_path,
-                    ocr_lines,
-                });
-            }
+                    .map(|r| json!({
+                        "region_id": r.id,
+                        "text": r.src_text,
+                        "box": relative_box(&r.polygon, &frame),
+                    }))
+                    .collect::<Vec<_>>()
+            )
+            .to_string();
+            let identity = json!({
+                "panel": panel_id,
+                "page_hash": page.hash,
+                "bbox": frame,
+                "regions": known
+                    .iter()
+                    .map(|r| (&r.id, r.edited.then_some(&r.src_text)))
+                    .collect::<Vec<_>>(),
+            })
+            .to_string();
+
+            items.push(VisionItem {
+                panel_id,
+                page_id: page.id.clone(),
+                db_panel_id: panel.map(|p| p.id.clone()),
+                crop_path,
+                ocr_desc,
+                identity,
+            });
         }
+        page_items.push((page_pos + 1, items));
     }
+
+    let reading_order: Vec<String> = page_items
+        .iter()
+        .flat_map(|(_, items)| items.iter().map(|i| i.panel_id.clone()))
+        .collect();
+    let units = page_units(page_items, VISION_PANELS_PER_REQUEST);
 
     let char_context = serde_json::to_string(&characters)?;
     let schema = json!({
@@ -208,142 +413,205 @@ pub async fn run_vision_scene_chapter(
         "required": ["panels"]
     });
 
-    let mut all_scenes: Vec<ScenePanelSummary> = Vec::new();
-    for (batch_idx, chunk) in items.chunks(6).enumerate() {
-        engine.check_api_budget(chapter_id, &settings.budgets).await?;
-        let batch_key = format!("batch_{:03}", batch_idx + 1);
-        let batch_hash = sha256_hex(
-            chunk
+    let keys: Vec<(String, String)> = units
+        .iter()
+        .map(|u| {
+            let identity = u
+                .items
                 .iter()
-                .map(|c| c.panel_id.as_str())
+                .map(|i| i.identity.as_str())
                 .collect::<Vec<_>>()
-                .join(",")
+                .join("|");
+            let hash = sha256_hex(
+                format!(
+                    "{}|{}|{}|{}|{char_context}|{identity}",
+                    profile.provider.as_str(),
+                    profile.model,
+                    prompt.text,
+                    series.glossary_json
+                )
                 .as_bytes(),
-        );
-        let job_id = engine
-            .enqueue_job(chapter_id, PipelineStep::VisionScene, &batch_key, &batch_hash)
-            .await?;
-
-        let mut parts = vec![ContentPart {
-            text: Some(format!(
-                "Series: {}\nGlossary: {}\nCharacters: {}\nAnalyze the following {} panel images in order:",
-                series.name, series.glossary_json, char_context, chunk.len()
-            )),
-            image_path: None,
-        }];
-        for item in chunk {
-            let ocr_desc = serde_json::to_string(&item.ocr_lines)?;
-            parts.push(ContentPart {
-                text: Some(format!(
-                    "Panel ID: {} (Page ID: {}) | Existing OCR regions: {}",
-                    item.panel_id, item.page_id, ocr_desc
-                )),
-                image_path: None,
-            });
-            parts.push(ContentPart {
-                text: None,
-                image_path: Some(item.crop_path.clone()),
-            });
-        }
-
-        let req = UnifiedRequest {
-            model: profile.model.clone(),
-            system: prompt.text.clone(),
-            messages: vec![ChatMessage {
-                role: "user".into(),
-                parts,
-            }],
-            json_schema: Some(schema.clone()),
-            temperature: Some(profile.temperature),
-            max_tokens: Some(4096),
-        };
-
-        let provider_clone = provider.clone();
-        let model_name = profile.model.clone();
-        let prompt_ver = prompt.version.clone();
-        let pool_clone = pool.clone();
-        let job_id_clone = job_id.clone();
-
-        let batch_json = engine
-            .execute_job(
-                &job_id,
-                chapter_id,
-                PipelineStep::VisionScene,
-                &batch_key,
-                ResourceKind::Api,
-                move |_token| {
-                    let provider = provider_clone.clone();
-                    let req = req.clone();
-                    let pool = pool_clone.clone();
-                    let model_name = model_name.clone();
-                    let prompt_ver = prompt_ver.clone();
-                    let jid = job_id_clone.clone();
-                    async move {
-                        let t0 = Instant::now();
-                        let (parsed, resp) =
-                            generate_validated_json::<VisionBatchOutput>(&provider, req)
-                                .await
-                                .map_err(classify_llm_error)?;
-                        let cost = estimate_cost_usd(profile.provider, &model_name, &resp.usage);
-                        let _ = record_api_call(
-                            &pool,
-                            Some(&jid),
-                            profile.provider,
-                            &model_name,
-                            &prompt_ver,
-                            resp.usage.input_tokens,
-                            resp.usage.output_tokens,
-                            cost,
-                            t0.elapsed().as_millis() as u64,
-                        )
-                        .await;
-                        serde_json::to_string(&parsed)
-                            .map_err(|e| JobError::Permanent(e.to_string()))
-                    }
-                },
-            )
-            .await
-            .map_err(|e| anyhow!(e.to_string()))?;
-
-        let batch_out: VisionBatchOutput = serde_json::from_str(&batch_json)?;
-        // Backfill translations/src_text into unedited text_regions when Vision read them
-        for panel_summary in &batch_out.panels {
-            for dlg in &panel_summary.dialogues {
-                if let Some(rid) = &dlg.region_id {
-                    let _ = sqlx::query(
-                        r#"
-                        UPDATE text_regions
-                        SET src_text = CASE WHEN TRIM(src_text) = '' THEN ? ELSE src_text END,
-                            translation = CASE WHEN TRIM(translation) = '' THEN ? ELSE translation END
-                        WHERE id = ? AND edited = 0
-                        "#,
-                    )
-                    .bind(&dlg.text_original)
-                    .bind(&dlg.text_vi)
-                    .bind(rid)
-                    .execute(pool)
-                    .await;
-                }
-            }
-        }
-        all_scenes.extend(batch_out.panels);
-    }
+            );
+            (u.key(), hash)
+        })
+        .collect();
+    let reused =
+        reusable_outputs(engine, chapter_id, PipelineStep::VisionScene, &keys, mode).await?;
 
     let scenes_path = chapter_dir.join("ai").join("scenes.json");
-    write_atomic(&scenes_path, serde_json::to_string_pretty(&all_scenes)?.as_bytes())?;
-    let _ = engine
-        .mark_downstream_stale(chapter_id, PipelineStep::VisionScene)
-        .await;
+    let mut scenes: HashMap<String, ScenePanelSummary> = std::fs::read_to_string(&scenes_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<ScenePanelSummary>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| (s.panel_id.clone(), s))
+        .collect();
+    let ordered = |scenes: &HashMap<String, ScenePanelSummary>| -> Vec<ScenePanelSummary> {
+        reading_order
+            .iter()
+            .filter_map(|id| scenes.get(id).cloned())
+            .collect()
+    };
 
-    Ok(all_scenes)
+    let mut jobs = Vec::with_capacity(units.len());
+    for ((unit, (key, input_hash)), reused) in units.iter().zip(&keys).zip(reused) {
+        let (provider, prompt, profile, series) = (&provider, &prompt, &profile, &series);
+        let (schema, char_context, budgets) = (&schema, &char_context, &settings.budgets);
+        jobs.push(async move {
+            let task = move |job_id: String| async move {
+                let recorder = RecordingProvider {
+                    inner: provider,
+                    pool,
+                    job_id: &job_id,
+                    prompt_version: &prompt.version,
+                };
+                let outputs = generate_split::<VisionItem, VisionBatchOutput>(
+                    &recorder,
+                    unit.items.clone(),
+                    |chunk, _done| {
+                        let mut parts = vec![ContentPart {
+                            text: Some(format!(
+                                "Series: {}\nGlossary: {}\nCharacters: {}\nAnalyze the following {} panel images in order. Return one entry for every Panel ID and keep each scene_summary under 40 words. OCR regions list `box` as [x1,y1,x2,y2] on a 0-1000 scale of that panel image: reuse a region_id for the text found in its box, and omit region_id for text without a listed region.",
+                                series.name, series.glossary_json, char_context, chunk.len()
+                            )),
+                            image_path: None,
+                        }];
+                        for item in chunk {
+                            parts.push(ContentPart {
+                                text: Some(format!(
+                                    "Panel ID: {} (Page ID: {}) | Existing OCR regions: {}",
+                                    item.panel_id, item.page_id, item.ocr_desc
+                                )),
+                                image_path: None,
+                            });
+                            parts.push(ContentPart {
+                                text: None,
+                                image_path: Some(item.crop_path.clone()),
+                            });
+                        }
+                        UnifiedRequest {
+                            model: profile.model.clone(),
+                            system: prompt.text.clone(),
+                            messages: vec![ChatMessage {
+                                role: "user".into(),
+                                parts,
+                            }],
+                            json_schema: Some(schema.clone()),
+                            temperature: Some(profile.temperature),
+                            max_tokens: Some(MAX_OUTPUT_TOKENS),
+                        }
+                    },
+                    |chunk, output| {
+                        chunk
+                            .iter()
+                            .filter(|i| !output.panels.iter().any(|p| p.panel_id == i.panel_id))
+                            .cloned()
+                            .collect()
+                    },
+                )
+                .await
+                .map_err(classify_llm_error)?;
+
+                let mut answered: HashMap<String, ScenePanelSummary> = outputs
+                    .into_iter()
+                    .flat_map(|o| o.panels)
+                    .map(|p| (p.panel_id.clone(), p))
+                    .collect();
+                // Only panels that were requested, in request order.
+                let result: Vec<ScenePanelSummary> = unit
+                    .items
+                    .iter()
+                    .filter_map(|i| answered.remove(&i.panel_id))
+                    .collect();
+
+                let writes: Vec<VisionPanelDialogues> = unit
+                    .items
+                    .iter()
+                    .map(|item| VisionPanelDialogues {
+                        page_id: item.page_id.clone(),
+                        panel_id: item.db_panel_id.clone(),
+                        dialogues: result
+                            .iter()
+                            .find(|s| s.panel_id == item.panel_id)
+                            .map(|s| s.dialogues.clone())
+                            .unwrap_or_default(),
+                    })
+                    .collect();
+                apply_vision_dialogues(pool, &writes)
+                    .await
+                    .map_err(|e| JobError::Permanent(e.to_string()))?;
+                serde_json::to_string(&result).map_err(|e| JobError::Permanent(e.to_string()))
+            };
+            let outcome = run_unit(
+                engine,
+                budgets,
+                chapter_id,
+                PipelineStep::VisionScene,
+                key,
+                input_hash,
+                reused,
+                task,
+            )
+            .await;
+            (unit.label(), unit.key(), outcome)
+        });
+    }
+
+    let total = jobs.len();
+    let mut stream = stream::iter(jobs).buffer_unordered(settings.api_concurrency.max(1));
+    let mut done = 0usize;
+    let mut produced_new = false;
+    let mut failures = Vec::new();
+    while let Some((label, key, outcome)) = stream.next().await {
+        let parsed = outcome.and_then(|out| {
+            serde_json::from_str::<Vec<ScenePanelSummary>>(&out.json)
+                .map(|s| (s, out.job_id))
+                .map_err(|e| e.to_string())
+        });
+        match parsed {
+            Ok((unit_scenes, job_id)) => {
+                produced_new |= job_id.is_some();
+                for scene in unit_scenes {
+                    scenes.insert(scene.panel_id.clone(), scene);
+                }
+                write_atomic(
+                    &scenes_path,
+                    serde_json::to_string_pretty(&ordered(&scenes))?.as_bytes(),
+                )?;
+                done += 1;
+                report_progress(
+                    engine,
+                    chapter_id,
+                    PipelineStep::VisionScene,
+                    &key,
+                    job_id.as_deref(),
+                    done,
+                    total,
+                );
+            }
+            Err(message) => failures.push(unit_failure(&label, &message)),
+        }
+    }
+
+    if produced_new {
+        let _ = engine
+            .mark_downstream_stale(chapter_id, PipelineStep::VisionScene)
+            .await;
+    }
+    failures.sort();
+    finish_units(total, &failures)?;
+
+    Ok(ordered(&scenes))
 }
 
 /// Step 6: Translates unedited dialogue lines using series glossary & character context.
+/// Sends one page per request and saves each page as soon as it returns.
 pub async fn run_translate_chapter(
     pool: &SqlitePool,
     ws: &Workspace,
     engine: &JobEngine,
     chapter_id: &str,
+    mode: RunMode,
 ) -> Result<Vec<TextRegionRecord>> {
     let settings = load_settings(pool).await?;
     engine.check_api_budget(chapter_id, &settings.budgets).await?;
@@ -361,12 +629,22 @@ pub async fn run_translate_chapter(
         .await?
         .ok_or_else(|| anyhow!("Series not found: {}", chapter.series_id))?;
 
+    let pages = list_pages(pool, chapter_id, ws.root()).await?;
     let regions = list_chapter_text_regions(pool, chapter_id).await?;
-    let to_translate: Vec<&TextRegionRecord> = regions
+    let page_lines: Vec<(usize, Vec<TextRegionRecord>)> = pages
         .iter()
-        .filter(|r| !r.edited && !r.src_text.trim().is_empty())
+        .enumerate()
+        .map(|(pos, page)| {
+            let lines = regions
+                .iter()
+                .filter(|r| r.page_id == page.id && !r.edited && !r.src_text.trim().is_empty())
+                .cloned()
+                .collect();
+            (pos + 1, lines)
+        })
         .collect();
-    if to_translate.is_empty() {
+    let units = page_units(page_lines, TRANSLATE_LINES_PER_REQUEST);
+    if units.is_empty() {
         return Ok(regions);
     }
 
@@ -388,118 +666,171 @@ pub async fn run_translate_chapter(
         },
         "required": ["translations"]
     });
+    let payload = |lines: &[TextRegionRecord]| -> String {
+        json!(
+            lines
+                .iter()
+                .map(|r| json!({ "region_id": r.id, "src_text": r.src_text }))
+                .collect::<Vec<_>>()
+        )
+        .to_string()
+    };
 
-    let mut all_translations = Vec::new();
-    for (idx, chunk) in to_translate.chunks(30).enumerate() {
-        engine.check_api_budget(chapter_id, &settings.budgets).await?;
-        let batch_key = format!("translate_{:03}", idx + 1);
-        let payload_items: Vec<serde_json::Value> = chunk
-            .iter()
-            .map(|r| json!({ "region_id": r.id, "src_text": r.src_text }))
-            .collect();
-        let input_json = serde_json::to_string(&payload_items)?;
-        let input_hash = sha256_hex(format!("{input_json}:{}", series.glossary_json).as_bytes());
-        let job_id = engine
-            .enqueue_job(chapter_id, PipelineStep::Translate, &batch_key, &input_hash)
-            .await?;
+    let keys: Vec<(String, String)> = units
+        .iter()
+        .map(|u| {
+            let hash = sha256_hex(
+                format!(
+                    "{}|{}|{}|{}|{}",
+                    profile.provider.as_str(),
+                    profile.model,
+                    prompt.text,
+                    series.glossary_json,
+                    payload(&u.items)
+                )
+                .as_bytes(),
+            );
+            (u.key(), hash)
+        })
+        .collect();
+    let reused =
+        reusable_outputs(engine, chapter_id, PipelineStep::Translate, &keys, mode).await?;
 
-        let req = UnifiedRequest {
-            model: profile.model.clone(),
-            system: prompt.text.clone(),
-            messages: vec![ChatMessage {
-                role: "user".into(),
-                parts: vec![ContentPart {
-                    text: Some(format!(
-                        "Series: {}\nGlossary (must follow strictly): {}\nDialogues to translate to Vietnamese:\n{}",
-                        series.name, series.glossary_json, input_json
-                    )),
-                    image_path: None,
-                }],
-            }],
-            json_schema: Some(schema.clone()),
-            temperature: Some(profile.temperature),
-            max_tokens: Some(4096),
-        };
+    let mut jobs = Vec::with_capacity(units.len());
+    for ((unit, (key, input_hash)), reused) in units.iter().zip(&keys).zip(reused) {
+        let (provider, prompt, profile, series) = (&provider, &prompt, &profile, &series);
+        let (schema, payload, budgets) = (&schema, &payload, &settings.budgets);
+        jobs.push(async move {
+            let task = move |job_id: String| async move {
+                let recorder = RecordingProvider {
+                    inner: provider,
+                    pool,
+                    job_id: &job_id,
+                    prompt_version: &prompt.version,
+                };
+                let outputs = generate_split::<TextRegionRecord, TranslateBatchOutput>(
+                    &recorder,
+                    unit.items.clone(),
+                    |chunk, _done| UnifiedRequest {
+                        model: profile.model.clone(),
+                        system: prompt.text.clone(),
+                        messages: vec![ChatMessage {
+                            role: "user".into(),
+                            parts: vec![ContentPart {
+                                text: Some(format!(
+                                    "Series: {}\nGlossary (must follow strictly): {}\nDialogues to translate to Vietnamese:\n{}",
+                                    series.name,
+                                    series.glossary_json,
+                                    payload(chunk)
+                                )),
+                                image_path: None,
+                            }],
+                        }],
+                        json_schema: Some(schema.clone()),
+                        temperature: Some(profile.temperature),
+                        max_tokens: Some(MAX_OUTPUT_TOKENS),
+                    },
+                    |chunk, output| {
+                        chunk
+                            .iter()
+                            .filter(|r| !output.translations.iter().any(|t| t.region_id == r.id))
+                            .cloned()
+                            .collect()
+                    },
+                )
+                .await
+                .map_err(classify_llm_error)?;
 
-        let provider_clone = provider.clone();
-        let pool_clone = pool.clone();
-        let model_name = profile.model.clone();
-        let prompt_ver = prompt.version.clone();
-        let jid = job_id.clone();
-
-        let out_str = engine
-            .execute_job(
-                &job_id,
+                let result: Vec<TranslateItem> = outputs
+                    .into_iter()
+                    .flat_map(|o| o.translations)
+                    .filter(|t| unit.items.iter().any(|r| r.id == t.region_id))
+                    .collect();
+                for item in &result {
+                    sqlx::query(
+                        "UPDATE text_regions SET translation = ? WHERE id = ? AND edited = 0",
+                    )
+                    .bind(&item.translation)
+                    .bind(&item.region_id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| JobError::Permanent(e.to_string()))?;
+                }
+                serde_json::to_string(&result).map_err(|e| JobError::Permanent(e.to_string()))
+            };
+            let outcome = run_unit(
+                engine,
+                budgets,
                 chapter_id,
                 PipelineStep::Translate,
-                &batch_key,
-                ResourceKind::Api,
-                move |_token| {
-                    let provider = provider_clone.clone();
-                    let req = req.clone();
-                    let pool = pool_clone.clone();
-                    let model_name = model_name.clone();
-                    let prompt_ver = prompt_ver.clone();
-                    let jid = jid.clone();
-                    async move {
-                        let t0 = Instant::now();
-                        let (parsed, resp) =
-                            generate_validated_json::<TranslateBatchOutput>(&provider, req)
-                                .await
-                                .map_err(classify_llm_error)?;
-                        let cost = estimate_cost_usd(profile.provider, &model_name, &resp.usage);
-                        let _ = record_api_call(
-                            &pool,
-                            Some(&jid),
-                            profile.provider,
-                            &model_name,
-                            &prompt_ver,
-                            resp.usage.input_tokens,
-                            resp.usage.output_tokens,
-                            cost,
-                            t0.elapsed().as_millis() as u64,
-                        )
-                        .await;
-                        serde_json::to_string(&parsed)
-                            .map_err(|e| JobError::Permanent(e.to_string()))
-                    }
-                },
+                key,
+                input_hash,
+                reused,
+                task,
             )
-            .await
-            .map_err(|e| anyhow!(e.to_string()))?;
+            .await;
+            (unit.label(), unit.key(), outcome)
+        });
+    }
 
-        let batch: TranslateBatchOutput = serde_json::from_str(&out_str)?;
-        for item in batch.translations {
-            sqlx::query(
-                "UPDATE text_regions SET translation = ? WHERE id = ? AND edited = 0",
-            )
-            .bind(&item.translation)
-            .bind(&item.region_id)
-            .execute(pool)
-            .await?;
-            all_translations.push(item);
+    let total = jobs.len();
+    let mut stream = stream::iter(jobs).buffer_unordered(settings.api_concurrency.max(1));
+    let mut done = 0usize;
+    let mut produced_new = false;
+    let mut failures = Vec::new();
+    while let Some((label, key, outcome)) = stream.next().await {
+        match outcome {
+            Ok(out) => {
+                produced_new |= out.job_id.is_some();
+                done += 1;
+                report_progress(
+                    engine,
+                    chapter_id,
+                    PipelineStep::Translate,
+                    &key,
+                    out.job_id.as_deref(),
+                    done,
+                    total,
+                );
+            }
+            Err(message) => failures.push(unit_failure(&label, &message)),
         }
     }
 
+    let updated = list_chapter_text_regions(pool, chapter_id).await?;
+    let translated: Vec<TranslateItem> = updated
+        .iter()
+        .filter(|r| !r.translation.trim().is_empty())
+        .map(|r| TranslateItem {
+            region_id: r.id.clone(),
+            translation: r.translation.clone(),
+        })
+        .collect();
     let chapter_dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
     write_atomic(
         &chapter_dir.join("ai").join("translation.json"),
-        serde_json::to_string_pretty(&all_translations)?.as_bytes(),
+        serde_json::to_string_pretty(&translated)?.as_bytes(),
     )?;
-    let _ = engine
-        .mark_downstream_stale(chapter_id, PipelineStep::Translate)
-        .await;
+    if produced_new {
+        let _ = engine
+            .mark_downstream_stale(chapter_id, PipelineStep::Translate)
+            .await;
+    }
+    failures.sort();
+    finish_units(total, &failures)?;
 
-    list_chapter_text_regions(pool, chapter_id).await
+    Ok(updated)
 }
 
 /// Step 7: Generates Vietnamese narration script segments + chapter continuity summary.
+/// Writes one page per request, in reading order, so every page is narrated and saved on its own.
 pub async fn run_generate_script_chapter(
     pool: &SqlitePool,
     ws: &Workspace,
     engine: &JobEngine,
     chapter_id: &str,
     target_minutes: f32,
+    mode: RunMode,
 ) -> Result<Vec<ScriptSegmentRecord>> {
     let settings = load_settings(pool).await?;
     engine.check_api_budget(chapter_id, &settings.budgets).await?;
@@ -518,8 +849,11 @@ pub async fn run_generate_script_chapter(
         .ok_or_else(|| anyhow!("Series not found: {}", chapter.series_id))?;
 
     let chapter_dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
-    let scenes_raw = std::fs::read_to_string(chapter_dir.join("ai").join("scenes.json"))
-        .unwrap_or_else(|_| "[]".to_string());
+    let scenes: Vec<ScenePanelSummary> =
+        std::fs::read_to_string(chapter_dir.join("ai").join("scenes.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
     let pages = list_pages(pool, chapter_id, ws.root()).await?;
     let regions = list_chapter_text_regions(pool, chapter_id).await?;
     let panels = list_chapter_panels(pool, chapter_id).await?;
@@ -528,60 +862,39 @@ pub async fn run_generate_script_chapter(
         list_previous_chapter_summaries(pool, &series.id, chapter_id, 3).await?;
 
     // Include split panels per page, or whole-page ID for any unsplit page
-    let mut panel_ids: Vec<String> = Vec::new();
-    for page in &pages {
-        let p_ids: Vec<String> = panels
-            .iter()
-            .filter(|p| p.page_id == page.id)
-            .map(|p| p.id.clone())
-            .collect();
-        if p_ids.is_empty() {
-            panel_ids.push(page.id.clone());
-        } else {
-            panel_ids.extend(p_ids);
-        }
-    }
-    let dialogue_lines: Vec<serde_json::Value> = regions
+    let page_panel_ids: Vec<(usize, Vec<String>)> = pages
         .iter()
-        .map(|r| {
-            json!({
-                "panel_id": r.panel_id,
-                "src": r.src_text,
-                "vi": r.translation,
-            })
+        .enumerate()
+        .map(|(pos, page)| {
+            let mut ids: Vec<String> = panels
+                .iter()
+                .filter(|p| p.page_id == page.id)
+                .map(|p| p.id.clone())
+                .collect();
+            if ids.is_empty() {
+                ids.push(page.id.clone());
+            }
+            (pos + 1, ids)
         })
         .collect();
-
-    // Context budget guard: keep glossary intact, trim older summaries first if large
-    let mut prev_text = serde_json::to_string(&prev_summaries)?;
-    if prev_text.len() > 6000 {
-        prev_text.truncate(6000);
+    let chapter_panel_ids: Vec<String> = page_panel_ids
+        .iter()
+        .flat_map(|(_, ids)| ids.clone())
+        .collect();
+    let units = page_units(page_panel_ids, SCRIPT_PANELS_PER_REQUEST);
+    if units.is_empty() {
+        return Err(anyhow!("Chương chưa có trang ảnh nào."));
     }
 
+    // Context budget guard: keep glossary intact, trim older summaries first if large
+    let prev_text: String = serde_json::to_string(&prev_summaries)?
+        .chars()
+        .take(6000)
+        .collect();
+    let characters_json = serde_json::to_string(&characters)?;
+    let total_words = (target_minutes * 155.0).round().max(1.0) as usize;
+
     let prompt = load_prompt("script");
-    let user_payload = format!(
-        "Series: {} (Chapter {}, {} pages, {} panels total)\nStyle prompt: {}\nTarget duration: {:.1} minutes (~{} Vietnamese words)\nIMPORTANT COVERAGE RULE: You MUST narrate the ENTIRE chapter from the first panel to the last panel across ALL {} pages, assigning EVERY panel_id in reading order across your segments (group multiple consecutive panel_ids per segment when there are many panels). Do NOT stop after page 1.\nGlossary (strict): {}\nCharacters: {}\nPrevious chapters summary: {}\nAvailable panel IDs in reading order: {}\nVision scenes: {}\nTranslated dialogues: {}",
-        series.name,
-        chapter.number,
-        pages.len(),
-        panel_ids.len(),
-        series.style_prompt,
-        target_minutes,
-        (target_minutes * 155.0).round() as u32,
-        pages.len(),
-        series.glossary_json,
-        serde_json::to_string(&characters)?,
-        prev_text,
-        serde_json::to_string(&panel_ids)?,
-        scenes_raw,
-        serde_json::to_string(&dialogue_lines)?
-    );
-
-    let input_hash = sha256_hex(user_payload.as_bytes());
-    let job_id = engine
-        .enqueue_job(chapter_id, PipelineStep::Script, "chapter_script", &input_hash)
-        .await?;
-
     let schema = json!({
         "type": "object",
         "properties": {
@@ -601,91 +914,301 @@ pub async fn run_generate_script_chapter(
         "required": ["chapter_summary", "segments"]
     });
 
-    let req = UnifiedRequest {
-        model: profile.model.clone(),
-        system: prompt.text.clone(),
-        messages: vec![ChatMessage {
-            role: "user".into(),
-            parts: vec![ContentPart {
-                text: Some(user_payload),
-                image_path: None,
-            }],
-        }],
-        json_schema: Some(schema),
-        temperature: Some(profile.temperature),
-        max_tokens: Some(6144),
+    // Scenes and dialogue belonging to one batch of panels.
+    let material = |page_no: usize,
+                    part: usize,
+                    ids: &[String]|
+     -> (
+        Vec<ScenePanelSummary>,
+        Vec<(Option<String>, serde_json::Value)>,
+    ) {
+        let page = &pages[page_no - 1];
+        let page_panels: Vec<PanelRecord> = panels
+            .iter()
+            .filter(|p| p.page_id == page.id)
+            .cloned()
+            .collect();
+        let unit_scenes = scenes
+            .iter()
+            .filter(|s| ids.contains(&s.panel_id))
+            .cloned()
+            .collect();
+        let lines = regions
+            .iter()
+            .filter(|r| {
+                r.page_id == page.id
+                    && !(r.src_text.trim().is_empty() && r.translation.trim().is_empty())
+            })
+            .filter_map(|r| {
+                let panel_id = if page_panels.is_empty() {
+                    Some(page.id.clone())
+                } else {
+                    r.panel_id
+                        .clone()
+                        .or_else(|| assign_region_panel(&r.polygon, &page_panels))
+                };
+                // Lines that cannot be placed go with the first part of their page.
+                let belongs = panel_id
+                    .as_ref()
+                    .map(|p| ids.contains(p))
+                    .unwrap_or(part == 1);
+                belongs.then(|| {
+                    let line =
+                        json!({ "panel_id": panel_id, "src": r.src_text, "vi": r.translation });
+                    (panel_id, line)
+                })
+            })
+            .collect();
+        (unit_scenes, lines)
     };
 
-    let pool_clone = pool.clone();
-    let model_name = profile.model.clone();
-    let prompt_ver = prompt.version.clone();
-    let jid = job_id.clone();
+    let words_for = |count: usize| (total_words * count / chapter_panel_ids.len()).max(30);
 
-    let out_str = engine
-        .execute_job(
-            &job_id,
-            chapter_id,
-            PipelineStep::Script,
-            "chapter_script",
-            ResourceKind::Api,
-            move |_token| {
-                let provider = provider.clone();
-                let req = req.clone();
-                let pool = pool_clone.clone();
-                let model_name = model_name.clone();
-                let prompt_ver = prompt_ver.clone();
-                let jid = jid.clone();
-                async move {
-                    let t0 = Instant::now();
-                    let (parsed, resp) =
-                        generate_validated_json::<ScriptGenOutput>(&provider, req)
-                            .await
-                            .map_err(classify_llm_error)?;
-                    let cost = estimate_cost_usd(profile.provider, &model_name, &resp.usage);
-                    let _ = record_api_call(
-                        &pool,
-                        Some(&jid),
-                        profile.provider,
-                        &model_name,
-                        &prompt_ver,
-                        resp.usage.input_tokens,
-                        resp.usage.output_tokens,
-                        cost,
-                        t0.elapsed().as_millis() as u64,
-                    )
-                    .await;
-                    serde_json::to_string(&parsed)
-                        .map_err(|e| JobError::Permanent(e.to_string()))
-                }
-            },
-        )
-        .await
-        .map_err(|e| anyhow!(e.to_string()))?;
-
-    let generated: ScriptGenOutput = serde_json::from_str(&out_str)?;
-    if !generated.chapter_summary.trim().is_empty() {
-        update_chapter_summary(pool, chapter_id, &generated.chapter_summary).await?;
-    }
-
-    let rows: Vec<(String, Vec<String>, String)> = generated
-        .segments
+    let keys: Vec<(String, String)> = units
         .iter()
-        .map(|s| {
-            let h = sha256_hex(s.text.as_bytes());
-            (s.text.clone(), s.panel_ids.clone(), h)
+        .map(|u| {
+            let (unit_scenes, lines) = material(u.page_no, u.part, &u.items);
+            let identity = json!({
+                "provider": profile.provider.as_str(),
+                "model": profile.model,
+                "prompt": prompt.text,
+                "style": series.style_prompt,
+                "glossary": series.glossary_json,
+                "characters": characters_json,
+                "previous": prev_text,
+                "words": words_for(u.items.len()),
+                "panels": u.items,
+                "first": u.items.first() == chapter_panel_ids.first(),
+                "last": u.items.last() == chapter_panel_ids.last(),
+                "scenes": unit_scenes,
+                "lines": lines.iter().map(|(_, l)| l).collect::<Vec<_>>(),
+            })
+            .to_string();
+            (u.key(), sha256_hex(identity.as_bytes()))
         })
         .collect();
+    let reused =
+        reusable_outputs(engine, chapter_id, PipelineStep::Script, &keys, mode).await?;
 
-    let saved = replace_unedited_script_segments(pool, chapter_id, &rows).await?;
+    let total = units.len();
+    let mut done = 0usize;
+    let mut produced_new = false;
+    let mut failures = Vec::new();
+    let mut generated: Vec<ScriptGenOutput> = Vec::new();
+
+    // Sequential on purpose: each page continues from the narration before it.
+    for ((unit, (key, input_hash)), reused) in units.iter().zip(&keys).zip(reused) {
+        let (unit_scenes, lines) = material(unit.page_no, unit.part, &unit.items);
+        if unit_scenes.is_empty() && lines.is_empty() {
+            failures.push(unit_failure(
+                &unit.label(),
+                "chưa có dữ liệu cảnh/thoại. Hãy chạy 'AI Hiểu ảnh' (Bước 5) trước.",
+            ));
+            continue;
+        }
+
+        let existing = list_script_segments(pool, chapter_id).await?;
+        let first_position = chapter_panel_ids
+            .iter()
+            .position(|id| unit.items.first() == Some(id))
+            .unwrap_or(0);
+        let before: Vec<&ScriptSegmentRecord> = existing
+            .iter()
+            .filter(|s| {
+                s.panel_ids
+                    .iter()
+                    .any(|id| chapter_panel_ids[..first_position].contains(id))
+            })
+            .collect();
+        let tail = before[before.len().saturating_sub(2)..]
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let task = |job_id: String| {
+            let (provider, prompt, profile, series) = (&provider, &prompt, &profile, &series);
+            let (schema, chapter, pages, chapter_panel_ids) =
+                (&schema, &chapter, &pages, &chapter_panel_ids);
+            let (characters_json, prev_text, tail) = (&characters_json, &prev_text, &tail);
+            let (material, words_for) = (&material, &words_for);
+            async move {
+                let recorder = RecordingProvider {
+                    inner: provider,
+                    pool,
+                    job_id: &job_id,
+                    prompt_version: &prompt.version,
+                };
+                let outputs = generate_split::<String, ScriptGenOutput>(
+                    &recorder,
+                    unit.items.clone(),
+                    |chunk, previous_parts| {
+                        let (chunk_scenes, chunk_lines) = material(unit.page_no, unit.part, chunk);
+                        let narrated = previous_parts
+                            .iter()
+                            .flat_map(|o| o.segments.iter().map(|s| s.text.as_str()))
+                            .last()
+                            .unwrap_or(tail.as_str());
+                        let opening = if chunk.first() == chapter_panel_ids.first() {
+                            "This part OPENS the chapter: the first segment is the hook."
+                        } else {
+                            "This part is NOT the opening: ignore the hook rule, no greeting, no re-introduction, continue the story seamlessly."
+                        };
+                        let ending = if chunk.last() == chapter_panel_ids.last() {
+                            "This part ends the chapter."
+                        } else {
+                            "The chapter continues after this part: do not conclude it."
+                        };
+                        let payload = format!(
+                            "Series: {} (Chapter {}). You are narrating page {} of {}, one part of the chapter.\n{opening} {ending}\nStyle prompt: {}\nTarget length for this part: ~{} Vietnamese words\nIMPORTANT COVERAGE RULE: assign EVERY panel_id listed below, exactly once and in reading order, across your segments (group consecutive panel_ids when there are many).\n`chapter_summary` must summarize only this part in 1-2 sentences.\nGlossary (strict): {}\nCharacters: {}\nPrevious chapters summary: {}\nNarration just before this part (continue from it, do not repeat it): {}\nPanel IDs of this part in reading order: {}\nVision scenes: {}\nTranslated dialogues: {}",
+                            series.name,
+                            chapter.number,
+                            unit.page_no,
+                            pages.len(),
+                            series.style_prompt,
+                            words_for(chunk.len()),
+                            series.glossary_json,
+                            characters_json,
+                            prev_text,
+                            narrated,
+                            json!(chunk),
+                            json!(chunk_scenes),
+                            json!(chunk_lines.iter().map(|(_, l)| l).collect::<Vec<_>>()),
+                        );
+                        UnifiedRequest {
+                            model: profile.model.clone(),
+                            system: prompt.text.clone(),
+                            messages: vec![ChatMessage {
+                                role: "user".into(),
+                                parts: vec![ContentPart {
+                                    text: Some(payload),
+                                    image_path: None,
+                                }],
+                            }],
+                            json_schema: Some(schema.clone()),
+                            temperature: Some(profile.temperature),
+                            max_tokens: Some(MAX_OUTPUT_TOKENS),
+                        }
+                    },
+                    |chunk, output| {
+                        if output.segments.iter().all(|s| s.text.trim().is_empty()) {
+                            chunk.to_vec()
+                        } else {
+                            Vec::new()
+                        }
+                    },
+                )
+                .await
+                .map_err(classify_llm_error)?;
+
+                let summary = outputs
+                    .iter()
+                    .map(|o| o.chapter_summary.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let raw = outputs
+                    .into_iter()
+                    .flat_map(|o| o.segments)
+                    .map(|s| (s.text, s.panel_ids))
+                    .collect();
+                let result = ScriptGenOutput {
+                    chapter_summary: summary,
+                    segments: assign_panel_coverage(raw, &unit.items)
+                        .into_iter()
+                        .map(|(text, panel_ids)| GeneratedSegment { text, panel_ids })
+                        .collect(),
+                };
+                serde_json::to_string(&result).map_err(|e| JobError::Permanent(e.to_string()))
+            }
+        };
+
+        let outcome = run_unit(
+            engine,
+            &settings.budgets,
+            chapter_id,
+            PipelineStep::Script,
+            key,
+            input_hash,
+            reused,
+            task,
+        )
+        .await
+        .and_then(|out| {
+            serde_json::from_str::<ScriptGenOutput>(&out.json)
+                .map(|g| (g, out.job_id))
+                .map_err(|e| e.to_string())
+        });
+
+        match outcome {
+            Ok((output, job_id)) => {
+                // A reused result is only written back if its panels currently have no narration.
+                let narrated = existing
+                    .iter()
+                    .any(|s| s.panel_ids.iter().any(|id| unit.items.contains(id)));
+                if job_id.is_some() || !narrated {
+                    let rows: Vec<(String, Vec<String>, String)> = output
+                        .segments
+                        .iter()
+                        .map(|s| {
+                            (
+                                s.text.clone(),
+                                s.panel_ids.clone(),
+                                sha256_hex(s.text.as_bytes()),
+                            )
+                        })
+                        .collect();
+                    replace_script_segments_for_panels(
+                        pool,
+                        chapter_id,
+                        &unit.items,
+                        &chapter_panel_ids,
+                        &rows,
+                    )
+                    .await?;
+                    produced_new = true;
+                }
+                generated.push(output);
+                done += 1;
+                report_progress(
+                    engine,
+                    chapter_id,
+                    PipelineStep::Script,
+                    key,
+                    job_id.as_deref(),
+                    done,
+                    total,
+                );
+            }
+            Err(message) => failures.push(unit_failure(&unit.label(), &message)),
+        }
+    }
+
+    if produced_new {
+        let _ = engine
+            .mark_downstream_stale(chapter_id, PipelineStep::Script)
+            .await;
+    }
+    finish_units(total, &failures)?;
+
+    let combined = ScriptGenOutput {
+        chapter_summary: generated
+            .iter()
+            .map(|g| g.chapter_summary.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+        segments: generated.into_iter().flat_map(|g| g.segments).collect(),
+    };
+    if !combined.chapter_summary.is_empty() {
+        update_chapter_summary(pool, chapter_id, &combined.chapter_summary).await?;
+    }
     write_atomic(
         &chapter_dir.join("ai").join("script.json"),
-        serde_json::to_string_pretty(&generated)?.as_bytes(),
+        serde_json::to_string_pretty(&combined)?.as_bytes(),
     )?;
-    let _ = engine
-        .mark_downstream_stale(chapter_id, PipelineStep::Script)
-        .await;
 
-    Ok(saved)
+    list_script_segments(pool, chapter_id).await
 }
 
 /// Rewrites a single script segment according to user instruction without touching other segments.
@@ -914,9 +1437,6 @@ pub async fn generate_chapter_metadata(
         .collect();
     Ok(meta)
 }
-
-#[allow(dead_code)]
-fn _keep_scene_dialogue_used(_d: &SceneDialogue) {}
 
 #[derive(Debug, Deserialize, Serialize)]
 struct PanelFilterItem {

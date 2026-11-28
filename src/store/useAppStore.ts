@@ -3,12 +3,15 @@ import type {
   AppSettings,
   BootstrapInfo,
   Chapter,
+  JobProgressEvent,
   JobRecord,
   KeyStatus,
   PageItem,
   ProviderId,
   Series,
 } from "../lib/tauriApi";
+
+export type JobUpdate = Extract<JobProgressEvent, { event: "updated" }>["data"];
 
 export type WorkspaceTab =
   | "import"
@@ -33,7 +36,9 @@ interface AppState {
   selectedChapterId: string | null;
   pages: PageItem[];
   jobs: JobRecord[];
+  lastJobUpdate: JobUpdate | null;
 
+  setLastJobUpdate: (update: JobUpdate) => void;
   setActiveTab: (tab: WorkspaceTab) => void;
   setBootstrap: (info: BootstrapInfo) => void;
   setSettings: (settings: AppSettings) => void;
@@ -64,7 +69,9 @@ export const useAppStore = create<AppState>((set) => ({
   selectedChapterId: null,
   pages: [],
   jobs: [],
+  lastJobUpdate: null,
 
+  setLastJobUpdate: (lastJobUpdate) => set({ lastJobUpdate }),
   setActiveTab: (activeTab) => set({ activeTab }),
   setBootstrap: (bootstrap) => set({ bootstrap }),
   setSettings: (settings) => set({ settings }),

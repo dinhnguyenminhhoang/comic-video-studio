@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   DollarSign,
@@ -23,6 +23,7 @@ import { useAppStore } from "../store/useAppStore";
 export function TranslateView() {
   const { seriesList, setSeriesList, selectedSeriesId, selectedChapterId } =
     useAppStore();
+  const lastJobUpdate = useAppStore((s) => s.lastJobUpdate);
 
   const [subTab, setSubTab] = useState<"dialogue" | "characters" | "glossary">(
     "dialogue"
@@ -88,40 +89,60 @@ export function TranslateView() {
     }
   }, [selectedSeriesId, selectedChapterId]);
 
-  const handleRunVision = async () => {
+  const reloadResults = async (chapterId: string) => {
+    const [regs, c] = await Promise.all([
+      tauriApi.listChapterTextRegions(chapterId),
+      tauriApi.getChapterCost(chapterId),
+    ]);
+    setRegions(regs);
+    setCost(c);
+  };
+
+  // Show each page's dialogue as soon as its request finishes.
+  const seenJobUpdate = useRef(lastJobUpdate);
+  useEffect(() => {
+    if (seenJobUpdate.current === lastJobUpdate) return;
+    seenJobUpdate.current = lastJobUpdate;
+    if (
+      !lastJobUpdate ||
+      lastJobUpdate.chapterId !== selectedChapterId ||
+      lastJobUpdate.status !== "succeeded" ||
+      !["vision_scene", "translate"].includes(lastJobUpdate.step)
+    ) {
+      return;
+    }
+    // A late progress event must not replace the final result or error.
+    if (busy && lastJobUpdate.message) setNotice(`${lastJobUpdate.message}...`);
+    reloadResults(lastJobUpdate.chapterId).catch(() => {});
+  }, [lastJobUpdate]);
+
+  const handleRunVision = async (redoAll: boolean) => {
     if (!isTauriRuntime() || !selectedChapterId) return;
     setBusy(true);
     setNotice(null);
     try {
-      const res = await tauriApi.runVisionScene(selectedChapterId);
+      const res = await tauriApi.runVisionScene(selectedChapterId, redoAll);
       setScenes(res);
-      const [regs, c] = await Promise.all([
-        tauriApi.listChapterTextRegions(selectedChapterId),
-        tauriApi.getChapterCost(selectedChapterId),
-      ]);
-      setRegions(regs);
-      setCost(c);
       setNotice(`Đã phân tích AI Vision cho ${res.length} khung và lưu scenes.json.`);
     } catch (err) {
       setNotice(`Lỗi AI Vision: ${String(err)}`);
     } finally {
+      await reloadResults(selectedChapterId).catch(() => {});
       setBusy(false);
     }
   };
 
-  const handleRunTranslate = async () => {
+  const handleRunTranslate = async (redoAll: boolean) => {
     if (!isTauriRuntime() || !selectedChapterId) return;
     setBusy(true);
     setNotice(null);
     try {
-      const updated = await tauriApi.runTranslate(selectedChapterId);
-      const c = await tauriApi.getChapterCost(selectedChapterId);
-      setRegions(updated);
-      setCost(c);
+      await tauriApi.runTranslate(selectedChapterId, redoAll);
       setNotice(`Đã dịch xong thoại cho chương (bảo toàn các dòng đã sửa tay).`);
     } catch (err) {
       setNotice(`Lỗi dịch thoại: ${String(err)}`);
     } finally {
+      await reloadResults(selectedChapterId).catch(() => {});
       setBusy(false);
     }
   };
@@ -222,7 +243,7 @@ export function TranslateView() {
   return (
     <div className="space-y-4">
       {notice && (
-        <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-4 py-2 text-xs text-indigo-200">
+        <div className="whitespace-pre-line rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-4 py-2 text-xs text-indigo-200">
           {notice}
         </div>
       )}
@@ -275,28 +296,54 @@ export function TranslateView() {
               {cost.total_cost_usd.toFixed(4)} ({cost.total_calls} lượt)
             </span>
           )}
-          <button
-            type="button"
-            onClick={handleRunVision}
-            disabled={busy}
-            className="inline-flex items-center gap-1.5 rounded-md bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-40"
-          >
-            {busy ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Eye className="h-3.5 w-3.5" />
-            )}
-            AI Hiểu ảnh (Bước 5)
-          </button>
-          <button
-            type="button"
-            onClick={handleRunTranslate}
-            disabled={busy}
-            className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
-          >
-            <Languages className="h-3.5 w-3.5" />
-            Dịch thoại (Bước 6)
-          </button>
+          <div className="flex items-center gap-1 rounded-lg bg-zinc-950 p-1">
+            <span className="inline-flex items-center gap-1.5 px-2 text-xs text-zinc-300">
+              {busy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Eye className="h-3.5 w-3.5" />
+              )}
+              AI Hiểu ảnh (Bước 5)
+            </span>
+            <button
+              type="button"
+              onClick={() => handleRunVision(false)}
+              disabled={busy}
+              className="rounded-md bg-indigo-600 font-semibold text-white hover:bg-indigo-500 px-3 py-1.5 text-xs disabled:opacity-40"
+            >
+              Chạy phần thiếu
+            </button>
+            <button
+              type="button"
+              onClick={() => handleRunVision(true)}
+              disabled={busy}
+              className="rounded-md bg-zinc-800 font-medium text-zinc-100 hover:bg-zinc-700 px-3 py-1.5 text-xs disabled:opacity-40"
+            >
+              Chạy lại tất cả
+            </button>
+          </div>
+          <div className="flex items-center gap-1 rounded-lg bg-zinc-950 p-1">
+            <span className="inline-flex items-center gap-1.5 px-2 text-xs text-zinc-300">
+              <Languages className="h-3.5 w-3.5" />
+              Dịch thoại (Bước 6)
+            </span>
+            <button
+              type="button"
+              onClick={() => handleRunTranslate(false)}
+              disabled={busy}
+              className="rounded-md bg-indigo-600 font-semibold text-white hover:bg-indigo-500 px-3 py-1.5 text-xs disabled:opacity-40"
+            >
+              Dịch phần thiếu
+            </button>
+            <button
+              type="button"
+              onClick={() => handleRunTranslate(true)}
+              disabled={busy}
+              className="rounded-md bg-zinc-800 font-medium text-zinc-100 hover:bg-zinc-700 px-3 py-1.5 text-xs disabled:opacity-40"
+            >
+              Dịch lại tất cả
+            </button>
+          </div>
         </div>
       </div>
 

@@ -442,16 +442,21 @@ export const tauriApi = {
     invoke<TextRegionRecord[]>("list_chapter_text_regions", { chapterId }),
   listChapterPanels: (chapterId: string) =>
     invoke<PanelRecord[]>("list_chapter_panels", { chapterId }),
-  runVisionScene: (chapterId: string) =>
-    invoke<ScenePanelSummary[]>("run_vision_scene", { chapterId }),
-  runTranslate: (chapterId: string) =>
-    invoke<TextRegionRecord[]>("run_translate", { chapterId }),
+  runVisionScene: (chapterId: string, redoAll: boolean) =>
+    invoke<ScenePanelSummary[]>("run_vision_scene", { chapterId, redoAll }),
+  runTranslate: (chapterId: string, redoAll: boolean) =>
+    invoke<TextRegionRecord[]>("run_translate", { chapterId, redoAll }),
   listScriptSegments: (chapterId: string) =>
     invoke<ScriptSegmentRecord[]>("list_script_segments", { chapterId }),
-  runGenerateScript: (chapterId: string, targetMinutes: number) =>
+  runGenerateScript: (
+    chapterId: string,
+    targetMinutes: number,
+    redoAll: boolean
+  ) =>
     invoke<ScriptSegmentRecord[]>("run_generate_script", {
       chapterId,
       targetMinutes,
+      redoAll,
     }),
   updateScriptSegment: (params: {
     chapterId: string;

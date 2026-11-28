@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use pipeline_core::ai::pipeline::{
-    run_generate_script_chapter, run_translate_chapter, run_vision_scene_chapter,
+    run_generate_script_chapter, run_translate_chapter, run_vision_scene_chapter, RunMode,
 };
 use pipeline_core::ai::verify::verify_provider_key_and_list_models;
 use pipeline_core::db::{
@@ -307,13 +307,22 @@ async fn main() -> Result<()> {
             ws.ensure_initialized()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
             let engine = JobEngine::new(pool.clone(), ResourceLimits::default());
-            let scenes = run_vision_scene_chapter(&pool, &ws, &engine, &chapter_id).await?;
-            println!("Step 5 vision_scene: {} panels analyzed.", scenes.len());
-            let regions = run_translate_chapter(&pool, &ws, &engine, &chapter_id).await?;
-            println!("Step 6 translate: {} text regions total.", regions.len());
-            let segments =
-                run_generate_script_chapter(&pool, &ws, &engine, &chapter_id, target_minutes)
+            let scenes =
+                run_vision_scene_chapter(&pool, &ws, &engine, &chapter_id, RunMode::All)
                     .await?;
+            println!("Step 5 vision_scene: {} panels analyzed.", scenes.len());
+            let regions =
+                run_translate_chapter(&pool, &ws, &engine, &chapter_id, RunMode::All).await?;
+            println!("Step 6 translate: {} text regions total.", regions.len());
+            let segments = run_generate_script_chapter(
+                &pool,
+                &ws,
+                &engine,
+                &chapter_id,
+                target_minutes,
+                RunMode::All,
+            )
+            .await?;
             let cost = get_chapter_cost_summary(&pool, &chapter_id).await?;
             println!(
                 "Step 7 script: {} segments generated. Chapter API cost: ${:.4} ({} calls).",

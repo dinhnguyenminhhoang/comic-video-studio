@@ -1,6 +1,7 @@
 use crate::models::{
     Chapter, ChapterCostSummary, CharacterRecord, JobRecord, JobStatus, Page, PanelBbox,
-    PanelRecord, ProviderId, ReadingDirection, ScriptSegmentRecord, Series, TextRegionRecord,
+    PanelRecord, ProviderId, ReadingDirection, SceneDialogue, ScriptSegmentRecord, Series,
+    TextRegionRecord,
 };
 use anyhow::{Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -1045,8 +1046,9 @@ pub async fn list_chapter_text_regions(
                tr.translation, tr.speaker_id, tr.edited
         FROM text_regions tr
         INNER JOIN pages pg ON pg.id = tr.page_id
+        LEFT JOIN panels pa ON pa.id = tr.panel_id
         WHERE pg.chapter_id = ?
-        ORDER BY pg.idx ASC, tr.rowid ASC
+        ORDER BY pg.idx ASC, pa.idx ASC, tr.rowid ASC
         "#,
     )
     .bind(chapter_id)
@@ -1107,46 +1109,224 @@ pub async fn list_script_segments(
         .collect())
 }
 
-/// Replaces unedited script segments while preserving user-edited segments (`edited = 1`).
-pub async fn replace_unedited_script_segments(
+/// Replaces the narration of one batch of panels, keeping every other segment.
+///
+/// - An unedited segment is replaced when its first panel belongs to `unit_panel_ids`, or when
+///   none of its panels exist any more.
+/// - User-edited segments (`edited = 1`) are always kept; new rows do not repeat their panels.
+/// - Segments are renumbered by the reading position of their first panel (`chapter_panel_ids`).
+///
+/// Rows are `(text, panel_ids, input_hash)`.
+pub async fn replace_script_segments_for_panels(
     pool: &SqlitePool,
     chapter_id: &str,
-    segments: &[(String, Vec<String>, String)],
+    unit_panel_ids: &[String],
+    chapter_panel_ids: &[String],
+    rows: &[(String, Vec<String>, String)],
 ) -> Result<Vec<ScriptSegmentRecord>> {
-    let edited_existing: Vec<ScriptSegmentRecord> = list_script_segments(pool, chapter_id)
+    let position = |ids: &[String]| -> Option<usize> {
+        ids.iter()
+            .filter_map(|id| chapter_panel_ids.iter().position(|c| c == id))
+            .min()
+    };
+
+    let mut removed: Vec<String> = Vec::new();
+    // (reading position, tie breaker, segment id)
+    let mut ordered: Vec<(usize, usize, String)> = Vec::new();
+    let mut edited_panels: Vec<String> = Vec::new();
+
+    for (n, seg) in list_script_segments(pool, chapter_id)
         .await?
         .into_iter()
-        .filter(|s| s.edited)
-        .collect();
+        .enumerate()
+    {
+        let anchor = position(&seg.panel_ids);
+        if seg.edited {
+            edited_panels.extend(seg.panel_ids.iter().cloned());
+        } else if anchor
+            .map(|a| unit_panel_ids.contains(&chapter_panel_ids[a]))
+            .unwrap_or(true)
+        {
+            removed.push(seg.id);
+            continue;
+        }
+        ordered.push((anchor.unwrap_or(usize::MAX), n, seg.id));
+    }
 
     let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM script_segments WHERE chapter_id = ? AND edited = 0")
-        .bind(chapter_id)
-        .execute(&mut *tx)
-        .await?;
-
-    if edited_existing.is_empty() {
-        for (i, (text, panel_ids, input_hash)) in segments.iter().enumerate() {
-            let id = uuid::Uuid::new_v4().to_string();
-            let pids_json = serde_json::to_string(panel_ids)?;
-            sqlx::query(
-                r#"
-                INSERT INTO script_segments (id, chapter_id, idx, text, panel_ids_json, edited, input_hash)
-                VALUES (?, ?, ?, ?, ?, 0, ?)
-                "#,
-            )
-            .bind(&id)
-            .bind(chapter_id)
-            .bind(i as i64)
-            .bind(text.trim())
-            .bind(&pids_json)
-            .bind(input_hash)
+    for id in &removed {
+        sqlx::query("DELETE FROM script_segments WHERE id = ?")
+            .bind(id)
             .execute(&mut *tx)
             .await?;
+    }
+    // Park kept rows on negative indexes so that inserts and renumbering never collide.
+    for (n, (_, _, id)) in ordered.iter().enumerate() {
+        sqlx::query("UPDATE script_segments SET idx = ? WHERE id = ?")
+            .bind(-(n as i64) - 1)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let parked = ordered.len();
+    for (n, (text, panel_ids, input_hash)) in rows.iter().enumerate() {
+        let panel_ids: Vec<String> = panel_ids
+            .iter()
+            .filter(|id| !edited_panels.contains(id))
+            .cloned()
+            .collect();
+        if panel_ids.is_empty() {
+            continue;
         }
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            r#"
+            INSERT INTO script_segments (id, chapter_id, idx, text, panel_ids_json, edited, input_hash)
+            VALUES (?, ?, ?, ?, ?, 0, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(chapter_id)
+        .bind(-((parked + n) as i64) - 1)
+        .bind(text.trim())
+        .bind(serde_json::to_string(&panel_ids)?)
+        .bind(input_hash)
+        .execute(&mut *tx)
+        .await?;
+        ordered.push((position(&panel_ids).unwrap_or(usize::MAX), parked + n, id));
+    }
+
+    ordered.sort();
+    for (idx, (_, _, id)) in ordered.iter().enumerate() {
+        sqlx::query("UPDATE script_segments SET idx = ? WHERE id = ?")
+            .bind(idx as i64)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
     list_script_segments(pool, chapter_id).await
+}
+
+/// Dialogue that AI Vision read for one panel (or one whole page when `panel_id` is `None`).
+#[derive(Debug, Clone)]
+pub struct VisionPanelDialogues {
+    pub page_id: String,
+    pub panel_id: Option<String>,
+    pub dialogues: Vec<SceneDialogue>,
+}
+
+/// Persists which panel each text region of a page belongs to. Unedited AI-read lines that were
+/// stored for the whole page are dropped once the page has panels, as Vision reads them again.
+pub async fn assign_text_region_panels(
+    pool: &SqlitePool,
+    page_id: &str,
+    assignments: &[(String, String)],
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "DELETE FROM text_regions WHERE page_id = ? AND panel_id IS NULL AND edited = 0 AND polygon_json = '[]'",
+    )
+    .bind(page_id)
+    .execute(&mut *tx)
+    .await?;
+    for (region_id, panel_id) in assignments {
+        sqlx::query("UPDATE text_regions SET panel_id = ? WHERE id = ? AND page_id = ?")
+            .bind(panel_id)
+            .bind(region_id)
+            .bind(page_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Writes Vision dialogue into the translation table.
+///
+/// Detected regions are filled only where still empty and never when edited. Lines that match no
+/// region are added with an empty polygon, which marks them as AI-read; unedited AI-read lines of
+/// the same panel are replaced on every run.
+pub async fn apply_vision_dialogues(
+    pool: &SqlitePool,
+    panels: &[VisionPanelDialogues],
+) -> Result<()> {
+    let normalize = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let mut tx = pool.begin().await?;
+    for panel in panels {
+        // A panel the model reported nothing for keeps what it already has.
+        if panel.dialogues.is_empty() {
+            continue;
+        }
+        sqlx::query(
+            "DELETE FROM text_regions WHERE page_id = ? AND panel_id IS ? AND edited = 0 AND polygon_json = '[]'",
+        )
+        .bind(&panel.page_id)
+        .bind(&panel.panel_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let existing: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, src_text FROM text_regions WHERE page_id = ? AND panel_id IS ?",
+        )
+        .bind(&panel.page_id)
+        .bind(&panel.panel_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        // One region takes one line, so a second bubble given the same ID is not lost.
+        let mut used: Vec<&str> = Vec::new();
+        for dlg in &panel.dialogues {
+            let src = normalize(&dlg.text_original);
+            let free = |id: &String| !used.contains(&id.as_str());
+            let matched = existing
+                .iter()
+                .find(|(id, _)| free(id) && dlg.region_id.as_deref() == Some(id.as_str()))
+                .or_else(|| {
+                    existing
+                        .iter()
+                        .find(|(id, text)| free(id) && !src.is_empty() && normalize(text) == src)
+                });
+            if let Some((id, _)) = matched {
+                used.push(id.as_str());
+                sqlx::query(
+                    r#"
+                    UPDATE text_regions
+                    SET src_text = CASE WHEN TRIM(src_text) = '' THEN ? ELSE src_text END,
+                        translation = CASE WHEN TRIM(translation) = '' THEN ? ELSE translation END
+                    WHERE id = ? AND edited = 0
+                    "#,
+                )
+                .bind(&dlg.text_original)
+                .bind(&dlg.text_vi)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            } else if !src.is_empty() {
+                sqlx::query(
+                    r#"
+                    INSERT INTO text_regions (id, page_id, panel_id, polygon_json, src_text, confidence, translation, edited)
+                    VALUES (?, ?, ?, '[]', ?, 0.0, ?, 0)
+                    "#,
+                )
+                .bind(uuid::Uuid::new_v4().to_string())
+                .bind(&panel.page_id)
+                .bind(&panel.panel_id)
+                .bind(dlg.text_original.trim())
+                .bind(dlg.text_vi.trim())
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn update_script_segment(

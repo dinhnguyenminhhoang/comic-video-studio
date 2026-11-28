@@ -408,9 +408,12 @@ pub async fn synthesize_segment_tts(
 
     let key = tts_cache_key(&seg.text, cfg);
     let cached_wav = cache_dir.join(format!("{key}.wav"));
-    let final_wav = chapter_dir
-        .join("audio")
-        .join(format!("seg_{:04}.wav", seg.idx + 1));
+    // The segment ID keeps files distinct when segments are renumbered.
+    let final_wav = chapter_dir.join("audio").join(format!(
+        "seg_{:04}_{}.wav",
+        seg.idx + 1,
+        seg.id.get(..8).unwrap_or(&seg.id)
+    ));
 
     let resource = match cfg.backend {
         TtsBackend::Local => ResourceKind::Gpu,

@@ -3279,6 +3279,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "dirs 6.0.0",
+ "futures-util",
  "image",
  "keyring",
  "reqwest 0.12.28",
