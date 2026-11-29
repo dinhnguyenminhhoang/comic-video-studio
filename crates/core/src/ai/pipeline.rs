@@ -100,7 +100,44 @@ type TranslateItem = crate::models::DialogueTranslation;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct TranslateBatchOutput {
+    #[serde(deserialize_with = "translation_list")]
     translations: Vec<TranslateItem>,
+}
+
+/// The requested shape is an array, but some models answer with an object keyed by
+/// `region_id`, a single entry, or the array wrapped in one more object. All of these carry
+/// the same facts. Entries that lack required fields are still rejected.
+fn translation_list<'de, D>(deserializer: D) -> std::result::Result<Vec<TranslateItem>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    use serde_json::Value;
+    let rows = match Value::deserialize(deserializer)? {
+        Value::Array(rows) => rows,
+        Value::Object(map) if map.contains_key("region_id") => vec![Value::Object(map)],
+        Value::Object(map) if map.len() == 1 && map.values().all(Value::is_array) => map
+            .into_iter()
+            .filter_map(|(_, value)| match value {
+                Value::Array(rows) => Some(rows),
+                _ => None,
+            })
+            .flatten()
+            .collect(),
+        Value::Object(map) => map
+            .into_iter()
+            .map(|(id, mut row)| {
+                if let Some(fields) = row.as_object_mut() {
+                    fields.entry("region_id").or_insert(id.into());
+                }
+                row
+            })
+            .collect(),
+        _ => return Err(D::Error::custom("`translations` must be an array")),
+    };
+    rows.into_iter()
+        .map(|row| serde_json::from_value(row).map_err(D::Error::custom))
+        .collect()
 }
 
 #[derive(Debug, Deserialize, Serialize)]
