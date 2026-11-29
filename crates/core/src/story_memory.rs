@@ -1,0 +1,1053 @@
+//! Chapter-scoped continuity, with bounded retrieval and no future-chapter facts.
+use crate::ai::batch::RecordingProvider;
+use crate::ai::prompts::load_prompt;
+use crate::ai::providers::{HttpLlmProvider, generate_validated_json};
+use crate::ai::{ChatMessage, ContentPart, LlmProvider, UnifiedRequest};
+use crate::db::{self, SqlitePool};
+use crate::job::{JobEngine, JobError, ResourceKind};
+use crate::models::{CharacterRecord, PipelineStep, ScenePanelSummary, Series};
+use crate::workspace::{Workspace, sha256_hex};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use std::collections::{BTreeMap, HashSet};
+
+pub const MAX_CONTEXT_CHARS: usize = 18_000;
+pub const MAX_PROMPT_CONTEXT_CHARS: usize = 28_000;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryCharacter {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub faction: String,
+    pub status: String,
+    pub personality: String,
+    pub speech_style: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryRelationship {
+    pub from: String,
+    pub to: String,
+    pub relation: String,
+    pub self_pronoun: String,
+    pub other_pronoun: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryTerm {
+    pub term: String,
+    pub translation: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryDocument {
+    pub summary: String,
+    pub rolling_summary: String,
+    pub characters: Vec<MemoryCharacter>,
+    pub relationships: Vec<MemoryRelationship>,
+    pub glossary: Vec<MemoryTerm>,
+    pub events: Vec<String>,
+    pub open_threads: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChapterMemory {
+    pub chapter_id: String,
+    pub chapter_number: String,
+    pub document: MemoryDocument,
+    pub edited: bool,
+    pub stale: bool,
+    pub updated_at: String,
+    pub input_hash: String,
+}
+
+/// Unordered special chapters must never accidentally sort before chapter 1 via SQL CAST.
+pub fn chapter_number(number: &str) -> Option<f64> {
+    let number = number.trim();
+    if number.is_empty()
+        || number.len() > 32
+        || number.starts_with('.')
+        || number.ends_with('.')
+        || !number.chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return None;
+    }
+    number
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n >= 0.0)
+}
+
+pub async fn list_memories(pool: &SqlitePool, series_id: &str) -> Result<Vec<ChapterMemory>> {
+    let rows = sqlx::query("SELECT m.*, c.number FROM story_memories m JOIN chapters c ON c.id = m.chapter_id WHERE c.series_id = ?")
+        .bind(series_id).fetch_all(pool).await?;
+    let mut memories = rows
+        .into_iter()
+        .map(|r| -> Result<ChapterMemory> {
+            Ok(ChapterMemory {
+                chapter_id: r.get("chapter_id"),
+                chapter_number: r.get("number"),
+                document: serde_json::from_str(&r.get::<String, _>("document_json"))?,
+                edited: r.get::<i64, _>("edited") != 0,
+                stale: r.get::<i64, _>("stale") != 0,
+                updated_at: r.get("updated_at"),
+                input_hash: r.get("input_hash"),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    memories.sort_by(|a, b| {
+        chapter_number(&a.chapter_number)
+            .unwrap_or(f64::MAX)
+            .total_cmp(&chapter_number(&b.chapter_number).unwrap_or(f64::MAX))
+            .then(a.chapter_number.cmp(&b.chapter_number))
+    });
+    Ok(memories)
+}
+
+fn check_strings(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.chars().count() <= 500,
+        Value::Array(a) => a.iter().all(check_strings),
+        Value::Object(o) => o.values().all(check_strings),
+        _ => true,
+    }
+}
+
+pub fn validate_document(doc: &MemoryDocument) -> Result<()> {
+    ensure!(!doc.summary.trim().is_empty(), "Điền tóm tắt chương.");
+    ensure!(
+        !doc.rolling_summary.trim().is_empty(),
+        "Điền mạch truyện đến cuối chương."
+    );
+    ensure!(
+        doc.summary.chars().count() <= 1800 && doc.rolling_summary.chars().count() <= 4000,
+        "Tóm tắt tối đa 1800 ký tự; mạch truyện tối đa 4000 ký tự."
+    );
+    ensure!(
+        doc.characters.len() <= 24
+            && doc.relationships.len() <= 32
+            && doc.glossary.len() <= 40
+            && doc.events.len() <= 12
+            && doc.open_threads.len() <= 20,
+        "Bộ nhớ có quá nhiều mục; hãy nén hoặc gộp các dữ kiện."
+    );
+    let mut facts = serde_json::to_value(doc)?;
+    facts.as_object_mut().unwrap().remove("summary");
+    facts.as_object_mut().unwrap().remove("rolling_summary");
+    ensure!(check_strings(&facts), "Mỗi dữ kiện tối đa 500 ký tự.");
+    ensure!(
+        doc.characters
+            .iter()
+            .all(|c| !c.name.trim().is_empty() && c.aliases.len() <= 16),
+        "Nhân vật cần có tên và tối đa 16 bí danh."
+    );
+    ensure!(
+        doc.relationships.iter().all(|r| !r.from.trim().is_empty()
+            && !r.to.trim().is_empty()
+            && !r.relation.trim().is_empty()),
+        "Quan hệ cần có đủ hai nhân vật và mô tả."
+    );
+    ensure!(
+        doc.glossary
+            .iter()
+            .all(|t| !t.term.trim().is_empty() && !t.translation.trim().is_empty()),
+        "Thuật ngữ cần có nguyên ngữ và bản dịch."
+    );
+    Ok(())
+}
+
+async fn revision(pool: &SqlitePool, series_id: &str) -> Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT story_memory_revision FROM series WHERE id = ?")
+            .bind(series_id)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+/// Called inside the same transaction as an edit, regeneration or deletion.
+async fn invalidate_later(
+    tx: &mut sqlx::SqliteConnection,
+    series_id: &str,
+    number: &str,
+) -> Result<()> {
+    let chapters: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, number FROM chapters WHERE series_id = ?")
+            .bind(series_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    for (id, other) in chapters {
+        if chapter_number(number)
+            .zip(chapter_number(&other))
+            .is_none_or(|(n, o)| o > n)
+        {
+            sqlx::query("UPDATE story_memories SET stale = 1 WHERE chapter_id = ? AND stale = 0")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn persist_memory(
+    pool: &SqlitePool,
+    chapter_id: &str,
+    doc: &MemoryDocument,
+    input_hash: &str,
+    edited: bool,
+    expected_revision: Option<i64>,
+) -> Result<ChapterMemory> {
+    validate_document(doc)?;
+    let chapter = db::get_chapter_by_id(pool, chapter_id)
+        .await?
+        .context("Không tìm thấy chương.")?;
+    let mut tx = pool.begin().await?;
+    // Acquire the writer lock before checking the revision (also protects concurrent AI runs).
+    sqlx::query("UPDATE series SET story_memory_revision = story_memory_revision WHERE id = ?")
+        .bind(&chapter.series_id)
+        .execute(&mut *tx)
+        .await?;
+    let actual: i64 = sqlx::query_scalar("SELECT story_memory_revision FROM series WHERE id = ?")
+        .bind(&chapter.series_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    ensure!(
+        expected_revision.is_none_or(|r| r == actual),
+        "Nội dung hoặc bộ nhớ đã thay đổi trong lúc AI chạy. Hãy tạo lại bộ nhớ."
+    );
+    invalidate_later(&mut tx, &chapter.series_id, &chapter.number).await?;
+    sqlx::query("INSERT INTO story_memories (chapter_id, document_json, input_hash, edited, stale) VALUES (?, ?, ?, ?, 0) ON CONFLICT(chapter_id) DO UPDATE SET document_json = excluded.document_json, input_hash = excluded.input_hash, edited = excluded.edited, stale = 0, updated_at = datetime('now')")
+        .bind(chapter_id).bind(serde_json::to_string(doc)?).bind(input_hash).bind(edited).execute(&mut *tx).await?;
+    sqlx::query("UPDATE chapters SET summary = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(doc.summary.trim())
+        .bind(chapter_id)
+        .execute(&mut *tx)
+        .await?;
+    // Register names for voice assignment/merging, while keeping inferred aliases/status
+    // in their chapter document. Do not overwrite user-authored global profiles.
+    for character in &doc.characters {
+        db::ensure_ai_speaker(
+            &mut tx,
+            &chapter.series_id,
+            Some(&character.name),
+            "dialogue",
+            None,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    list_memories(pool, &chapter.series_id)
+        .await?
+        .into_iter()
+        .find(|m| m.chapter_id == chapter_id)
+        .context("Không tìm thấy bộ nhớ vừa lưu.")
+}
+
+pub async fn save_memory(
+    pool: &SqlitePool,
+    chapter_id: &str,
+    document: &MemoryDocument,
+    expected_revision: i64,
+) -> Result<ChapterMemory> {
+    persist_memory(
+        pool,
+        chapter_id,
+        document,
+        "manual",
+        true,
+        Some(expected_revision),
+    )
+    .await
+}
+
+pub async fn delete_memory(
+    pool: &SqlitePool,
+    chapter_id: &str,
+    expected_revision: i64,
+) -> Result<()> {
+    let chapter = db::get_chapter_by_id(pool, chapter_id)
+        .await?
+        .context("Không tìm thấy chương.")?;
+    let mut tx = pool.begin().await?;
+    let changed = sqlx::query("UPDATE series SET story_memory_revision = story_memory_revision + 1 WHERE id = ? AND story_memory_revision = ?")
+        .bind(&chapter.series_id).bind(expected_revision).execute(&mut *tx).await?;
+    ensure!(
+        changed.rows_affected() == 1,
+        "Bộ nhớ đã thay đổi. Tải lại trước khi xóa."
+    );
+    invalidate_later(&mut tx, &chapter.series_id, &chapter.number).await?;
+    sqlx::query("DELETE FROM story_memories WHERE chapter_id = ?")
+        .bind(chapter_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE chapters SET summary = '' WHERE id = ?")
+        .bind(chapter_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn get_revision(pool: &SqlitePool, series_id: &str) -> Result<i64> {
+    revision(pool, series_id).await
+}
+
+pub async fn invalidate_source(pool: &SqlitePool, chapter_id: &str) -> Result<()> {
+    let chapter = db::get_chapter_by_id(pool, chapter_id)
+        .await?
+        .context("Không tìm thấy chương.")?;
+    let mut tx = pool.begin().await?;
+    invalidate_later(&mut tx, &chapter.series_id, &chapter.number).await?;
+    sqlx::query("UPDATE story_memories SET stale = 1 WHERE chapter_id = ? AND stale = 0")
+        .bind(chapter_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE series SET story_memory_revision = story_memory_revision + 1 WHERE id = ?")
+        .bind(&chapter.series_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Merge confirmed identities atomically; keep the target's voice and user-entered fields.
+pub async fn merge_characters(
+    pool: &SqlitePool,
+    series_id: &str,
+    source_id: &str,
+    target_id: &str,
+    expected_revision: i64,
+) -> Result<CharacterRecord> {
+    ensure!(source_id != target_id, "Chọn hai nhân vật khác nhau.");
+    let mut tx = pool.begin().await?;
+    let changed = sqlx::query("UPDATE series SET story_memory_revision = story_memory_revision + 1 WHERE id = ? AND story_memory_revision = ?")
+        .bind(series_id).bind(expected_revision).execute(&mut *tx).await?;
+    ensure!(
+        changed.rows_affected() == 1,
+        "Dữ liệu đã thay đổi. Tải lại trước khi gộp."
+    );
+    let busy: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs j JOIN chapters c ON c.id = j.chapter_id WHERE c.series_id = ? AND j.status = 'running'")
+        .bind(series_id).fetch_one(&mut *tx).await?;
+    ensure!(
+        busy == 0,
+        "Chờ các tác vụ của bộ truyện chạy xong trước khi gộp nhân vật."
+    );
+    let rows = sqlx::query("SELECT id, name, aliases_json, description, ref_panel_ids_json, profile_json, created_at FROM characters WHERE series_id = ?")
+        .bind(series_id).fetch_all(&mut *tx).await?;
+    let mut all = rows
+        .into_iter()
+        .map(|r| -> Result<CharacterRecord> {
+            Ok(CharacterRecord {
+                id: r.get("id"),
+                series_id: series_id.into(),
+                name: r.get("name"),
+                aliases: serde_json::from_str(&r.get::<String, _>("aliases_json"))?,
+                description: r.get("description"),
+                ref_panel_ids: serde_json::from_str(&r.get::<String, _>("ref_panel_ids_json"))?,
+                profile: serde_json::from_str(&r.get::<String, _>("profile_json"))?,
+                created_at: r.get("created_at"),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let source = all
+        .iter()
+        .find(|c| c.id == source_id)
+        .cloned()
+        .context("Nhân vật nguồn không thuộc bộ truyện.")?;
+    let target = all
+        .iter_mut()
+        .find(|c| c.id == target_id)
+        .context("Nhân vật đích không thuộc bộ truyện.")?;
+    for alias in source
+        .aliases
+        .iter()
+        .chain([&source.name, &source.profile.vietnamese_name])
+    {
+        if !alias.trim().is_empty()
+            && !alias.eq_ignore_ascii_case(&target.name)
+            && !target.aliases.iter().any(|a| a.eq_ignore_ascii_case(alias))
+        {
+            target.aliases.push(alias.clone());
+        }
+    }
+    for reference in &source.ref_panel_ids {
+        if !target.ref_panel_ids.contains(reference) {
+            target.ref_panel_ids.push(reference.clone());
+        }
+    }
+    if target.description.is_empty()
+        || target.description == "Nhân vật do AI nhận diện từ nội dung truyện."
+    {
+        target.description = source.description.clone();
+    }
+    macro_rules! fill {
+        ($field:ident) => {
+            if target.profile.$field.is_empty() {
+                target.profile.$field = source.profile.$field.clone();
+            }
+        };
+    }
+    fill!(vietnamese_name);
+    fill!(pronunciation);
+    fill!(gender);
+    fill!(age);
+    fill!(personality);
+    fill!(speech_style);
+    if target.profile.voice.is_none() {
+        target.profile.voice = source.profile.voice.clone();
+    }
+    target
+        .profile
+        .pronouns
+        .extend(source.profile.pronouns.clone());
+    let canonical = if target.profile.vietnamese_name.is_empty() {
+        target.name.clone()
+    } else {
+        target.profile.vietnamese_name.clone()
+    };
+    let mut names = source
+        .aliases
+        .iter()
+        .chain([&source.name, &source.profile.vietnamese_name])
+        .map(|n| key(n))
+        .filter(|n| !n.is_empty())
+        .collect::<HashSet<_>>();
+    names.insert(key(&canonical));
+    names.insert(key(&target.name));
+    for c in &mut all {
+        if c.id == source_id {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        for pair in &mut c.profile.pronouns {
+            if pair.target_id == source_id {
+                pair.target_id = target_id.into();
+            }
+        }
+        c.profile
+            .pronouns
+            .retain(|p| p.target_id != c.id && seen.insert(p.target_id.clone()));
+        sqlx::query("UPDATE characters SET aliases_json = ?, description = ?, ref_panel_ids_json = ?, profile_json = ? WHERE id = ? AND series_id = ?")
+            .bind(serde_json::to_string(&c.aliases)?).bind(&c.description).bind(serde_json::to_string(&c.ref_panel_ids)?).bind(serde_json::to_string(&c.profile)?)
+            .bind(&c.id).bind(series_id).execute(&mut *tx).await?;
+    }
+    sqlx::query("UPDATE text_regions SET speaker_id = ? WHERE speaker_id = ?")
+        .bind(target_id)
+        .bind(source_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE script_segments SET speaker_id = ? WHERE speaker_id = ?")
+        .bind(target_id)
+        .bind(source_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE character_redirects SET target_id = ? WHERE target_id = ?")
+        .bind(target_id)
+        .bind(source_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO character_redirects (source_id, target_id) VALUES (?, ?)")
+        .bind(source_id)
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+    let memories = sqlx::query("SELECT m.chapter_id, m.document_json FROM story_memories m JOIN chapters c ON c.id = m.chapter_id WHERE c.series_id = ?")
+        .bind(series_id).fetch_all(&mut *tx).await?;
+    for row in memories {
+        let mut doc: MemoryDocument = serde_json::from_str(&row.get::<String, _>("document_json"))?;
+        let mut merged: Option<MemoryCharacter> = None;
+        doc.characters.retain(|c| {
+            if !names.contains(&key(&c.name)) {
+                return true;
+            }
+            let previous = merged.get_or_insert_with(|| c.clone());
+            for alias in c.aliases.iter().chain(std::iter::once(&c.name)) {
+                if !previous.aliases.contains(alias) {
+                    previous.aliases.push(alias.clone());
+                }
+            }
+            if !c.status.is_empty() {
+                previous.status = c.status.clone();
+            }
+            if !c.faction.is_empty() {
+                previous.faction = c.faction.clone();
+            }
+            false
+        });
+        if let Some(mut c) = merged {
+            c.name = canonical.clone();
+            c.aliases.truncate(16);
+            doc.characters.push(c);
+        }
+        let mut pairs = HashSet::new();
+        for r in &mut doc.relationships {
+            if names.contains(&key(&r.from)) {
+                r.from = canonical.clone();
+            }
+            if names.contains(&key(&r.to)) {
+                r.to = canonical.clone();
+            }
+        }
+        doc.relationships
+            .retain(|r| r.from != r.to && pairs.insert((key(&r.from), key(&r.to))));
+        sqlx::query("UPDATE story_memories SET document_json = ?, input_hash = '', updated_at = datetime('now') WHERE chapter_id = ?")
+            .bind(serde_json::to_string(&doc)?).bind(row.get::<String,_>("chapter_id")).execute(&mut *tx).await?;
+    }
+    sqlx::query("DELETE FROM characters WHERE id = ? AND series_id = ?")
+        .bind(source_id)
+        .bind(series_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE script_segments SET audio_file = NULL, duration_ms = NULL, audio_engine = NULL, audio_voice = NULL, audio_config_json = NULL WHERE chapter_id IN (SELECT id FROM chapters WHERE series_id = ?)")
+        .bind(series_id).execute(&mut *tx).await?;
+    sqlx::query("UPDATE jobs SET status = 'stale' WHERE chapter_id IN (SELECT id FROM chapters WHERE series_id = ?) AND status = 'succeeded' AND step IN ('vision_scene','translate','script','story_memory','tts','timeline_render','publish_youtube')")
+        .bind(series_id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    all.into_iter()
+        .find(|c| c.id == target_id)
+        .context("Không tìm thấy nhân vật sau khi gộp.")
+}
+
+fn short(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+fn key(s: &str) -> String {
+    s.trim().to_lowercase()
+}
+fn mentions(hints: &str, names: impl IntoIterator<Item = String>) -> bool {
+    names
+        .into_iter()
+        .any(|n| !n.trim().is_empty() && hints.contains(&key(&n)))
+}
+
+/// Fold only facts whose source is strictly before N. Snapshot text is never read from N+1.
+pub async fn retrieve_context(
+    pool: &SqlitePool,
+    series_id: &str,
+    chapter_id: &str,
+    hints: &str,
+) -> Result<Value> {
+    let chapter = db::get_chapter_by_id(pool, chapter_id)
+        .await?
+        .context("Không tìm thấy chương.")?;
+    ensure!(
+        chapter.series_id == series_id,
+        "Chương không thuộc bộ truyện."
+    );
+    let Some(number) = chapter_number(&chapter.number) else {
+        return Ok(
+            json!({"warning":"Số chương không phải số; không lấy bộ nhớ chương khác để tránh sai thứ tự."}),
+        );
+    };
+    let previous = list_memories(pool, series_id)
+        .await?
+        .into_iter()
+        .filter(|m| chapter_number(&m.chapter_number).is_some_and(|n| n < number))
+        .collect::<Vec<_>>();
+    let usable = previous.iter().filter(|m| !m.stale).collect::<Vec<_>>();
+    let mut characters: BTreeMap<String, MemoryCharacter> = BTreeMap::new();
+    let mut relationships = BTreeMap::new();
+    let mut terms = BTreeMap::new();
+    for m in &usable {
+        for c in &m.document.characters {
+            let entry = characters.entry(key(&c.name)).or_default();
+            entry.name = c.name.clone();
+            for alias in &c.aliases {
+                if !entry.aliases.contains(alias) {
+                    entry.aliases.push(alias.clone());
+                }
+            }
+            entry.aliases.truncate(16);
+            if !c.faction.is_empty() {
+                entry.faction = c.faction.clone();
+            }
+            if !c.status.is_empty() {
+                entry.status = c.status.clone();
+            }
+            if !c.personality.is_empty() {
+                entry.personality = c.personality.clone();
+            }
+            if !c.speech_style.is_empty() {
+                entry.speech_style = c.speech_style.clone();
+            }
+        }
+        for r in &m.document.relationships {
+            relationships.insert((key(&r.from), key(&r.to)), r.clone());
+        }
+        for t in &m.document.glossary {
+            terms.insert(key(&t.term), t.clone());
+        }
+    }
+    let hints = key(hints);
+    let recent_names: HashSet<String> = usable
+        .iter()
+        .rev()
+        .take(2)
+        .flat_map(|m| m.document.characters.iter().map(|c| key(&c.name)))
+        .collect();
+    let mut selected: HashSet<String> = characters
+        .values()
+        .filter(|c| {
+            mentions(
+                &hints,
+                std::iter::once(c.name.clone()).chain(c.aliases.clone()),
+            )
+        })
+        .map(|c| key(&c.name))
+        .collect();
+    if selected.is_empty() {
+        selected.extend(recent_names);
+    }
+    let direct = selected.clone();
+    for r in relationships.values() {
+        if direct.contains(&key(&r.from)) || direct.contains(&key(&r.to)) {
+            selected.insert(key(&r.from));
+            selected.insert(key(&r.to));
+        }
+    }
+    let mut selected_characters = characters
+        .into_values()
+        .filter(|c| selected.contains(&key(&c.name)))
+        .collect::<Vec<_>>();
+    selected_characters.sort_by_key(|c| !direct.contains(&key(&c.name)));
+    selected_characters.truncate(16);
+    let selected_relations = relationships
+        .into_values()
+        .filter(|r| direct.contains(&key(&r.from)) || direct.contains(&key(&r.to)))
+        .take(20)
+        .collect::<Vec<_>>();
+    let recent_terms: HashSet<String> = usable
+        .last()
+        .into_iter()
+        .flat_map(|m| m.document.glossary.iter().map(|t| key(&t.term)))
+        .collect();
+    let mut selected_terms = terms
+        .into_values()
+        .filter(|t| {
+            recent_terms.contains(&key(&t.term))
+                || mentions(&hints, [t.term.clone(), t.translation.clone()])
+        })
+        .collect::<Vec<_>>();
+    selected_terms.sort_by_key(|t| !mentions(&hints, [t.term.clone(), t.translation.clone()]));
+    selected_terms.truncate(30);
+    let recent = db::list_previous_chapter_summaries(pool, series_id, chapter_id, 3).await?;
+    let missing = db::list_chapters_by_series(pool, series_id)
+        .await?
+        .into_iter()
+        .filter(|c| {
+            chapter_number(&c.number).is_some_and(|n| n < number)
+                && !usable.iter().any(|m| m.chapter_id == c.id)
+        })
+        .take(12)
+        .map(|c| c.number)
+        .collect::<Vec<_>>();
+    let mut context = json!({
+        "before_chapter": chapter.number,
+        "rolling_summary": usable.last().map(|m| short(&m.document.rolling_summary, 4000)).unwrap_or_default(),
+        "recent_chapters": recent.iter().rev().map(|(n,s)| json!({"number":n,"summary":short(s,1000)})).collect::<Vec<_>>(),
+        "characters": selected_characters, "relationships": selected_relations, "glossary": selected_terms,
+        "events": usable.last().map(|m| &m.document.events).cloned().unwrap_or_default(),
+        "open_threads": usable.last().map(|m| &m.document.open_threads).cloned().unwrap_or_default(),
+        "missing_or_stale_chapters": missing,
+    });
+    // Trim whole entries, never slice serialized JSON. Cost stays fixed as the series grows.
+    for field in [
+        "events",
+        "recent_chapters",
+        "open_threads",
+        "glossary",
+        "relationships",
+        "characters",
+    ] {
+        while context.to_string().chars().count() > MAX_CONTEXT_CHARS {
+            if context[field]
+                .as_array_mut()
+                .is_none_or(|a| a.pop().is_none())
+            {
+                break;
+            }
+        }
+    }
+    // Escaped control characters can occupy several JSON characters per source character.
+    while context.to_string().chars().count() > MAX_CONTEXT_CHARS {
+        let summary = context["rolling_summary"].as_str().unwrap_or_default();
+        context["rolling_summary"] =
+            json!(short(summary, summary.chars().count().saturating_sub(256)));
+    }
+    Ok(context)
+}
+
+/// Hints come from current OCR/translated dialogue and retained scenes, never future chapters.
+pub async fn chapter_hints(pool: &SqlitePool, ws: &Workspace, chapter_id: &str) -> Result<String> {
+    let story = crate::story::load_story_material(pool, ws, chapter_id).await?;
+    // Optional hints must not prevent Vision from repairing a damaged old scenes file.
+    let scenes = retained_scenes(pool, ws, chapter_id)
+        .await
+        .unwrap_or_default();
+    Ok(json!({"lines": story.regions.iter().map(|r| json!([r.src_text,r.translation,r.speaker_id])).collect::<Vec<_>>(),
+        "scenes":scenes.iter().map(|s| json!([s.scene_summary,s.characters])).collect::<Vec<_>>()}).to_string())
+}
+
+pub async fn retained_scenes(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+) -> Result<Vec<ScenePanelSummary>> {
+    let chapter = db::get_chapter_by_id(pool, chapter_id)
+        .await?
+        .context("Không tìm thấy chương.")?;
+    let series = db::get_series_by_id(pool, &chapter.series_id)
+        .await?
+        .context("Không tìm thấy bộ truyện.")?;
+    let story = crate::story::load_story_material(pool, ws, chapter_id).await?;
+    let ids: HashSet<String> = story
+        .panels
+        .iter()
+        .map(|p| p.id.clone())
+        .chain(
+            story
+                .pages
+                .iter()
+                .filter(|p| !story.panels.iter().any(|panel| panel.page_id == p.id))
+                .map(|p| p.id.clone()),
+        )
+        .collect();
+    let path = ws
+        .chapter_dir(&series.slug, &db::slugify(&chapter.number))
+        .join("ai/scenes.json");
+    let scenes: Vec<ScenePanelSummary> = match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .context("Dữ liệu Hiểu ảnh không hợp lệ; hãy chạy lại bước Hiểu ảnh.")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(scenes
+        .into_iter()
+        // Active visual decisions include manual keep/restore overrides of AI classification.
+        .filter(|s| ids.contains(&s.panel_id))
+        .collect())
+}
+
+/// Manual profiles remain authoritative; AI-created names from later chapters are excluded.
+pub async fn prompt_context(
+    pool: &SqlitePool,
+    series: &Series,
+    chapter_id: &str,
+    hints: &str,
+) -> Result<Value> {
+    let memory = retrieve_context(pool, &series.id, chapter_id, hints).await?;
+    let chapter = db::get_chapter_by_id(pool, chapter_id)
+        .await?
+        .context("Không tìm thấy chương.")?;
+    let appearances: Vec<(String, String)> = sqlx::query_as("SELECT DISTINCT tr.speaker_id, c.number FROM text_regions tr JOIN pages p ON p.id = tr.page_id JOIN chapters c ON c.id = p.chapter_id WHERE c.series_id = ? AND tr.speaker_id IS NOT NULL")
+        .bind(&series.id).fetch_all(pool).await?;
+    let mut known = key(hints);
+    known.push_str(&key(&memory["characters"].to_string()));
+    let remembered: HashSet<String> = memory["characters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["name"].as_str())
+        .map(key)
+        .collect();
+    let mut characters = db::list_characters(pool, &series.id)
+        .await?
+        .into_iter()
+        .filter(|c| {
+            !c.id.starts_with("ai-")
+                || remembered.contains(&key(&c.name))
+                || appearances.iter().any(|(id, n)| {
+                    id == &c.id
+                        && chapter_number(n)
+                            .zip(chapter_number(&chapter.number))
+                            .is_some_and(|(a, b)| a <= b)
+                })
+        })
+        .collect::<Vec<_>>();
+    let direct: HashSet<String> = characters
+        .iter()
+        .filter(|c| character_mentioned(c, &known))
+        .map(|c| c.id.clone())
+        .collect();
+    if !direct.is_empty() {
+        let paired: HashSet<String> = characters
+            .iter()
+            .filter(|c| direct.contains(&c.id))
+            .flat_map(|c| c.profile.pronouns.iter().map(|p| p.target_id.clone()))
+            .collect();
+        characters.retain(|c| direct.contains(&c.id) || paired.contains(&c.id));
+    }
+    characters.sort_by_key(|c| !character_mentioned(c, &known));
+    characters.truncate(20);
+    for character in &mut characters {
+        character.aliases.truncate(8);
+        character.profile.pronouns.truncate(12);
+    }
+    let glossary: BTreeMap<String, Value> =
+        serde_json::from_str(&series.glossary_json).unwrap_or_default();
+    let mut entries = glossary.into_iter().collect::<Vec<_>>();
+    let is_relevant = |term: &String, value: &Value| {
+        mentions(
+            &known,
+            [
+                term.clone(),
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| value.to_string()),
+            ],
+        )
+    };
+    if entries.iter().any(|(t, v)| is_relevant(t, v)) {
+        entries.retain(|(t, v)| is_relevant(t, v));
+    }
+    entries.sort_by_key(|(t, v)| !is_relevant(t, v));
+    let glossary_priority = entries
+        .iter()
+        .take(40)
+        .map(|(k, _)| short(k, 150))
+        .collect::<Vec<_>>();
+    let glossary: BTreeMap<_, _> = entries
+        .into_iter()
+        .take(40)
+        .map(|(k, v)| {
+            (
+                short(&k, 150),
+                short(v.as_str().unwrap_or(&v.to_string()), 500),
+            )
+        })
+        .collect();
+    let mut project = crate::project::ai_context(series);
+    clip_strings(&mut project, 2000);
+    let mut profiles = json!(crate::project::ai_characters(&characters));
+    clip_strings(&mut profiles, 500);
+    let mut result = json!({"rules":"User-authored character profiles and glossary override inferred memory. Memory contains confirmed facts strictly before this chapter. Do not invent missing events or identities; use current scenes/dialogue as current evidence.","project":project, "characters":profiles, "glossary":glossary,"story_memory":memory});
+    // User-entered profiles can also be large. Bound the entire extra context.
+    for field in ["characters"] {
+        while result.to_string().chars().count() > MAX_PROMPT_CONTEXT_CHARS {
+            if result[field]
+                .as_array_mut()
+                .is_none_or(|a| a.pop().is_none())
+            {
+                break;
+            }
+        }
+    }
+    for term in glossary_priority.iter().rev() {
+        if result.to_string().chars().count() <= MAX_PROMPT_CONTEXT_CHARS {
+            break;
+        }
+        result["glossary"].as_object_mut().unwrap().remove(term);
+    }
+    let mut project_cap = 512;
+    while result.to_string().chars().count() > MAX_PROMPT_CONTEXT_CHARS {
+        clip_strings(&mut result["project"], project_cap);
+        project_cap /= 2;
+    }
+    Ok(result)
+}
+
+fn clip_strings(value: &mut Value, max: usize) {
+    match value {
+        Value::String(s) => *s = short(s, max),
+        Value::Array(items) => items.iter_mut().for_each(|v| clip_strings(v, max)),
+        Value::Object(fields) => fields.values_mut().for_each(|v| clip_strings(v, max)),
+        _ => {}
+    }
+}
+
+fn character_mentioned(c: &CharacterRecord, hints: &str) -> bool {
+    mentions(
+        hints,
+        [
+            c.id.clone(),
+            c.name.clone(),
+            c.profile.vietnamese_name.clone(),
+        ]
+        .into_iter()
+        .chain(c.aliases.clone()),
+    )
+}
+
+pub fn memory_schema() -> Value {
+    let string = json!({"type":"string","maxLength":500});
+    let array = |properties: Value, required: Vec<&str>, max: usize| json!({"type":"array","maxItems":max,"items":{"type":"object","additionalProperties":false,"properties":properties,"required":required}});
+    json!({"type":"object","additionalProperties":false,"properties":{
+        "summary":{"type":"string","minLength":1,"maxLength":1800}, "rolling_summary":{"type":"string","minLength":1,"maxLength":4000},
+        "characters":array(json!({"name":string,"aliases":{"type":"array","maxItems":16,"items":string},"faction":string,"status":string,"personality":string,"speech_style":string}),vec!["name","aliases","faction","status","personality","speech_style"],24),
+        "relationships":array(json!({"from":string,"to":string,"relation":string,"self_pronoun":string,"other_pronoun":string}),vec!["from","to","relation","self_pronoun","other_pronoun"],32),
+        "glossary":array(json!({"term":string,"translation":string,"kind":string}),vec!["term","translation","kind"],40),
+        "events":{"type":"array","maxItems":12,"items":string}, "open_threads":{"type":"array","maxItems":20,"items":string}
+    },"required":["summary","rolling_summary","characters","relationships","glossary","events","open_threads"]})
+}
+
+pub async fn extract_memory(
+    provider: &dyn LlmProvider,
+    request: UnifiedRequest,
+) -> Result<MemoryDocument> {
+    let (doc, _) = generate_validated_json::<MemoryDocument>(provider, request).await?;
+    validate_document(&doc)?;
+    Ok(doc)
+}
+
+/// One text-only request after a complete translation, independent of audio mode.
+pub async fn generate_memory(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    force: bool,
+) -> Result<ChapterMemory> {
+    let chapter = db::get_chapter_by_id(pool, chapter_id)
+        .await?
+        .context("Không tìm thấy chương.")?;
+    ensure!(
+        chapter_number(&chapter.number).is_some(),
+        "Đổi số chương thành số (ví dụ 12 hoặc 12.5) trước khi tạo bộ nhớ để xác định đúng thứ tự."
+    );
+    let existing = list_memories(pool, &chapter.series_id)
+        .await?
+        .into_iter()
+        .find(|m| m.chapter_id == chapter_id);
+    if !force && let Some(memory) = &existing {
+        if memory.edited {
+            ensure!(
+                !memory.stale,
+                "Bộ nhớ sửa tay cần cập nhật. Mở Cốt truyện để duyệt hoặc tạo lại."
+            );
+            return Ok(memory.clone());
+        }
+    }
+    let expected = revision(pool, &chapter.series_id).await?;
+    let story = crate::story::load_story_material(pool, ws, chapter_id).await?;
+    ensure!(
+        !story.pages.is_empty(),
+        "Chưa có nội dung truyện để tạo bộ nhớ."
+    );
+    ensure!(
+        story.regions.iter().all(|r| r.text_kind == "sfx"
+            || r.src_text.trim().is_empty()
+            || !r.translation.trim().is_empty()),
+        "Còn câu chưa dịch; hoàn tất bản dịch trước khi tạo bộ nhớ."
+    );
+    let scenes = retained_scenes(pool, ws, chapter_id).await?;
+    let lines = story
+        .regions
+        .iter()
+        .filter(|r| r.text_kind != "sfx" && !r.translation.trim().is_empty())
+        .map(|r| json!({"text":r.translation,"speaker_id":r.speaker_id,"kind":r.text_kind}))
+        .collect::<Vec<_>>();
+    ensure!(
+        !lines.is_empty() || !scenes.is_empty(),
+        "Chưa có bản dịch hoặc cảnh đã hiểu để tạo bộ nhớ."
+    );
+    let hints = json!([
+        lines,
+        scenes
+            .iter()
+            .map(|s| json!([s.scene_summary, s.characters]))
+            .collect::<Vec<_>>()
+    ])
+    .to_string();
+    let series = db::get_series_by_id(pool, &chapter.series_id)
+        .await?
+        .context("Không tìm thấy bộ truyện.")?;
+    let context = prompt_context(pool, &series, chapter_id, &hints).await?;
+    let source = json!({"series":series.name,"chapter":chapter.number,"previous":context,"translated_dialogues":lines,
+        "scenes":scenes.iter().map(|s| json!({"scene":s.scene_summary,"characters":s.characters})).collect::<Vec<_>>()}).to_string();
+    ensure!(
+        source.chars().count() <= 160_000,
+        "Chương quá dài cho một lượt bộ nhớ; hãy chia chương trước khi tạo."
+    );
+    let prompt = load_prompt("story_memory");
+    let input_hash = sha256_hex(format!("{}|{}", prompt.text, source).as_bytes());
+    if !force
+        && let Some(memory) = existing
+        && !memory.stale
+        && memory.input_hash == input_hash
+    {
+        return Ok(memory);
+    }
+    let settings = crate::settings::load_settings(pool).await?;
+    let profile = settings
+        .task_profiles
+        .get("translate")
+        .context("Chưa cấu hình AI Dịch.")?;
+    ensure!(
+        !profile.model.trim().is_empty(),
+        "Chưa chọn model Dịch. Vào Cài đặt AI & API trước khi tạo bộ nhớ."
+    );
+    let provider = HttpLlmProvider::from_profile(&settings, profile)?;
+    let request = UnifiedRequest {
+        model: profile.model.clone(),
+        system: prompt.text,
+        messages: vec![ChatMessage {
+            role: "user".into(),
+            parts: vec![ContentPart {
+                text: Some(source),
+                image_path: None,
+            }],
+        }],
+        json_schema: Some(memory_schema()),
+        temperature: Some(0.1),
+        max_tokens: Some(8192),
+    };
+    engine
+        .check_api_budget(chapter_id, &settings.budgets)
+        .await?;
+    let job_id = engine
+        .enqueue_job(
+            chapter_id,
+            PipelineStep::StoryMemory,
+            "chapter_memory",
+            &input_hash,
+        )
+        .await?;
+    engine
+        .execute_job(
+            &job_id,
+            chapter_id,
+            PipelineStep::StoryMemory,
+            "chapter_memory",
+            ResourceKind::Api,
+            |_| async {
+                engine
+                    .check_api_budget(chapter_id, &settings.budgets)
+                    .await
+                    .map_err(|e| JobError::Permanent(e.to_string()))?;
+                let recorder = RecordingProvider {
+                    inner: &provider,
+                    pool,
+                    job_id: &job_id,
+                    prompt_version: &prompt.version,
+                };
+                let doc = extract_memory(&recorder, request.clone())
+                    .await
+                    .map_err(crate::ai::pipeline::classify_llm_error)?;
+                let saved =
+                    persist_memory(pool, chapter_id, &doc, &input_hash, false, Some(expected))
+                        .await
+                        .map_err(|e| JobError::Permanent(e.to_string()))?;
+                serde_json::to_string(&saved).map_err(|e| JobError::Permanent(e.to_string()))
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+        .and_then(|raw| Ok(serde_json::from_str(&raw)?))
+}
+
+/// Extraction failures are visible as jobs and on Cốt truyện, but do not discard a good translation.
+pub async fn update_after_translation(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+) {
+    if let Err(error) = generate_memory(pool, ws, engine, chapter_id, false).await {
+        tracing::warn!(%chapter_id, %error, "Không cập nhật được bộ nhớ truyện");
+    }
+}

@@ -67,9 +67,10 @@ pub fn resolve_models_urls(provider: ProviderId, custom_base_url: Option<&str>) 
 pub async fn verify_provider_key_and_list_models(
     provider: ProviderId,
     custom_base_url: Option<&str>,
+    custom_provider_id: Option<&str>,
 ) -> ProviderCheckResult {
     let start = Instant::now();
-    let api_key = match get_provider_api_key(provider) {
+    let api_key = match get_provider_api_key(provider, custom_provider_id) {
         Ok(Some(k)) => k,
         Ok(None) => {
             return ProviderCheckResult {

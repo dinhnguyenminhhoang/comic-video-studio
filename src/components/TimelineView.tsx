@@ -28,6 +28,7 @@ import {
 } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
 import { CoverageNotice } from "./CoverageNotice";
+import { ThumbnailPanel } from "./ThumbnailPanel";
 
 const MOTION_OPTIONS: Array<{ value: MotionPreset; label: string }> = [
   { value: "static", label: "Giữ nguyên khung (Tĩnh - mặc định)" },
@@ -196,7 +197,7 @@ export function TimelineView() {
       setLastRender(res);
       setVideoVersion((n) => n + 1);
       setNotice(
-        `Render xong (${res.encoder_used}): ${res.segments_rendered} đoạn mới, tái sử dụng ${res.segments_reused_from_cache} đoạn cache.`
+        `Render xong (${res.encoder_used}): ${res.segments_rendered} đoạn mới, tái sử dụng ${res.segments_reused_from_cache} đoạn cache.${res.thumbnail_warning ? ` ${res.thumbnail_warning}` : ""}`
       );
       if (!preview540p && autoUploadDrive && driveStatus?.configured) {
         await handleUploadToDrive(false, res.output_abs_path);
@@ -530,6 +531,8 @@ export function TimelineView() {
           </div>
         </div>
       </div>
+
+      <ThumbnailPanel key={selectedChapterId} chapterId={selectedChapterId} refreshToken={videoVersion} />
 
       {/* Segment timeline tracks */}
       {timeline && (

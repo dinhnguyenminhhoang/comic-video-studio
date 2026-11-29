@@ -14,12 +14,15 @@ pub mod render;
 pub mod secrets;
 pub mod settings;
 pub mod story;
+pub mod story_memory;
+pub mod thumbnails;
 pub mod timeline;
 pub mod trigger;
 pub mod tts;
 pub mod web_import;
 pub mod worker;
 pub mod workspace;
+pub mod youtube;
 
 pub use models::{JobStatus, PipelineStep, ProviderId, ReadingDirection};
 pub use workspace::Workspace;

@@ -8,7 +8,6 @@ import type {
   JobRecord,
   KeyStatus,
   PageItem,
-  ProviderId,
   Series,
   TtsConfig,
 } from "../lib/tauriApi";
@@ -18,6 +17,7 @@ export type JobUpdate = Extract<JobProgressEvent, { event: "updated" }>["data"];
 export type WorkspaceTab =
   | "library"
   | "project"
+  | "story"
   | "import"
   | "panels"
   | "clean"
@@ -34,7 +34,7 @@ interface AppState {
   bootstrap: BootstrapInfo | null;
   settings: AppSettings | null;
   keyStatuses: KeyStatus[];
-  providerModels: Record<ProviderId, string[]>;
+  providerModels: Record<string, string[]>;
   seriesList: Series[];
   selectedSeriesId: string | null;
   chapters: Chapter[];
@@ -53,7 +53,7 @@ interface AppState {
   setBootstrap: (info: BootstrapInfo) => void;
   setSettings: (settings: AppSettings) => void;
   setKeyStatuses: (statuses: KeyStatus[]) => void;
-  setProviderModels: (provider: ProviderId, models: string[]) => void;
+  setProviderModels: (providerKey: string, models: string[]) => void;
   setSeriesList: (series: Series[]) => void;
   setSelectedSeriesId: (id: string | null) => void;
   setChapters: (chapters: Chapter[]) => void;
@@ -68,7 +68,7 @@ export const useAppStore = create<AppState>((set) => ({
   settings: null,
   keyStatuses: [],
   providerModels: {
-    custom: [],
+    "custom:custom": [],
     open_ai: [],
     anthropic: [],
     gemini: [],

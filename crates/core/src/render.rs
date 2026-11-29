@@ -268,7 +268,8 @@ async fn run_ffmpeg_with_progress(
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1"])
         .args(args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let mut child = cmd.spawn().context("Failed to spawn FFmpeg")?;
     let _pg = ProcessGroup::new().ok().inspect(|pg| {
@@ -639,165 +640,188 @@ pub async fn render_chapter_video(
         )
         .await?;
 
-    let concat_args = vec![
-        "-f".into(),
-        "concat".into(),
-        "-safe".into(),
-        "0".into(),
-        "-i".into(),
-        concat_list.display().to_string(),
-        "-c".into(),
-        "copy".into(),
-        "-movflags".into(),
-        "+faststart".into(),
-        joined_mp4.display().to_string(),
-    ];
-    run_ffmpeg_with_progress(
-        &ffmpeg,
-        &concat_args,
-        total_duration_ms * 1000,
-        engine,
-        &final_job,
-        chapter_id,
-        final_name,
-    )
-    .await?;
-
-    let has_bgm = timeline
-        .bgm_path
-        .as_deref()
-        .map(|p| !p.trim().is_empty() && Path::new(p).exists())
-        .unwrap_or(false);
-    let has_logo = timeline
-        .logo_path
-        .as_deref()
-        .map(|p| !p.trim().is_empty() && Path::new(p).exists())
-        .unwrap_or(false);
-    let need_burn = timeline.burn_subtitles
-        && srt_path.exists()
-        && std::fs::metadata(&srt_path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false);
-
-    if !has_bgm && !need_burn && !has_logo {
-        std::fs::rename(&joined_mp4, &final_output)?;
-    } else {
-        let tmp_final = final_output.with_extension("tmp.mp4");
-        let mut final_args = vec!["-i".to_string(), joined_mp4.display().to_string()];
-        let mut next_input_idx = 1usize;
-
-        let bgm_idx = if has_bgm {
-            final_args.push("-stream_loop".into());
-            final_args.push("-1".into());
-            final_args.push("-i".into());
-            final_args.push(timeline.bgm_path.clone().unwrap_or_default());
-            let idx = next_input_idx;
-            next_input_idx += 1;
-            Some(idx)
-        } else {
-            None
-        };
-
-        let logo_idx = if has_logo {
-            final_args.push("-i".into());
-            final_args.push(timeline.logo_path.clone().unwrap_or_default());
-            let idx = next_input_idx;
-            Some(idx)
-        } else {
-            None
-        };
-
-        let mut filter_parts: Vec<String> = Vec::new();
-        let mut v_label = "0:v".to_string();
-
-        if need_burn {
-            let escaped_srt = escape_ffmpeg_subtitle_path(&srt_path);
-            filter_parts.push(format!(
-                "[{v_label}]subtitles='{escaped_srt}':force_style='FontName=Arial,FontSize=22,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2'[vsub]"
-            ));
-            v_label = "vsub".to_string();
-        }
-
-        if let Some(l_idx) = logo_idx {
-            let logo_w = (out_w / 5).max(160);
-            let alpha = timeline.logo_opacity.clamp(0.1, 1.0);
-            let margin = if preview_540p { 14 } else { 24 };
-            let pos = match timeline.logo_position {
-                LogoPosition::TopLeft => format!("{margin}:{margin}"),
-                LogoPosition::TopRight => format!("W-w-{margin}:{margin}"),
-                LogoPosition::BottomLeft => format!("{margin}:H-h-{margin}"),
-                LogoPosition::BottomRight => format!("W-w-{margin}:H-h-{margin}"),
-            };
-            filter_parts.push(format!(
-                "[{l_idx}:v]scale={logo_w}:-1,format=rgba,colorchannelmixer=aa={alpha:.2}[lg];[{v_label}][lg]overlay={pos}[vlogo]"
-            ));
-            v_label = "vlogo".to_string();
-        }
-
-        let a_label = if let Some(b_idx) = bgm_idx {
-            let vol = timeline.bgm_volume.clamp(0.0, 1.0);
-            filter_parts.push(format!(
-                "[{b_idx}:a]volume={vol:.2}[bgm];[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-            ));
-            Some("aout".to_string())
-        } else {
-            None
-        };
-
-        if !filter_parts.is_empty() {
-            final_args.push("-filter_complex".into());
-            final_args.push(filter_parts.join(";"));
-        }
-
-        if v_label != "0:v" {
-            final_args.push("-map".into());
-            final_args.push(format!("[{v_label}]"));
-            for a in video_codec_args(caps.has_nvenc, preview_540p) {
-                final_args.push(a.to_string());
-            }
-            final_args.push("-pix_fmt".into());
-            final_args.push("yuv420p".into());
-        } else {
-            final_args.push("-map".into());
-            final_args.push("0:v".into());
-            final_args.push("-c:v".into());
-            final_args.push("copy".into());
-        }
-
-        if let Some(al) = a_label {
-            final_args.push("-map".into());
-            final_args.push(format!("[{al}]"));
-            final_args.push("-c:a".into());
-            final_args.push("aac".into());
-            final_args.push("-b:a".into());
-            final_args.push("192k".into());
-        } else {
-            final_args.push("-map".into());
-            final_args.push("0:a".into());
-            final_args.push("-c:a".into());
-            final_args.push("copy".into());
-        }
-
-        final_args.push("-movflags".into());
-        final_args.push("+faststart".into());
-        final_args.push(tmp_final.display().to_string());
-
-        run_ffmpeg_with_progress(
-            &ffmpeg,
-            &final_args,
-            total_duration_ms * 1000,
-            engine,
+    engine
+        .execute_job(
             &final_job,
             chapter_id,
+            PipelineStep::TimelineRender,
             final_name,
+            ResourceKind::Ffmpeg,
+            |_token| async {
+                let result: Result<String> = async {
+                    let concat_args = vec![
+                        "-f".into(),
+                        "concat".into(),
+                        "-safe".into(),
+                        "0".into(),
+                        "-i".into(),
+                        concat_list.display().to_string(),
+                        "-c".into(),
+                        "copy".into(),
+                        "-movflags".into(),
+                        "+faststart".into(),
+                        joined_mp4.display().to_string(),
+                    ];
+                    run_ffmpeg_with_progress(
+                        &ffmpeg,
+                        &concat_args,
+                        total_duration_ms * 1000,
+                        engine,
+                        &final_job,
+                        chapter_id,
+                        final_name,
+                    )
+                    .await?;
+
+                    let has_bgm = timeline
+                        .bgm_path
+                        .as_deref()
+                        .map(|p| !p.trim().is_empty() && Path::new(p).exists())
+                        .unwrap_or(false);
+                    let has_logo = timeline
+                        .logo_path
+                        .as_deref()
+                        .map(|p| !p.trim().is_empty() && Path::new(p).exists())
+                        .unwrap_or(false);
+                    let need_burn = timeline.burn_subtitles
+                        && srt_path.exists()
+                        && std::fs::metadata(&srt_path)
+                            .map(|m| m.len() > 0)
+                            .unwrap_or(false);
+
+                    if !has_bgm && !need_burn && !has_logo {
+                        std::fs::rename(&joined_mp4, &final_output)?;
+                    } else {
+                        let tmp_final = final_output.with_extension("tmp.mp4");
+                        let mut final_args = vec!["-i".to_string(), joined_mp4.display().to_string()];
+                        let mut next_input_idx = 1usize;
+
+                        let bgm_idx = if has_bgm {
+                            final_args.push("-stream_loop".into());
+                            final_args.push("-1".into());
+                            final_args.push("-i".into());
+                            final_args.push(timeline.bgm_path.clone().unwrap_or_default());
+                            let idx = next_input_idx;
+                            next_input_idx += 1;
+                            Some(idx)
+                        } else {
+                            None
+                        };
+
+                        let logo_idx = if has_logo {
+                            final_args.push("-i".into());
+                            final_args.push(timeline.logo_path.clone().unwrap_or_default());
+                            let idx = next_input_idx;
+                            Some(idx)
+                        } else {
+                            None
+                        };
+
+                        let mut filter_parts: Vec<String> = Vec::new();
+                        let mut v_label = "0:v".to_string();
+
+                        if need_burn {
+                            let escaped_srt = escape_ffmpeg_subtitle_path(&srt_path);
+                            filter_parts.push(format!(
+                                "[{v_label}]subtitles='{escaped_srt}':force_style='FontName=Arial,FontSize=22,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2'[vsub]"
+                            ));
+                            v_label = "vsub".to_string();
+                        }
+
+                        if let Some(l_idx) = logo_idx {
+                            let logo_w = (out_w / 5).max(160);
+                            let alpha = timeline.logo_opacity.clamp(0.1, 1.0);
+                            let margin = if preview_540p { 14 } else { 24 };
+                            let pos = match timeline.logo_position {
+                                LogoPosition::TopLeft => format!("{margin}:{margin}"),
+                                LogoPosition::TopRight => format!("W-w-{margin}:{margin}"),
+                                LogoPosition::BottomLeft => format!("{margin}:H-h-{margin}"),
+                                LogoPosition::BottomRight => format!("W-w-{margin}:H-h-{margin}"),
+                            };
+                            filter_parts.push(format!(
+                                "[{l_idx}:v]scale={logo_w}:-1,format=rgba,colorchannelmixer=aa={alpha:.2}[lg];[{v_label}][lg]overlay={pos}[vlogo]"
+                            ));
+                            v_label = "vlogo".to_string();
+                        }
+
+                        let a_label = if let Some(b_idx) = bgm_idx {
+                            let vol = timeline.bgm_volume.clamp(0.0, 1.0);
+                            filter_parts.push(format!(
+                                "[{b_idx}:a]volume={vol:.2}[bgm];[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+                            ));
+                            Some("aout".to_string())
+                        } else {
+                            None
+                        };
+
+                        if !filter_parts.is_empty() {
+                            final_args.push("-filter_complex".into());
+                            final_args.push(filter_parts.join(";"));
+                        }
+
+                        if v_label != "0:v" {
+                            final_args.push("-map".into());
+                            final_args.push(format!("[{v_label}]"));
+                            for a in video_codec_args(caps.has_nvenc, preview_540p) {
+                                final_args.push(a.to_string());
+                            }
+                            final_args.push("-pix_fmt".into());
+                            final_args.push("yuv420p".into());
+                        } else {
+                            final_args.push("-map".into());
+                            final_args.push("0:v".into());
+                            final_args.push("-c:v".into());
+                            final_args.push("copy".into());
+                        }
+
+                        if let Some(al) = a_label {
+                            final_args.push("-map".into());
+                            final_args.push(format!("[{al}]"));
+                            final_args.push("-c:a".into());
+                            final_args.push("aac".into());
+                            final_args.push("-b:a".into());
+                            final_args.push("192k".into());
+                        } else {
+                            final_args.push("-map".into());
+                            final_args.push("0:a".into());
+                            final_args.push("-c:a".into());
+                            final_args.push("copy".into());
+                        }
+
+                        final_args.push("-movflags".into());
+                        final_args.push("+faststart".into());
+                        final_args.push(tmp_final.display().to_string());
+
+                        run_ffmpeg_with_progress(
+                            &ffmpeg,
+                            &final_args,
+                            total_duration_ms * 1000,
+                            engine,
+                            &final_job,
+                            chapter_id,
+                            final_name,
+                        )
+                        .await?;
+                        std::fs::rename(&tmp_final, &final_output)?;
+                        let _ = std::fs::remove_file(&joined_mp4);
+                    }
+
+                    let _ = std::fs::remove_file(&concat_list);
+                    Ok(final_output.display().to_string())
+                }
+                .await;
+                result.map_err(|error| JobError::Permanent(error.to_string()))
+            },
         )
-        .await?;
-        std::fs::rename(&tmp_final, &final_output)?;
-        let _ = std::fs::remove_file(&joined_mp4);
-    }
+        .await
+        .map_err(|error| anyhow!(error.to_string()))?;
 
-    let _ = std::fs::remove_file(&concat_list);
-
+    let thumbnail_warning = if preview_540p {
+        None
+    } else {
+        crate::thumbnails::ensure_chapter_thumbnails(pool, ws, engine, chapter_id)
+            .await.err().map(|error| format!("Video đã xuất, nhưng chưa tạo được thumbnail: {error}"))
+    };
     Ok(RenderResult {
         output_abs_path: final_output.display().to_string(),
         srt_abs_path: srt_path.display().to_string(),
@@ -805,5 +829,6 @@ pub async fn render_chapter_video(
         segments_rendered: rendered_count,
         segments_reused_from_cache: reused_count,
         total_duration_ms,
+        thumbnail_warning,
     })
 }

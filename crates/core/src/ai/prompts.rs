@@ -23,6 +23,10 @@ pub fn load_prompt(task: &str) -> LoadedPrompt {
             "metadata.v1",
             include_str!("../../../../resources/prompts/metadata.v1.md"),
         ),
+        "story_memory" => (
+            "story_memory.v1",
+            include_str!("../../../../resources/prompts/story_memory.v1.md"),
+        ),
         _ => (
             "unknown",
             "Return strictly valid JSON matching the requested schema.",

@@ -411,6 +411,7 @@ export function ScriptView() {
             Tóm tắt chương (ngữ cảnh cho chương sau)
           </div>
           <p className="mt-1 text-zinc-400">{currentChapter.summary}</p>
+          <button className="mt-2 text-indigo-300 hover:text-indigo-200" onClick={() => useAppStore.getState().setActiveTab("story")}>Xem và sửa trong Cốt truyện →</button>
         </div>
       )}
 

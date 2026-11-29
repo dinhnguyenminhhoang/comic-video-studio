@@ -65,12 +65,17 @@ use pipeline_core::tts::{
 };
 use pipeline_core::web_import::import_chapter_from_url as core_import_chapter_from_url;
 use pipeline_core::workspace::sha256_hex;
+use pipeline_core::youtube::auth::YoutubeStatus;
+use pipeline_core::youtube::upload::YoutubeUploadResult;
+use pipeline_core::youtube::{PublishDocument, PublishState};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::ipc::Channel;
 use tauri::{Manager, State};
+use tauri_plugin_opener::OpenerExt;
 use tokio::sync::OnceCell;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub struct AppContext {
@@ -84,12 +89,15 @@ pub struct AppContext {
 
 pub struct AppState {
     ctx: OnceCell<Arc<AppContext>>,
+    /// The Google sign-in that is waiting for the browser, if any.
+    youtube_sign_in: std::sync::Mutex<Option<CancellationToken>>,
 }
 
 impl AppState {
     pub fn new() -> Self {
         Self {
             ctx: OnceCell::new(),
+            youtube_sign_in: Default::default(),
         }
     }
 
@@ -167,35 +175,65 @@ async fn update_settings(
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     let ctx = state.get_or_init().await?;
+    let previous = load_settings(&ctx.pool).await.map_err(|e| e.to_string())?;
     save_settings(&ctx.pool, &settings)
         .await
         .map_err(|e| e.to_string())?;
+    for removed in previous.custom_providers.iter().filter(|old| {
+        !settings
+            .custom_providers
+            .iter()
+            .any(|current| current.id == old.id)
+    }) {
+        delete_provider_api_key(ProviderId::Custom, Some(&removed.id)).map_err(|e| {
+            format!("Đã lưu cấu hình nhưng chưa xóa được key của {}: {e}", removed.name)
+        })?;
+    }
     Ok(settings)
 }
 
 #[tauri::command]
-fn list_api_key_statuses() -> Result<Vec<KeyStatus>, String> {
+async fn list_api_key_statuses(state: State<'_, AppState>) -> Result<Vec<KeyStatus>, String> {
+    let ctx = state.get_or_init().await?;
+    let settings = load_settings(&ctx.pool).await.map_err(|e| e.to_string())?;
     let providers = [
-        ProviderId::Custom,
         ProviderId::OpenAi,
         ProviderId::Anthropic,
         ProviderId::Gemini,
     ];
-    providers
+    let mut statuses = providers
         .into_iter()
-        .map(get_provider_key_status)
+        .map(|provider| get_provider_key_status(provider, None))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    for config in &settings.custom_providers {
+        statuses.push(
+            get_provider_key_status(ProviderId::Custom, Some(&config.id))
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(statuses)
 }
 
 #[tauri::command]
-fn save_api_key(provider: ProviderId, api_key: String) -> Result<KeyStatus, String> {
+async fn save_api_key(
+    state: State<'_, AppState>,
+    provider: ProviderId,
+    api_key: String,
+    custom_provider_id: Option<String>,
+) -> Result<KeyStatus, String> {
+    let ctx = state.get_or_init().await?;
+    let settings = load_settings(&ctx.pool).await.map_err(|e| e.to_string())?;
+    settings
+        .provider_connection(provider, custom_provider_id.as_deref())
+        .map_err(|e| e.to_string())?;
     if api_key.trim().is_empty() {
-        delete_provider_api_key(provider).map_err(|e| e.to_string())?;
+        delete_provider_api_key(provider, custom_provider_id.as_deref()).map_err(|e| e.to_string())?;
     } else {
-        set_provider_api_key(provider, &api_key).map_err(|e| e.to_string())?;
+        set_provider_api_key(provider, custom_provider_id.as_deref(), &api_key)
+            .map_err(|e| e.to_string())?;
     }
-    get_provider_key_status(provider).map_err(|e| e.to_string())
+    get_provider_key_status(provider, custom_provider_id.as_deref()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -203,18 +241,22 @@ async fn verify_provider_key(
     state: State<'_, AppState>,
     provider: ProviderId,
     custom_base_url: Option<String>,
+    custom_provider_id: Option<String>,
 ) -> Result<ProviderCheckResult, String> {
-    let resolved_base = match custom_base_url.filter(|s| !s.trim().is_empty()) {
-        Some(url) => Some(url),
-        None => {
-            let ctx = state.get_or_init().await?;
-            load_settings(&ctx.pool)
-                .await
-                .ok()
-                .and_then(|s| s.provider_base_urls.get(&provider).cloned())
-        }
-    };
-    Ok(verify_provider_key_and_list_models(provider, resolved_base.as_deref()).await)
+    let ctx = state.get_or_init().await?;
+    let settings = load_settings(&ctx.pool).await.map_err(|e| e.to_string())?;
+    let connection = settings
+        .provider_connection(provider, custom_provider_id.as_deref())
+        .map_err(|e| e.to_string())?;
+    let resolved_base = custom_base_url
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| connection.base_url.map(String::from));
+    Ok(verify_provider_key_and_list_models(
+        provider,
+        resolved_base.as_deref(),
+        connection.custom_provider_id,
+    )
+    .await)
 }
 
 #[tauri::command]
@@ -664,6 +706,46 @@ async fn list_characters(
         .map_err(|e| e.to_string())
 }
 
+#[derive(serde::Serialize)]
+struct StoryMemoryState {
+    memories: Vec<pipeline_core::story_memory::ChapterMemory>,
+    revision: i64,
+}
+
+#[tauri::command]
+async fn get_story_memory(state: State<'_, AppState>, series_id: String) -> Result<StoryMemoryState, String> {
+    let ctx = state.get_or_init().await?;
+    let revision = pipeline_core::story_memory::get_revision(&ctx.pool, &series_id).await.map_err(|e| e.to_string())?;
+    let memories = pipeline_core::story_memory::list_memories(&ctx.pool, &series_id).await.map_err(|e| e.to_string())?;
+    let latest = pipeline_core::story_memory::get_revision(&ctx.pool, &series_id).await.map_err(|e| e.to_string())?;
+    if latest != revision { return Err("Bộ nhớ đang thay đổi. Hãy tải lại sau khi tác vụ hoàn tất.".into()); }
+    Ok(StoryMemoryState { memories, revision })
+}
+
+#[tauri::command]
+async fn generate_story_memory(state: State<'_, AppState>, chapter_id: String, force: bool) -> Result<pipeline_core::story_memory::ChapterMemory, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::story_memory::generate_memory(&ctx.pool, &ctx.workspace, &ctx.job_engine, &chapter_id, force).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_story_memory(state: State<'_, AppState>, chapter_id: String, document: pipeline_core::story_memory::MemoryDocument, expected_revision: i64) -> Result<pipeline_core::story_memory::ChapterMemory, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::story_memory::save_memory(&ctx.pool, &chapter_id, &document, expected_revision).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_story_memory(state: State<'_, AppState>, chapter_id: String, expected_revision: i64) -> Result<(), String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::story_memory::delete_memory(&ctx.pool, &chapter_id, expected_revision).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn merge_story_characters(state: State<'_, AppState>, series_id: String, source_id: String, target_id: String, expected_revision: i64) -> Result<CharacterRecord, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::story_memory::merge_characters(&ctx.pool, &series_id, &source_id, &target_id, expected_revision).await.map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn upsert_character(
     state: State<'_, AppState>,
@@ -898,6 +980,56 @@ async fn generate_chapter_metadata(
 // --- Phase 4: TTS, Timeline, Subtitles & FFmpeg Render ---
 
 #[tauri::command]
+async fn get_chapter_thumbnails(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<pipeline_core::thumbnails::ThumbnailEditor, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::thumbnails::get_chapter_thumbnails(&ctx.pool, &ctx.workspace, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn generate_chapter_thumbnails(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    title: String,
+    badge: String,
+    source_ids: Vec<String>,
+) -> Result<pipeline_core::thumbnails::ThumbnailSet, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::thumbnails::generate_chapter_thumbnails(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &chapter_id,
+        &title,
+        &badge,
+        &source_ids,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn select_chapter_thumbnail(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    variant_id: String,
+) -> Result<pipeline_core::thumbnails::ThumbnailSet, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::thumbnails::select_chapter_thumbnail(
+        &ctx.pool,
+        &ctx.workspace,
+        &chapter_id,
+        &variant_id,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn get_ffmpeg_capabilities() -> Result<FfmpegCapabilities, String> {
     Ok(detect_ffmpeg_capabilities().await)
 }
@@ -1109,6 +1241,126 @@ async fn upload_chapter_to_google_drive(
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+// --- YouTube publishing ---
+
+#[tauri::command]
+async fn get_youtube_status(state: State<'_, AppState>) -> Result<YoutubeStatus, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::auth::get_youtube_status(&ctx.pool)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_youtube_client(
+    state: State<'_, AppState>,
+    client_id: String,
+    client_secret: String,
+) -> Result<YoutubeStatus, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::auth::save_youtube_client(&ctx.pool, &client_id, &client_secret)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn connect_youtube(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<YoutubeStatus, String> {
+    let ctx = state.get_or_init().await?;
+    let cancel = CancellationToken::new();
+    // Starting again abandons a sign-in whose browser tab was closed.
+    if let Some(previous) = state.youtube_sign_in.lock().unwrap().replace(cancel.clone()) {
+        previous.cancel();
+    }
+    pipeline_core::youtube::auth::connect_youtube(
+        &ctx.pool,
+        |url| Ok(app.opener().open_url(url, None::<&str>)?),
+        &cancel,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+fn cancel_youtube_connect(state: State<'_, AppState>) {
+    if let Some(cancel) = state.youtube_sign_in.lock().unwrap().take() {
+        cancel.cancel();
+    }
+}
+
+#[tauri::command]
+async fn disconnect_youtube(state: State<'_, AppState>) -> Result<YoutubeStatus, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::auth::disconnect_youtube(&ctx.pool)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_youtube_publish_state(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<PublishState, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::get_publish_state(&ctx.pool, &ctx.workspace, &chapter_id)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn save_youtube_publish_document(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    document: PublishDocument,
+) -> Result<(), String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::save_publish_document(
+        &ctx.pool,
+        &ctx.workspace,
+        &chapter_id,
+        &document,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn publish_chapter_to_youtube(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    allow_duplicate: bool,
+) -> Result<YoutubeUploadResult, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::upload::publish_chapter(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &chapter_id,
+        allow_duplicate,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn set_youtube_thumbnail(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    video_id: String,
+) -> Result<(), String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::upload::set_video_thumbnail(
+        &ctx.pool,
+        &ctx.workspace,
+        &chapter_id,
+        &video_id,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
 }
 
 // --- Automation: scheduled chapter checks and end-to-end production ---
@@ -1387,6 +1639,11 @@ pub fn run() {
             save_page_mask,
             run_inpaint_page,
             list_characters,
+            get_story_memory,
+            generate_story_memory,
+            save_story_memory,
+            delete_story_memory,
+            merge_story_characters,
             upsert_character,
             delete_character,
             update_series_glossary,
@@ -1402,6 +1659,9 @@ pub fn run() {
             reorder_script_segments,
             get_chapter_cost,
             generate_chapter_metadata,
+            get_chapter_thumbnails,
+            generate_chapter_thumbnails,
+            select_chapter_thumbnail,
             get_ffmpeg_capabilities,
             resolve_workspace_file,
             synthesize_segment_tts,
@@ -1418,6 +1678,15 @@ pub fn run() {
             clear_google_drive_credentials,
             test_google_drive_connection,
             upload_chapter_to_google_drive,
+            get_youtube_status,
+            save_youtube_client,
+            connect_youtube,
+            cancel_youtube_connect,
+            disconnect_youtube,
+            get_youtube_publish_state,
+            save_youtube_publish_document,
+            publish_chapter_to_youtube,
+            set_youtube_thumbnail,
             list_jobs,
             cancel_job,
             retry_job,

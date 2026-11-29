@@ -111,6 +111,16 @@ Khi bỏ trống **Chỉ lấy chương sau số**, app lấy các chương sau 
 
 Bật **Tải xong thì tạo video luôn** sẽ phát sinh chi phí API mà không hỏi lại; giới hạn ngân sách ở Cài đặt vẫn áp dụng cho các bước AI viết/đọc ảnh.
 
+## Thumbnail YouTube
+
+Ở **Xuất video → Thumbnail YouTube**, nhập chữ trên ảnh và dòng phụ (mặc định là số chương thật), rồi bấm **Tạo 3 thumbnail**. App dùng các khung/trang truyện được giữ lại, ưu tiên ảnh đã xóa chữ nếu có; không gọi dịch vụ sinh ảnh AI. Có thể để app chọn ảnh theo độ rõ/màu sắc hoặc chọn tối đa 3 khung theo thứ tự, với khung 1 làm ảnh chính. Với trang webtoon dài, app tự tìm vùng ảnh phù hợp để ghép.
+
+Ba bố cục gồm ba khung chéo, nhân vật nổi bật và hai phía đối đầu. Chữ tiếng Việt được tự xuống dòng/thu cỡ chữ, có viền đen, chừa vùng dưới cho giao diện YouTube. Xuất JPG 3840×2160, tỉ lệ 16:9, mục tiêu dưới 2 MB mỗi ảnh. Các phương án nằm trong `render/thumbnails/<lượt tạo>/`; ảnh đã chọn được sao chép thành `render/thumbnail.jpg`, lựa chọn lưu trong `render/thumbnails/manifest.json`. Nhấn ảnh để xem lớn hoặc **Mở thư mục ảnh** để lấy file.
+
+Render 1080p tự tạo thumbnail nếu chưa có bộ hợp lệ; các lượt sau giữ ảnh chính đã chọn. Lỗi tạo thumbnail được báo riêng, không biến video đã render thành thất bại. Có thể tạo lại ảnh mà không render lại video.
+
+Mỗi video dùng một ảnh chính; 3 phương án là để lựa chọn hoặc thử A/B, không phải số ảnh bắt buộc. Theo [hướng dẫn thumbnail của YouTube](https://support.google.com/youtube/answer/72431?hl=vi), video ngang được khuyến nghị 3840×2160, JPG/PNG và 16:9. Mức dưới 2 MB là mục tiêu xuất bảo thủ của app, không phải giới hạn desktop/API hiện hành. [YouTube cho phép thử tối đa 3 phương án](https://support.google.com/youtube/answer/13861714?hl=vi) khi kênh/video đủ điều kiện. App chỉ kiểm tra thông số file; người dùng cần xem lại nội dung ảnh/chữ theo chính sách YouTube. Chưa có upload trực tiếp lên YouTube.
+
 ## Nâng cấp và kiểm thử
 
 Migration `0002_project_audio.sql` bổ sung cấu hình và metadata; `0007_chapter_target_minutes.sql` lưu thời lượng kịch bản của chương. `0006_automation.sql` thêm cài đặt theo dõi chương mới và hàng đợi tạo video. `0003_dialogue_delivery_edits.sql` tách chỉnh sửa người nói/cảm xúc khỏi chỉnh sửa bản dịch, để câu chưa dịch vẫn được AI xử lý. Bộ truyện/chương cũ giữ chế độ Kể chuyện, phong cách, đoạn sửa tay và audio hiện tại. Prompt được nhúng vào binary, không phụ thuộc thư mục chạy của bản đóng gói.
@@ -120,3 +130,32 @@ Kiểm tra: `pnpm.cmd build`, `cargo check --workspace`, `cargo test --workspace
 Các test mới trong `crates/core/tests/project_audio.rs` dùng SQLite và workspace tạm, không gọi API tính phí. Kiểm thử UI có thể chạy với IPC giả lập để kiểm tra lưu cài đặt, sửa nhân vật, xác nhận đổi chế độ và lưu nhãn cảm xúc; cần kiểm tra thêm trong bản desktop khi nghiệm thu chất lượng audio.
 
 Phân tích metadata được lưu độc lập với bản dịch: sửa câu dịch không ngăn AI bổ sung người nói/cảm xúc; sửa người nói/cảm xúc không khóa câu chưa dịch. Kết quả lấy từ cache cũng được áp dụng lại, đồng thời tôn trọng hai loại chỉnh sửa tay này.
+
+## Đăng YouTube
+
+### Kết nối kênh (làm một lần)
+
+1. Trong Google Cloud Console, tạo hoặc chọn dự án và bật **YouTube Data API v3**.
+2. Cấu hình màn hình đồng ý OAuth. Ở chế độ *Testing*, thêm tài khoản của bạn vào *Test users*; Google làm phiên đăng nhập hết hạn sau 7 ngày, khi đó cần kết nối lại.
+3. Tạo **OAuth Client ID** loại **Desktop app**.
+4. Trong app: **Cài đặt AI & API → Kênh YouTube**, dán Client ID và Client Secret, bấm **Lưu OAuth Client**, rồi **Kết nối kênh**.
+
+Đăng nhập dùng trình duyệt mặc định, chuyển hướng về `127.0.0.1` kèm PKCE. App xin hai quyền: tải video (`youtube.upload`) và đọc thông tin kênh (`youtube.readonly`). Client ID, Client Secret và refresh token nằm trong Windows Credential Manager. Khi Google từ chối phiên đăng nhập (`invalid_grant`), app xóa phiên và yêu cầu kết nối lại. **Ngắt kết nối** chỉ xóa phiên trên máy, vì thu hồi token ở Google sẽ hủy cả quyền khác của cùng dự án (ví dụ Google Drive); muốn thu hồi, vào `myaccount.google.com/permissions`.
+
+### Đăng video (Bước 10)
+
+- Chỉ đăng `render/final_1080p.mp4`. Thông tin video lưu ở `render/publish.json`, mặc định ở chế độ **Riêng tư**.
+- Giới hạn: tiêu đề 100 ký tự, mô tả 5000 byte, tổng thẻ 500 ký tự (thẻ có dấu cách tính thêm 2); không dùng `<` `>`.
+- Phải tự chọn video có dành cho trẻ em hay không. Mục khai báo nội dung AI (`containsSyntheticMedia`) bật sẵn.
+- Hẹn giờ công khai chỉ dùng với chế độ Riêng tư.
+- Thumbnail đang chọn ở Bước 9 được đặt sau khi tải xong. Lỗi thumbnail (thường do kênh chưa xác minh số điện thoại) không làm hỏng lượt đăng; có thể đặt lại trong **Lịch sử đăng**.
+
+### Gián đoạn và chống đăng trùng
+
+- Video được tải theo phần 8 MiB; lỗi mạng hoặc máy chủ được thử lại tự động. Sau khi dừng, tắt app hoặc mất mạng, bấm **Đăng** lại để tiếp tục phần còn dở. Đổi thông tin video trước khi tiếp tục thì app mở phiên mới.
+- File đã đăng (nhận diện bằng nội dung) bị chặn đăng lại, trừ khi bật **Đăng thêm bản mới**. Render lại tạo file khác nên được đăng bình thường.
+- Nếu đã gửi hết file mà không nhận được xác nhận và phiên không còn, trạng thái là *Không rõ*: kiểm tra YouTube Studio trước khi đăng thêm.
+
+### Giới hạn của YouTube
+
+Mỗi dự án API có hạn mức riêng (xem *Quotas* trong Cloud Console). Dự án chưa được Google kiểm duyệt có thể bị khóa video ở chế độ riêng tư; khi chế độ thực tế khác chế độ yêu cầu, app hiện cảnh báo.

@@ -1,0 +1,918 @@
+//! Resumable upload of a chapter's video, followed by its thumbnail.
+use super::auth::{
+    ApiConfig, Credentials, SESSION_EXPIRED_MESSAGE, forget_expired_token, http_client,
+    refresh_access_token, saved_connection,
+};
+use super::{
+    PublishDocument, THUMBNAIL_FILE, VIDEO_FILE, api_error_message, load_publish_document,
+    validate_for_upload,
+};
+use crate::db::SqlitePool;
+use crate::job::{JobEngine, JobError, ResourceKind, is_transient_error};
+use crate::models::{JobStatus, PipelineStep};
+use crate::timeline::chapter_render_dir;
+use crate::workspace::{Workspace, sha256_hex};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use reqwest::{Client, RequestBuilder, Response, StatusCode, header};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::Row;
+use std::collections::HashSet;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+const ITEM_KEY: &str = "youtube_upload";
+const MAX_RETRIES: u32 = 5;
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(120);
+const MAX_THUMBNAIL_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YoutubeUploadResult {
+    pub video_id: String,
+    pub watch_url: String,
+    pub studio_url: String,
+    /// The privacy YouTube applied.
+    pub privacy: String,
+    pub thumbnail_set: bool,
+    /// The video is online, but something about it needs the user's attention.
+    pub warnings: Vec<String>,
+    /// An earlier interrupted upload was continued.
+    pub resumed: bool,
+}
+
+static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+pub fn is_uploading(chapter_id: &str) -> bool {
+    ACTIVE.lock().unwrap().contains(chapter_id)
+}
+
+/// One upload per chapter at a time, released even when the future is dropped.
+struct ActiveUpload(String);
+
+impl ActiveUpload {
+    fn claim(chapter_id: &str) -> Result<Self> {
+        ensure!(
+            ACTIVE.lock().unwrap().insert(chapter_id.to_string()),
+            "Chương này đang được tải lên YouTube."
+        );
+        Ok(Self(chapter_id.to_string()))
+    }
+}
+
+impl Drop for ActiveUpload {
+    fn drop(&mut self) {
+        ACTIVE.lock().unwrap().remove(&self.0);
+    }
+}
+
+enum ApiError {
+    /// Worth trying again after a pause.
+    Transient {
+        message: String,
+        retry_after: Option<Duration>,
+    },
+    Fatal(anyhow::Error),
+}
+
+impl ApiError {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Transient { message, .. } => anyhow!(message),
+            Self::Fatal(error) => error,
+        }
+    }
+}
+
+fn backoff(config: &ApiConfig, failures: u32, retry_after: Option<Duration>) -> Duration {
+    retry_after
+        .unwrap_or_else(|| {
+            config
+                .retry_delay
+                .saturating_mul(1 << failures.saturating_sub(1).min(10))
+        })
+        .min(MAX_RETRY_DELAY)
+}
+
+#[derive(Deserialize)]
+struct Video {
+    id: String,
+    #[serde(default)]
+    status: VideoStatus,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct VideoStatus {
+    privacy_status: String,
+    upload_status: String,
+    rejection_reason: String,
+    failure_reason: String,
+}
+
+/// What the upload session says about itself.
+enum SessionStep {
+    Complete(Video),
+    /// Number of bytes the server holds.
+    Incomplete(u64),
+    /// The session can no longer be used.
+    Gone(String),
+}
+
+/// An authorised client that renews its access token when it runs out.
+struct Api<'a> {
+    client: Client,
+    config: &'a ApiConfig,
+    credentials: &'a Credentials,
+    token: Option<String>,
+}
+
+impl<'a> Api<'a> {
+    fn new(config: &'a ApiConfig, credentials: &'a Credentials) -> Result<Self> {
+        Ok(Self {
+            client: http_client()?,
+            config,
+            credentials,
+            token: None,
+        })
+    }
+
+    /// Returns every answer except those worth retrying; the caller reads the status.
+    async fn send(
+        &mut self,
+        build: impl Fn(&Client) -> RequestBuilder,
+    ) -> std::result::Result<Response, ApiError> {
+        let mut renewed = false;
+        loop {
+            if self.token.is_none() {
+                let token = refresh_access_token(&self.client, self.config, self.credentials)
+                    .await
+                    .map_err(|error| {
+                        let message = format!("{error:#}");
+                        if is_transient_error(&message) {
+                            ApiError::Transient {
+                                message,
+                                retry_after: None,
+                            }
+                        } else {
+                            ApiError::Fatal(error)
+                        }
+                    })?;
+                self.token = Some(token);
+            }
+            let token = self.token.as_deref().unwrap_or_default();
+            let response = build(&self.client)
+                .bearer_auth(token)
+                .send()
+                .await
+                // The URL of an upload session works like a password, so it is left out.
+                .map_err(|error| ApiError::Transient {
+                    message: format!("Lỗi kết nối YouTube: {}", error.without_url()),
+                    retry_after: None,
+                })?;
+            let status = response.status();
+            if status == StatusCode::UNAUTHORIZED && !renewed {
+                self.token = None;
+                renewed = true;
+                continue;
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                let retry_after = response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse().ok())
+                    .map(Duration::from_secs);
+                return Err(ApiError::Transient {
+                    message: format!("YouTube tạm thời lỗi (HTTP {})", status.as_u16()),
+                    retry_after,
+                });
+            }
+            return Ok(response);
+        }
+    }
+
+    /// Opens an upload session. No video exists until all bytes have arrived.
+    async fn start_session(&mut self, request: &Value, notify: bool, size: u64) -> Result<String> {
+        let url = format!("{}/videos", self.config.upload_url);
+        let mut failures = 0;
+        let response = loop {
+            let sent = self
+                .send(|client| {
+                    client
+                        .post(&url)
+                        .query(&[
+                            ("uploadType", "resumable"),
+                            ("part", "snippet,status"),
+                            ("notifySubscribers", if notify { "true" } else { "false" }),
+                        ])
+                        .header("X-Upload-Content-Length", size)
+                        .header("X-Upload-Content-Type", "video/mp4")
+                        .json(request)
+                })
+                .await;
+            match sent {
+                Ok(response) => break response,
+                Err(ApiError::Transient { retry_after, .. }) if failures < MAX_RETRIES => {
+                    failures += 1;
+                    tokio::time::sleep(backoff(self.config, failures, retry_after)).await;
+                }
+                Err(error) => return Err(error.into_error()),
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            bail!(api_error_message(status.as_u16(), &body));
+        }
+        response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from)
+            .context("YouTube không trả về địa chỉ phiên tải lên.")
+    }
+
+    /// Sends one chunk, or asks for the state of the session when `chunk` is `None`.
+    async fn session_step(
+        &mut self,
+        session_uri: &str,
+        size: u64,
+        chunk: Option<(u64, &[u8])>,
+    ) -> std::result::Result<SessionStep, ApiError> {
+        let (range, body) = match chunk {
+            Some((offset, bytes)) => (
+                format!("bytes {offset}-{}/{size}", offset + bytes.len() as u64 - 1),
+                bytes,
+            ),
+            None => (format!("bytes */{size}"), &[][..]),
+        };
+        let response = self
+            .send(|client| {
+                client
+                    .put(session_uri)
+                    .header(header::CONTENT_TYPE, "video/mp4")
+                    .header(header::CONTENT_LENGTH, body.len())
+                    .header(header::CONTENT_RANGE, &range)
+                    .body(body.to_vec())
+            })
+            .await?;
+        read_session_step(response, size).await
+    }
+}
+
+async fn read_session_step(
+    response: Response,
+    size: u64,
+) -> std::result::Result<SessionStep, ApiError> {
+    let status = response.status();
+    if status == StatusCode::PERMANENT_REDIRECT {
+        // No `Range` header means that nothing has been stored yet.
+        let Some(range) = response.headers().get(header::RANGE) else {
+            return Ok(SessionStep::Incomplete(0));
+        };
+        return range
+            .to_str()
+            .ok()
+            .and_then(|r| r.strip_prefix("bytes=0-"))
+            .and_then(|end| end.parse::<u64>().ok())
+            .filter(|end| *end < size)
+            .map(|end| SessionStep::Incomplete(end + 1))
+            .ok_or_else(|| ApiError::Fatal(anyhow!("YouTube trả vị trí tải lên không hợp lệ.")));
+    }
+    let body = response.text().await.map_err(|error| ApiError::Transient {
+        message: format!(
+            "Mất kết nối khi đọc phản hồi YouTube: {}",
+            error.without_url()
+        ),
+        retry_after: None,
+    })?;
+    match status.as_u16() {
+        200 | 201 => serde_json::from_str(&body)
+            .map(SessionStep::Complete)
+            .map_err(|_| ApiError::Fatal(anyhow!("Phản hồi hoàn tất upload không hợp lệ."))),
+        code @ (400 | 404 | 410) => Ok(SessionStep::Gone(api_error_message(code, &body))),
+        code => Err(ApiError::Fatal(anyhow!(api_error_message(code, &body)))),
+    }
+}
+
+struct Upload<'a> {
+    pool: &'a SqlitePool,
+    engine: &'a JobEngine,
+    chapter_id: &'a str,
+    channel_id: &'a str,
+    job_id: &'a str,
+    render_dir: PathBuf,
+    document: PublishDocument,
+    allow_duplicate: bool,
+}
+
+/// An upload that was started and has not been confirmed as finished.
+struct OpenUpload {
+    id: String,
+    status: String,
+    session_uri: String,
+    request_hash: String,
+    channel_id: String,
+}
+
+enum Transfer {
+    Complete(Video),
+    Gone(String),
+}
+
+impl Upload<'_> {
+    fn progress(&self, pct: u8, message: String) {
+        self.engine.emit_progress(
+            self.job_id,
+            self.chapter_id,
+            PipelineStep::PublishYoutube.as_str(),
+            ITEM_KEY,
+            JobStatus::Running,
+            pct,
+            Some(message),
+            false,
+        );
+    }
+
+    async fn set_state(&self, upload_id: &str, status: &str, bytes_sent: u64) -> Result<()> {
+        sqlx::query("UPDATE uploads SET status = ?, bytes_sent = ?, updated_at = datetime('now') WHERE id = ?")
+            .bind(status)
+            .bind(bytes_sent as i64)
+            .bind(upload_id)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn set_status(&self, upload_id: &str, status: &str) -> Result<()> {
+        sqlx::query("UPDATE uploads SET status = ?, updated_at = datetime('now') WHERE id = ?")
+            .bind(status)
+            .bind(upload_id)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Size and content hash, which identify the exact file across restarts.
+    async fn fingerprint(&self, file: &mut File, size: u64) -> Result<String> {
+        self.progress(2, "Đang kiểm tra file video".into());
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 1024 * 1024];
+        loop {
+            let read = file.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(format!("{size}:{digest}"))
+    }
+
+    async fn published_video(&self, fingerprint: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT video_id FROM uploads WHERE chapter_id = ? AND file_fingerprint = ? AND status = 'completed' AND video_id IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+        )
+        .bind(self.chapter_id)
+        .bind(fingerprint)
+        .fetch_optional(self.pool)
+        .await?)
+    }
+
+    async fn open_upload(&self, fingerprint: &str) -> Result<Option<OpenUpload>> {
+        let row = sqlx::query(
+            "SELECT id, status, session_uri, request_hash, channel_id FROM uploads WHERE chapter_id = ? AND file_fingerprint = ? AND status IN ('uploading', 'finalizing') AND session_uri IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+        )
+        .bind(self.chapter_id)
+        .bind(fingerprint)
+        .fetch_optional(self.pool)
+        .await?;
+        Ok(row.map(|row| OpenUpload {
+            id: row.get("id"),
+            status: row.get("status"),
+            session_uri: row.get("session_uri"),
+            request_hash: row.get("request_hash"),
+            channel_id: row.get("channel_id"),
+        }))
+    }
+
+    /// All bytes may have arrived without an answer, so only the user can tell whether the
+    /// video exists.
+    async fn ensure_outcome_checked(&self, fingerprint: &str) -> Result<()> {
+        if self.allow_duplicate {
+            return Ok(());
+        }
+        let unknown: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM uploads WHERE chapter_id = ? AND file_fingerprint = ? AND status = 'unknown'",
+        )
+        .bind(self.chapter_id)
+        .bind(fingerprint)
+        .fetch_one(self.pool)
+        .await?;
+        ensure!(
+            unknown == 0,
+            "Lần tải trước đã gửi hết file nhưng không nhận được xác nhận. Kiểm tra YouTube Studio; nếu chưa có video, bật “Đăng thêm bản mới” rồi đăng lại."
+        );
+        Ok(())
+    }
+
+    async fn transfer(
+        &self,
+        api: &mut Api<'_>,
+        upload_id: &str,
+        session_uri: &str,
+        file: &mut File,
+        size: u64,
+        mut offset: u64,
+    ) -> Result<Transfer> {
+        let mut failures = 0u32;
+        let mut ask_state = false;
+        let mut buffer = Vec::new();
+        loop {
+            let step = if ask_state || offset >= size {
+                api.session_step(session_uri, size, None).await
+            } else {
+                let length = (size - offset).min(api.config.chunk_size as u64);
+                buffer.resize(length as usize, 0);
+                file.seek(SeekFrom::Start(offset)).await?;
+                file.read_exact(&mut buffer)
+                    .await
+                    .context("File video đã thay đổi trong lúc tải lên. Hãy đăng lại.")?;
+                if offset + length == size {
+                    // Recorded first: from here on the video may exist even if no answer comes.
+                    self.set_status(upload_id, "finalizing").await?;
+                }
+                api.session_step(session_uri, size, Some((offset, &buffer)))
+                    .await
+            };
+            match step {
+                Ok(SessionStep::Complete(video)) => return Ok(Transfer::Complete(video)),
+                Ok(SessionStep::Gone(detail)) => return Ok(Transfer::Gone(detail)),
+                Ok(SessionStep::Incomplete(stored)) => {
+                    if stored > offset {
+                        failures = 0;
+                    } else if !ask_state {
+                        failures += 1;
+                        ensure!(
+                            failures <= MAX_RETRIES,
+                            "YouTube không nhận thêm dữ liệu. Bấm đăng lại để tiếp tục."
+                        );
+                        tokio::time::sleep(backoff(api.config, failures, None)).await;
+                    }
+                    offset = stored;
+                    ask_state = false;
+                    self.set_state(upload_id, "uploading", offset).await?;
+                    let pct = 5 + (offset as f64 / size as f64 * 85.0) as u8;
+                    self.progress(
+                        pct,
+                        format!(
+                            "Đã tải {:.1} / {:.1} MB lên YouTube",
+                            offset as f64 / 1_048_576.0,
+                            size as f64 / 1_048_576.0
+                        ),
+                    );
+                }
+                Err(ApiError::Transient {
+                    message,
+                    retry_after,
+                }) => {
+                    failures += 1;
+                    ensure!(
+                        failures <= MAX_RETRIES,
+                        "{message}. Bấm đăng lại để tiếp tục phần còn dở."
+                    );
+                    self.progress(5, format!("{message}. Đang thử lại lần {failures}"));
+                    tokio::time::sleep(backoff(api.config, failures, retry_after)).await;
+                    ask_state = true;
+                }
+                Err(ApiError::Fatal(error)) => return Err(error),
+            }
+        }
+    }
+
+    /// Records a dead session and explains what the user can safely do next.
+    async fn close_dead_session(&self, upload_id: &str, detail: &str) -> Result<String> {
+        let status: String = sqlx::query_scalar("SELECT status FROM uploads WHERE id = ?")
+            .bind(upload_id)
+            .fetch_one(self.pool)
+            .await?;
+        let outcome = if status == "finalizing" {
+            "unknown"
+        } else {
+            "expired"
+        };
+        self.set_status(upload_id, outcome).await?;
+        Ok(format!("Phiên tải lên không còn dùng được: {detail}"))
+    }
+
+    async fn complete(&self, upload_id: &str, video: &Video, size: u64) -> Result<()> {
+        sqlx::query("UPDATE uploads SET status = 'completed', video_id = ?, privacy = ?, bytes_sent = ?, session_uri = NULL, updated_at = datetime('now') WHERE id = ?")
+            .bind(&video.id)
+            .bind(&video.status.privacy_status)
+            .bind(size as i64)
+            .bind(upload_id)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Resumes the open session for this file, or starts a new one, until the video exists.
+    /// The flags say whether an earlier upload was continued and whether it carries the
+    /// metadata that is saved now.
+    async fn send_video(&self, api: &mut Api<'_>) -> Result<(String, Video, bool, bool)> {
+        let path = self.render_dir.join(VIDEO_FILE);
+        let mut file = File::open(&path)
+            .await
+            .with_context(|| format!("Không đọc được video {}", path.display()))?;
+        let size = file.metadata().await?.len();
+        ensure!(size > 0, "File video rỗng. Hãy render lại.");
+        let fingerprint = self.fingerprint(&mut file, size).await?;
+
+        if !self.allow_duplicate
+            && let Some(video_id) = self.published_video(&fingerprint).await?
+        {
+            bail!(
+                "Video này đã được đăng: https://www.youtube.com/watch?v={video_id}. Bật “Đăng thêm bản mới” nếu muốn tạo bản trùng."
+            );
+        }
+
+        let request = request_body(&self.document);
+        let notify = self.document.notify_subscribers;
+        let request_hash = sha256_hex(format!("{request}|{notify}").as_bytes());
+
+        if let Some(open) = self.open_upload(&fingerprint).await? {
+            let same_request = open.request_hash == request_hash;
+            if open.channel_id != self.channel_id {
+                ensure!(
+                    open.status != "finalizing" || self.allow_duplicate,
+                    "Lần tải dở sang kênh khác có thể đã tạo video. Kiểm tra YouTube Studio của kênh đó, rồi bật “Đăng thêm bản mới” để đăng."
+                );
+                self.set_status(&open.id, "abandoned").await?;
+            } else {
+                // Asked before anything else: the earlier upload may already be a video.
+                match session_state(api, &open.session_uri, size).await? {
+                    SessionStep::Complete(video) => {
+                        self.complete(&open.id, &video, size).await?;
+                        return Ok((open.id, video, true, same_request));
+                    }
+                    SessionStep::Incomplete(stored) if same_request => {
+                        self.set_state(&open.id, "uploading", stored).await?;
+                        match self
+                            .transfer(api, &open.id, &open.session_uri, &mut file, size, stored)
+                            .await?
+                        {
+                            Transfer::Complete(video) => {
+                                self.complete(&open.id, &video, size).await?;
+                                return Ok((open.id, video, true, true));
+                            }
+                            Transfer::Gone(detail) => {
+                                let message = self.close_dead_session(&open.id, &detail).await?;
+                                bail!("{message}. Bấm đăng lại.");
+                            }
+                        }
+                    }
+                    // The metadata changed, so the unfinished session is left to expire.
+                    SessionStep::Incomplete(_) => self.set_status(&open.id, "abandoned").await?,
+                    SessionStep::Gone(detail) => {
+                        self.close_dead_session(&open.id, &detail).await?;
+                    }
+                }
+            }
+        }
+        self.ensure_outcome_checked(&fingerprint).await?;
+
+        let session_uri = api.start_session(&request, notify, size).await?;
+        let upload_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO uploads (id, chapter_id, session_uri, status, file_fingerprint, request_hash, total_bytes, channel_id, title, updated_at) VALUES (?, ?, ?, 'uploading', ?, ?, ?, ?, ?, datetime('now'))")
+            .bind(&upload_id)
+            .bind(self.chapter_id)
+            .bind(&session_uri)
+            .bind(&fingerprint)
+            .bind(&request_hash)
+            .bind(size as i64)
+            .bind(self.channel_id)
+            .bind(&self.document.title)
+            .execute(self.pool)
+            .await?;
+        match self
+            .transfer(api, &upload_id, &session_uri, &mut file, size, 0)
+            .await?
+        {
+            Transfer::Complete(video) => {
+                self.complete(&upload_id, &video, size).await?;
+                Ok((upload_id, video, false, true))
+            }
+            Transfer::Gone(detail) => {
+                let message = self.close_dead_session(&upload_id, &detail).await?;
+                bail!("{message}. Bấm đăng lại.");
+            }
+        }
+    }
+
+    async fn run(
+        &self,
+        config: &ApiConfig,
+        credentials: &Credentials,
+    ) -> Result<YoutubeUploadResult> {
+        let mut api = Api::new(config, credentials)?;
+        let (upload_id, video, resumed, current_metadata) = self.send_video(&mut api).await?;
+
+        // The video is online from here on: problems below are warnings, never failures.
+        let mut warnings = Vec::new();
+        let status = &video.status;
+        if !current_metadata {
+            warnings.push("Video đã được tạo từ lần tải trước, với thông tin cũ. Sửa tiêu đề/mô tả trong YouTube Studio.".to_string());
+        } else if !status.privacy_status.is_empty()
+            && status.privacy_status != self.document.privacy.as_str()
+        {
+            warnings.push(format!(
+                "YouTube đặt video ở chế độ “{}” thay vì “{}”. Dự án API chưa được Google kiểm duyệt có thể bị khóa ở chế độ riêng tư; kiểm tra trong YouTube Studio.",
+                status.privacy_status,
+                self.document.privacy.as_str()
+            ));
+        }
+        if matches!(status.upload_status.as_str(), "rejected" | "failed") {
+            warnings.push(format!(
+                "YouTube báo video không đạt ({} {}{}). Kiểm tra trong YouTube Studio.",
+                status.upload_status, status.rejection_reason, status.failure_reason
+            ));
+        }
+        let mut thumbnail_set = false;
+        if self.document.upload_thumbnail {
+            self.progress(95, "Đang đặt thumbnail".into());
+            match send_thumbnail(&mut api, &video.id, &self.render_dir.join(THUMBNAIL_FILE)).await {
+                Ok(()) => {
+                    thumbnail_set = true;
+                    mark_thumbnail(self.pool, &upload_id).await?;
+                }
+                Err(error) => warnings.push(format!("Chưa đặt được thumbnail: {error:#}")),
+            }
+        }
+        Ok(YoutubeUploadResult {
+            watch_url: format!("https://www.youtube.com/watch?v={}", video.id),
+            studio_url: format!("https://studio.youtube.com/video/{}/edit", video.id),
+            privacy: video.status.privacy_status,
+            video_id: video.id,
+            thumbnail_set,
+            warnings,
+            resumed,
+        })
+    }
+}
+
+/// The state of a session, waiting out temporary failures.
+async fn session_state(api: &mut Api<'_>, session_uri: &str, size: u64) -> Result<SessionStep> {
+    let mut failures = 0;
+    loop {
+        match api.session_step(session_uri, size, None).await {
+            Ok(step) => return Ok(step),
+            Err(ApiError::Transient { retry_after, .. }) if failures < MAX_RETRIES => {
+                failures += 1;
+                tokio::time::sleep(backoff(api.config, failures, retry_after)).await;
+            }
+            Err(error) => return Err(error.into_error()),
+        }
+    }
+}
+
+fn request_body(document: &PublishDocument) -> Value {
+    let mut body = json!({
+        "snippet": {
+            "title": document.title.trim(),
+            "description": document.description,
+            "tags": document.tags,
+            "categoryId": document.category_id,
+            "defaultLanguage": "vi",
+            "defaultAudioLanguage": "vi",
+        },
+        "status": {
+            "privacyStatus": document.privacy.as_str(),
+            "selfDeclaredMadeForKids": document.made_for_kids.unwrap_or(false),
+            "containsSyntheticMedia": document.contains_synthetic_media,
+        },
+    });
+    if let Some(publish_at) = &document.publish_at {
+        body["status"]["publishAt"] = json!(publish_at);
+    }
+    body
+}
+
+async fn send_thumbnail(api: &mut Api<'_>, video_id: &str, path: &Path) -> Result<()> {
+    let image = tokio::fs::read(path)
+        .await
+        .context("Chưa có render/thumbnail.jpg. Tạo thumbnail ở bước Xuất video")?;
+    ensure!(
+        !image.is_empty() && image.len() as u64 <= MAX_THUMBNAIL_BYTES,
+        "Thumbnail phải nhỏ hơn 2 MB"
+    );
+    let url = format!("{}/thumbnails/set", api.config.upload_url);
+    let mut failures = 0;
+    let response = loop {
+        let sent = api
+            .send(|client| {
+                client
+                    .post(&url)
+                    .query(&[("videoId", video_id), ("uploadType", "media")])
+                    .header(header::CONTENT_TYPE, "image/jpeg")
+                    .body(image.clone())
+            })
+            .await;
+        match sent {
+            Ok(response) => break response,
+            Err(ApiError::Transient { retry_after, .. }) if failures < MAX_RETRIES => {
+                failures += 1;
+                tokio::time::sleep(backoff(api.config, failures, retry_after)).await;
+            }
+            Err(error) => return Err(error.into_error()),
+        }
+    };
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let body = response.text().await.unwrap_or_default();
+    let hint = if status == StatusCode::FORBIDDEN {
+        "Kênh cần xác minh số điện thoại (youtube.com/verify) để dùng thumbnail riêng. "
+    } else {
+        ""
+    };
+    bail!("{hint}{}", api_error_message(status.as_u16(), &body))
+}
+
+async fn mark_thumbnail(pool: &SqlitePool, upload_id: &str) -> Result<()> {
+    sqlx::query("UPDATE uploads SET thumbnail_set = 1, updated_at = datetime('now') WHERE id = ?")
+        .bind(upload_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Publishes with an explicit account and API location.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_chapter_with(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    allow_duplicate: bool,
+    config: &ApiConfig,
+    credentials: &Credentials,
+    channel_id: &str,
+) -> Result<YoutubeUploadResult> {
+    let _active = ActiveUpload::claim(chapter_id)?;
+    let document = load_publish_document(pool, ws, chapter_id).await?;
+    validate_for_upload(pool, &document).await?;
+    let render_dir = chapter_render_dir(pool, ws, chapter_id).await?;
+    ensure!(
+        render_dir.join(VIDEO_FILE).is_file(),
+        "Chưa có video 1080p. Hãy render ở bước Xuất video trước."
+    );
+    let rendering: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE chapter_id = ? AND step = ? AND status = 'running'",
+    )
+    .bind(chapter_id)
+    .bind(PipelineStep::TimelineRender.as_str())
+    .fetch_one(pool)
+    .await?;
+    ensure!(
+        rendering == 0,
+        "Chương đang render. Chờ render xong rồi đăng."
+    );
+
+    let job_id = engine
+        .enqueue_job(
+            chapter_id,
+            PipelineStep::PublishYoutube,
+            ITEM_KEY,
+            &sha256_hex(request_body(&document).to_string().as_bytes()),
+        )
+        .await?;
+    let upload = Upload {
+        pool,
+        engine,
+        chapter_id,
+        channel_id,
+        job_id: &job_id,
+        render_dir,
+        document,
+        allow_duplicate,
+    };
+    let upload = &upload;
+    let output = engine
+        .execute_job(
+            &job_id,
+            chapter_id,
+            PipelineStep::PublishYoutube,
+            ITEM_KEY,
+            ResourceKind::Api,
+            // Never retried as a whole: the transfer retries itself without duplicating videos.
+            move |_| async move {
+                let result = upload
+                    .run(config, credentials)
+                    .await
+                    .map_err(|error| JobError::Permanent(format!("{error:#}")))?;
+                serde_json::to_string(&result)
+                    .map_err(|error| JobError::Permanent(error.to_string()))
+            },
+        )
+        .await
+        .map_err(|error| match error {
+            JobError::Cancelled => {
+                anyhow!("Đã hủy tải lên YouTube. Bấm đăng lại để tiếp tục phần còn dở.")
+            }
+            other => {
+                let message = other.to_string();
+                anyhow!("{}", message.trim_start_matches("permanent error: "))
+            }
+        })?;
+    serde_json::from_str(&output).context("Không đọc được kết quả upload YouTube")
+}
+
+/// Publishes the chapter's 1080p video to the connected channel using the saved metadata.
+pub async fn publish_chapter(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    allow_duplicate: bool,
+) -> Result<YoutubeUploadResult> {
+    let (credentials, channel) = saved_connection(pool).await?;
+    let result = publish_chapter_with(
+        pool,
+        ws,
+        engine,
+        chapter_id,
+        allow_duplicate,
+        &ApiConfig::default(),
+        &credentials,
+        &channel.id,
+    )
+    .await;
+    drop_rejected_token(pool, &credentials, result).await
+}
+
+async fn drop_rejected_token<T>(
+    pool: &SqlitePool,
+    credentials: &Credentials,
+    result: Result<T>,
+) -> Result<T> {
+    if let Err(error) = &result
+        && format!("{error:#}").contains(SESSION_EXPIRED_MESSAGE)
+    {
+        forget_expired_token(pool, &credentials.refresh_token).await?;
+    }
+    result
+}
+
+/// Sends the selected thumbnail again to a video this chapter uploaded earlier.
+pub async fn set_video_thumbnail_with(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+    video_id: &str,
+    config: &ApiConfig,
+    credentials: &Credentials,
+) -> Result<()> {
+    let upload_id: String = sqlx::query_scalar(
+        "SELECT id FROM uploads WHERE chapter_id = ? AND video_id = ? AND status = 'completed' ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(chapter_id)
+    .bind(video_id)
+    .fetch_optional(pool)
+    .await?
+    .context("Video này không thuộc lịch sử đăng của chương.")?;
+    let path = chapter_render_dir(pool, ws, chapter_id)
+        .await?
+        .join(THUMBNAIL_FILE);
+    let mut api = Api::new(config, credentials)?;
+    send_thumbnail(&mut api, video_id, &path).await?;
+    mark_thumbnail(pool, &upload_id).await
+}
+
+pub async fn set_video_thumbnail(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+    video_id: &str,
+) -> Result<()> {
+    let (credentials, _) = saved_connection(pool).await?;
+    let result = set_video_thumbnail_with(
+        pool,
+        ws,
+        chapter_id,
+        video_id,
+        &ApiConfig::default(),
+        &credentials,
+    )
+    .await;
+    drop_rejected_token(pool, &credentials, result).await
+}

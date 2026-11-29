@@ -115,6 +115,7 @@ export interface BootstrapInfo {
 
 export interface KeyStatus {
   provider: ProviderId;
+  custom_provider_id?: string | null;
   configured: boolean;
   last4: string | null;
 }
@@ -129,6 +130,7 @@ export interface ProviderCheckResult {
 
 export interface TaskProfile {
   provider: ProviderId;
+  custom_provider_id?: string | null;
   model: string;
   temperature: number;
 }
@@ -174,11 +176,22 @@ export interface GoogleDriveUploadResult {
   srt_web_view_link: string | null;
 }
 
+export interface CustomProviderConfig {
+  id: string;
+  name: string;
+  base_url: string;
+}
+
+export function providerConfigKey(provider: ProviderId, customProviderId?: string | null): string {
+  return provider === "custom" ? `custom:${customProviderId ?? "custom"}` : provider;
+}
+
 export interface AppSettings {
   workspace_root: string | null;
   api_concurrency: number;
   budgets: BudgetConfig;
   provider_base_urls: Partial<Record<ProviderId, string>>;
+  custom_providers: CustomProviderConfig[];
   task_profiles: Record<string, TaskProfile>;
   google_drive?: GoogleDriveSettings;
 }
@@ -301,6 +314,24 @@ export interface CharacterRecord {
   profile: CharacterProfile;
   created_at: string;
 }
+
+export interface MemoryCharacter { name: string; aliases: string[]; faction: string; status: string; personality: string; speech_style: string }
+export interface MemoryRelationship { from: string; to: string; relation: string; self_pronoun: string; other_pronoun: string }
+export interface MemoryTerm { term: string; translation: string; kind: string }
+export interface MemoryDocument {
+  summary: string;
+  rolling_summary: string;
+  characters: MemoryCharacter[];
+  relationships: MemoryRelationship[];
+  glossary: MemoryTerm[];
+  events: string[];
+  open_threads: string[];
+}
+export interface ChapterMemory {
+  chapter_id: string; chapter_number: string; document: MemoryDocument;
+  edited: boolean; stale: boolean; updated_at: string; input_hash: string;
+}
+export interface StoryMemoryState { memories: ChapterMemory[]; revision: number }
 
 export interface ScriptSegmentRecord {
   id: string;
@@ -436,6 +467,92 @@ export interface RenderResult {
   segments_rendered: number;
   segments_reused_from_cache: number;
   total_duration_ms: number;
+  thumbnail_warning?: string | null;
+}
+
+export interface ThumbnailSource {
+  id: string;
+  label: string;
+  image_abs_path: string;
+  width: number;
+  height: number;
+  bbox: PanelBbox | null;
+}
+
+export interface ThumbnailVariant {
+  id: string;
+  label: string;
+  abs_path: string;
+  width: number;
+  height: number;
+  bytes: number;
+}
+
+export interface ThumbnailSet {
+  title: string;
+  badge: string;
+  source_ids: string[];
+  variants: ThumbnailVariant[];
+  selected_variant: string;
+  primary_abs_path: string;
+}
+
+export interface YoutubeStatus {
+  client_configured: boolean;
+  connected: boolean;
+  client_id_last4: string | null;
+  channel: { id: string; title: string } | null;
+}
+
+export type YoutubePrivacy = "private" | "unlisted" | "public";
+
+export interface PublishDocument {
+  title: string;
+  description: string;
+  tags: string[];
+  category_id: string;
+  privacy: YoutubePrivacy;
+  publish_at: string | null;
+  made_for_kids: boolean | null;
+  contains_synthetic_media: boolean;
+  notify_subscribers: boolean;
+  upload_thumbnail: boolean;
+}
+
+export interface YoutubeUploadRecord {
+  video_id: string | null;
+  status: "uploading" | "finalizing" | "completed" | "expired" | "abandoned" | "unknown";
+  title: string;
+  privacy: string;
+  bytes_sent: number;
+  total_bytes: number;
+  thumbnail_set: boolean;
+  updated_at: string;
+}
+
+export interface PublishState {
+  document: PublishDocument;
+  video: { abs_path: string; size_bytes: number } | null;
+  thumbnail_abs_path: string | null;
+  uploads: YoutubeUploadRecord[];
+  uploading: boolean;
+}
+
+export interface YoutubeUploadResult {
+  video_id: string;
+  watch_url: string;
+  studio_url: string;
+  privacy: string;
+  thumbnail_set: boolean;
+  warnings: string[];
+  resumed: boolean;
+}
+
+export interface ThumbnailEditor {
+  title: string;
+  badge: string;
+  sources: ThumbnailSource[];
+  generated: ThumbnailSet | null;
 }
 
 export interface FfmpegCapabilities {
@@ -505,12 +622,13 @@ export const tauriApi = {
   updateSettings: (settings: AppSettings) =>
     invoke<AppSettings>("update_settings", { settings }),
   listApiKeyStatuses: () => invoke<KeyStatus[]>("list_api_key_statuses"),
-  saveApiKey: (provider: ProviderId, apiKey: string) =>
-    invoke<KeyStatus>("save_api_key", { provider, apiKey }),
-  verifyProviderKey: (provider: ProviderId, customBaseUrl?: string | null) =>
+  saveApiKey: (provider: ProviderId, apiKey: string, customProviderId?: string | null) =>
+    invoke<KeyStatus>("save_api_key", { provider, apiKey, customProviderId: customProviderId ?? null }),
+  verifyProviderKey: (provider: ProviderId, customBaseUrl?: string | null, customProviderId?: string | null) =>
     invoke<ProviderCheckResult>("verify_provider_key", {
       provider,
       customBaseUrl: customBaseUrl ?? null,
+      customProviderId: customProviderId ?? null,
     }),
   listSeries: () => invoke<Series[]>("list_series"),
   saveProjectSettings: (params: {
@@ -597,6 +715,11 @@ export const tauriApi = {
   }) => invoke<PageCleanInfo>("run_inpaint_page", params),
   listCharacters: (seriesId: string) =>
     invoke<CharacterRecord[]>("list_characters", { seriesId }),
+  getStoryMemory: (seriesId: string) => invoke<StoryMemoryState>("get_story_memory", { seriesId }),
+  generateStoryMemory: (chapterId: string, force = false) => invoke<ChapterMemory>("generate_story_memory", { chapterId, force }),
+  saveStoryMemory: (chapterId: string, document: MemoryDocument, expectedRevision: number) => invoke<ChapterMemory>("save_story_memory", { chapterId, document, expectedRevision }),
+  deleteStoryMemory: (chapterId: string, expectedRevision: number) => invoke<void>("delete_story_memory", { chapterId, expectedRevision }),
+  mergeStoryCharacters: (seriesId: string, sourceId: string, targetId: string, expectedRevision: number) => invoke<CharacterRecord>("merge_story_characters", { seriesId, sourceId, targetId, expectedRevision }),
   upsertCharacter: (params: {
     id?: string | null;
     seriesId: string;
@@ -657,6 +780,11 @@ export const tauriApi = {
     invoke<ChapterCostSummary>("get_chapter_cost", { chapterId }),
   generateChapterMetadata: (chapterId: string) =>
     invoke<ChapterMetadataSuggestion>("generate_chapter_metadata", { chapterId }),
+  getChapterThumbnails: (chapterId: string) => invoke<ThumbnailEditor>("get_chapter_thumbnails", { chapterId }),
+  generateChapterThumbnails: (chapterId: string, title: string, badge: string, sourceIds: string[]) =>
+    invoke<ThumbnailSet>("generate_chapter_thumbnails", { chapterId, title, badge, sourceIds }),
+  selectChapterThumbnail: (chapterId: string, variantId: string) =>
+    invoke<ThumbnailSet>("select_chapter_thumbnail", { chapterId, variantId }),
   getFfmpegCapabilities: () =>
     invoke<FfmpegCapabilities>("get_ffmpeg_capabilities"),
   resolveWorkspaceFile: (relPath: string) =>
@@ -724,6 +852,20 @@ export const tauriApi = {
     invoke<void>("delete_series_trigger", { seriesId }),
   listJobs: (chapterId?: string) =>
     invoke<JobRecord[]>("list_jobs", { chapterId: chapterId ?? null }),
+  getYoutubeStatus: () => invoke<YoutubeStatus>("get_youtube_status"),
+  saveYoutubeClient: (clientId: string, clientSecret: string) =>
+    invoke<YoutubeStatus>("save_youtube_client", { clientId, clientSecret }),
+  connectYoutube: () => invoke<YoutubeStatus>("connect_youtube"),
+  cancelYoutubeConnect: () => invoke<void>("cancel_youtube_connect"),
+  disconnectYoutube: () => invoke<YoutubeStatus>("disconnect_youtube"),
+  getYoutubePublishState: (chapterId: string) =>
+    invoke<PublishState>("get_youtube_publish_state", { chapterId }),
+  saveYoutubePublishDocument: (chapterId: string, document: PublishDocument) =>
+    invoke<void>("save_youtube_publish_document", { chapterId, document }),
+  publishChapterToYoutube: (chapterId: string, allowDuplicate: boolean) =>
+    invoke<YoutubeUploadResult>("publish_chapter_to_youtube", { chapterId, allowDuplicate }),
+  setYoutubeThumbnail: (chapterId: string, videoId: string) =>
+    invoke<void>("set_youtube_thumbnail", { chapterId, videoId }),
   cancelJob: (jobId: string) => invoke<boolean>("cancel_job", { jobId }),
   retryJob: (jobId: string) => invoke<boolean>("retry_job", { jobId }),
   subscribeJobs: async (onMessage: (evt: JobProgressEvent) => void) => {

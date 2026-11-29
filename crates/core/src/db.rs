@@ -26,6 +26,7 @@ pub async fn connect_and_migrate(db_path: &Path) -> Result<SqlitePool> {
         .connect_with(options)
         .await?;
 
+    // Embedded schema includes chapter-scoped story memory and its source invalidation.
     sqlx::migrate!("../../migrations").run(&pool).await?;
 
     Ok(pool)
@@ -1064,25 +1065,29 @@ pub async fn list_previous_chapter_summaries(
     current_chapter_id: &str,
     limit: i64,
 ) -> Result<Vec<(String, String)>> {
+    let current = get_chapter_by_id(pool, current_chapter_id).await?.context("Không tìm thấy chương.")?;
+    anyhow::ensure!(current.series_id == series_id, "Chương không thuộc bộ truyện.");
+    let Some(number) = crate::story_memory::chapter_number(&current.number) else { return Ok(Vec::new()); };
     let rows = sqlx::query(
         r#"
         SELECT number, summary
         FROM chapters
         WHERE series_id = ? AND id != ? AND TRIM(summary) != ''
-        ORDER BY created_at DESC
-        LIMIT ?
+          AND NOT EXISTS (SELECT 1 FROM story_memories m WHERE m.chapter_id = chapters.id AND m.stale = 1)
         "#,
     )
     .bind(series_id)
     .bind(current_chapter_id)
-    .bind(limit)
     .fetch_all(pool)
     .await?;
 
     let mut out: Vec<(String, String)> = rows
         .into_iter()
-        .map(|r| (r.get("number"), r.get("summary")))
+        .map(|r| (r.get::<String, _>("number"), r.get::<String, _>("summary")))
+        .filter(|(n,_)| crate::story_memory::chapter_number(n).is_some_and(|n| n < number))
         .collect();
+    out.sort_by(|a,b| crate::story_memory::chapter_number(&b.0).unwrap().total_cmp(&crate::story_memory::chapter_number(&a.0).unwrap()).then(a.0.cmp(&b.0)));
+    out.truncate(limit.clamp(0, 100) as usize);
     out.reverse();
     Ok(out)
 }
@@ -1578,7 +1583,7 @@ pub async fn apply_vision_dialogues(
 
 /// Match the existing sheet first. A genuinely new, identifiable speaker gets a stable entry,
 /// even if the user has not created character profiles yet. Never invent identity for unknowns.
-async fn ensure_ai_speaker(
+pub(crate) async fn ensure_ai_speaker(
     conn: &mut sqlx::SqliteConnection,
     series_id: &str,
     speaker: Option<&str>,
@@ -1587,6 +1592,11 @@ async fn ensure_ai_speaker(
 ) -> Result<Option<String>> {
     if kind != "dialogue" {
         return Ok(None);
+    }
+    if let Some(speaker) = speaker {
+        let redirect: Option<String> = sqlx::query_scalar("SELECT r.target_id FROM character_redirects r JOIN characters c ON c.id = r.target_id WHERE r.source_id = ? AND c.series_id = ?")
+            .bind(speaker).bind(series_id).fetch_optional(&mut *conn).await?;
+        if redirect.is_some() { return Ok(redirect); }
     }
     let Some(name) = speaker
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))

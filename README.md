@@ -10,11 +10,14 @@ Công nghệ: Tauri 2, Rust, React + TypeScript, Python worker, SQLite, FFmpeg.
 - **Nhập chương:** từ link web, `.zip`/`.cbz` hoặc thư mục ảnh.
 - **Xử lý ảnh:** tách khung, phát hiện chữ, xóa chữ.
 - **AI:** hiểu ảnh, dịch, nhận diện người nói và cảm xúc, bỏ trang quảng cáo/credit.
+- **Bộ nhớ truyện:** tự tóm tắt và nén mạch truyện từ bản dịch cho cả hai chế độ; tab **Cốt truyện** sửa dữ kiện theo chương, tạo bù và gộp nhân vật trùng. AI chỉ lấy bộ nhớ trước số chương đang làm.
 - **Hai chế độ audio:** kể chuyện (review) và lồng tiếng (mỗi nhân vật một giọng).
 - **Ngôn ngữ & giọng điệu:** phương ngữ, từ trend, teencode, mức chửi thề, từ cấm.
 - **Giọng đọc:** Edge TTS, VieNeu-TTS, OpenAI, Gemini hoặc API tương thích.
 - **Tự động hóa:** một nút tạo video; theo dõi bộ truyện và tải chương mới theo lịch.
 - **Xuất bản:** phụ đề SRT, nhạc nền, logo, đẩy Google Drive.
+- **Đăng YouTube:** kết nối kênh bằng OAuth, soạn hoặc để AI gợi ý tiêu đề/mô tả/thẻ, tải lên theo phần và tiếp tục được khi gián đoạn, đặt thumbnail, hẹn giờ công khai.
+- **Thumbnail YouTube:** tự ghép ảnh truyện thành 3 bố cục 16:9, chữ tiếng Việt, JPG 3840×2160 dưới 2 MB; chọn ảnh chính trong màn hình Xuất video.
 
 ## Yêu cầu
 
@@ -44,10 +47,11 @@ Nếu chạy lại `uv sync` ở chế độ đồng bộ chính xác, nhớ kè
 ## Cấu hình lần đầu
 
 1. Mở **Cài đặt AI & API**.
-2. Nhập API key (OpenAI, Anthropic, Gemini hoặc Custom). Key được lưu trong Windows Credential Manager.
-3. Chọn model cho từng tác vụ: hiểu ảnh, dịch, kịch bản, metadata.
+2. Nhập API key (OpenAI, Anthropic, Gemini hoặc Custom). Bấm **Thêm Custom Proxy** để tạo Custom 1, 2, 3…; mỗi cấu hình có tên, Base URL và key riêng. Key được lưu trong Windows Credential Manager.
+3. Chọn provider/proxy và model cho từng tác vụ: hiểu ảnh, dịch, kịch bản, metadata. Mục **Giọng đọc TTS** chọn proxy khi tạo giọng qua Custom Proxy. Bấm **Lưu cấu hình**; cấu hình Custom cũ được giữ lại thành Custom 1.
 4. Đặt giới hạn chi phí theo ngày và theo chương (không tính chi phí giọng đọc).
 5. Tùy chọn: cấu hình Google Drive.
+6. Tùy chọn: kết nối kênh YouTube (xem [hướng dẫn](docs/PROJECT_SETTINGS.md#đăng-youtube)).
 
 ## Quy trình sử dụng
 
@@ -68,6 +72,7 @@ Nếu chạy lại `uv sync` ở chế độ đồng bộ chính xác, nhớ kè
 | 5–6 | Hiểu ảnh & Dịch | Chạy hai bước, sửa bản dịch |
 | 7–8 | Kịch bản & Giọng | Tạo kịch bản, duyệt, tạo giọng đọc |
 | 9 | Xuất video | Đồng bộ timeline, xem trước 540p, render 1080p |
+| 10 | Đăng YouTube | Kiểm tra thông tin video, chọn chế độ hiển thị, đăng |
 
 Làm bước 2 và 3 **trước** bước 5. Phát hiện chữ lại sau khi dịch sẽ xóa bản dịch chưa sửa tay.
 
@@ -135,9 +140,9 @@ cargo run -p pipeline-cli -- --help
 
 - Tự động hóa chỉ chạy khi ứng dụng đang mở.
 - Không vượt CAPTCHA/chống bot, không đọc trang dựng nội dung bằng JavaScript.
-- Chưa đăng trực tiếp lên YouTube.
+- Đăng YouTube phải bấm tay ở bước 10; tạo video tự động không tự đăng. Chưa tải phụ đề SRT lên YouTube.
 - Mỗi chương xuất một video, chưa gộp chương.
-- Bộ nhớ cốt truyện còn đơn giản: tối đa 3 tóm tắt chương, chỉ sinh ở chế độ kể chuyện.
+- Bộ nhớ tự động cần số chương dạng số (ví dụ `12`, `12.5`); chương đặc biệt có tên không được dùng làm ngữ cảnh chương khác. AI dùng model Dịch; kết quả cần được kiểm tra khi thiếu dữ liệu hoặc có suy luận sai.
 - Xóa chữ thủ công phải làm từng trang.
 
 ## Bản quyền
@@ -148,3 +153,4 @@ Chỉ sử dụng nội dung bạn có quyền khai thác. Truyện và video đ
 
 - [Kế hoạch và kiến trúc](docs/PLAN.md)
 - [Cài đặt dự án và hành vi chi tiết](docs/PROJECT_SETTINGS.md)
+- [Bộ nhớ truyện và cách tạo bù](docs/STORY_MEMORY.md)

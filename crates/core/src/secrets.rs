@@ -1,5 +1,5 @@
 use crate::models::ProviderId;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
 
@@ -8,6 +8,7 @@ const SERVICE_NAME: &str = "com.comicvideo.studio";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyStatus {
     pub provider: ProviderId,
+    pub custom_provider_id: Option<String>,
     pub configured: bool,
     pub last4: Option<String>,
 }
@@ -16,24 +17,51 @@ fn entry_for(account: &str) -> Result<Entry> {
     Ok(Entry::new(SERVICE_NAME, account)?)
 }
 
+fn provider_key_account(provider: ProviderId, custom_provider_id: Option<&str>) -> Result<String> {
+    ensure!(
+        provider == ProviderId::Custom || custom_provider_id.is_none(),
+        "Chỉ Custom Proxy mới có ID cấu hình riêng."
+    );
+    if let Some(id) = custom_provider_id {
+        crate::settings::validate_custom_provider_id(id)?;
+        if id != "custom" {
+            return Ok(format!("api_key:custom:{id}"));
+        }
+    }
+    Ok(format!("api_key:{}", provider.as_str()))
+}
+
 /// Stores an API key in Windows Credential Manager (one-way from UI -> Rust).
-pub fn set_provider_api_key(provider: ProviderId, api_key: &str) -> Result<()> {
-    let account = format!("api_key:{}", provider.as_str());
+pub fn set_provider_api_key(
+    provider: ProviderId,
+    custom_provider_id: Option<&str>,
+    api_key: &str,
+) -> Result<()> {
+    let account = provider_key_account(provider, custom_provider_id)?;
     let entry = entry_for(&account)?;
     entry.set_password(api_key.trim())?;
     Ok(())
 }
 
-pub fn delete_provider_api_key(provider: ProviderId) -> Result<()> {
-    let account = format!("api_key:{}", provider.as_str());
+pub fn delete_provider_api_key(
+    provider: ProviderId,
+    custom_provider_id: Option<&str>,
+) -> Result<()> {
+    let account = provider_key_account(provider, custom_provider_id)?;
     let entry = entry_for(&account)?;
-    let _ = entry.delete_credential();
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => (),
+        Err(e) => return Err(e.into()),
+    }
     Ok(())
 }
 
 /// Reads the raw API key for internal Rust HTTP requests only (never return to UI).
-pub fn get_provider_api_key(provider: ProviderId) -> Result<Option<String>> {
-    let account = format!("api_key:{}", provider.as_str());
+pub fn get_provider_api_key(
+    provider: ProviderId,
+    custom_provider_id: Option<&str>,
+) -> Result<Option<String>> {
+    let account = provider_key_account(provider, custom_provider_id)?;
     let entry = entry_for(&account)?;
     match entry.get_password() {
         Ok(secret) if !secret.is_empty() => Ok(Some(secret)),
@@ -43,8 +71,11 @@ pub fn get_provider_api_key(provider: ProviderId) -> Result<Option<String>> {
 }
 
 /// Safe metadata returned to the frontend (masked to last 4 chars only).
-pub fn get_provider_key_status(provider: ProviderId) -> Result<KeyStatus> {
-    let secret = get_provider_api_key(provider)?;
+pub fn get_provider_key_status(
+    provider: ProviderId,
+    custom_provider_id: Option<&str>,
+) -> Result<KeyStatus> {
+    let secret = get_provider_api_key(provider, custom_provider_id)?;
     let last4 = secret.as_ref().map(|s| {
         let chars: Vec<char> = s.chars().collect();
         let start = chars.len().saturating_sub(4);
@@ -52,6 +83,7 @@ pub fn get_provider_key_status(provider: ProviderId) -> Result<KeyStatus> {
     });
     Ok(KeyStatus {
         provider,
+        custom_provider_id: custom_provider_id.map(String::from),
         configured: secret.is_some(),
         last4,
     })
@@ -153,6 +185,28 @@ fn redact_inline_tokens(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_proxy_credentials_are_isolated_and_keep_the_legacy_account() {
+        assert_eq!(
+            provider_key_account(ProviderId::Custom, None).unwrap(),
+            "api_key:custom"
+        );
+        assert_eq!(
+            provider_key_account(ProviderId::Custom, Some("custom")).unwrap(),
+            "api_key:custom"
+        );
+        let second = provider_key_account(ProviderId::Custom, Some("proxy-2")).unwrap();
+        let third = provider_key_account(ProviderId::Custom, Some("proxy-3")).unwrap();
+        assert_eq!(second, "api_key:custom:proxy-2");
+        assert_ne!(second, third);
+        assert_eq!(
+            provider_key_account(ProviderId::OpenAi, None).unwrap(),
+            "api_key:openai"
+        );
+        assert!(provider_key_account(ProviderId::OpenAi, Some("proxy-2")).is_err());
+        assert!(provider_key_account(ProviderId::Custom, Some("bad:id")).is_err());
+    }
 
     #[test]
     fn redacts_headers_and_key_prefixes() {

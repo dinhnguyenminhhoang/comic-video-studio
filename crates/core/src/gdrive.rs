@@ -1,5 +1,5 @@
 use crate::db::{get_chapter_by_id, get_series_by_id, slugify, SqlitePool};
-use crate::job::JobEngine;
+use crate::job::{JobEngine, JobError, ResourceKind};
 use crate::models::{
     GoogleDriveCheckResult, GoogleDriveStatus, GoogleDriveUploadResult, JobStatus, PipelineStep,
 };
@@ -541,73 +541,243 @@ pub async fn upload_chapter_render_to_drive(
         )
         .await?;
 
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(600))
-        .build()?;
-    let token = refresh_access_token(&client, &cfg).await?;
+    execute_drive_upload(engine, &job_id, chapter_id, || async {
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(600))
+            .build()?;
+        let token = refresh_access_token(&client, &cfg).await?;
 
-    let (file_id, web_view_link, size_bytes) = upload_single_resumable(
-        &client,
-        &token,
-        &video_path,
-        &remote_video_name,
-        "video/mp4",
-        &cfg.folder_id,
-        Some((engine, &job_id, chapter_id)),
-    )
-    .await?;
-
-    // Optionally upload matching .srt subtitle alongside the video
-    let mut srt_file_id = None;
-    let mut srt_web_view_link = None;
-    let srt_path = render_dir.join("subs.srt");
-    if cfg.upload_srt
-        && srt_path.exists()
-        && std::fs::metadata(&srt_path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false)
-    {
-        let remote_srt_name = format!("{base_stem}.srt");
-        if let Ok((sid, slink, _)) = upload_single_resumable(
+        let (file_id, web_view_link, size_bytes) = upload_single_resumable(
             &client,
             &token,
-            &srt_path,
-            &remote_srt_name,
-            "application/x-subrip",
+            &video_path,
+            &remote_video_name,
+            "video/mp4",
             &cfg.folder_id,
-            None,
+            Some((engine, &job_id, chapter_id)),
+        )
+        .await?;
+
+        // Optionally upload matching .srt subtitle alongside the video
+        let mut srt_file_id = None;
+        let mut srt_web_view_link = None;
+        let srt_path = render_dir.join("subs.srt");
+        if cfg.upload_srt
+            && srt_path.exists()
+            && std::fs::metadata(&srt_path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false)
+        {
+            let remote_srt_name = format!("{base_stem}.srt");
+            if let Ok((sid, slink, _)) = upload_single_resumable(
+                &client,
+                &token,
+                &srt_path,
+                &remote_srt_name,
+                "application/x-subrip",
+                &cfg.folder_id,
+                None,
+            )
+            .await
+            {
+                srt_file_id = Some(sid);
+                srt_web_view_link = Some(slink);
+            }
+        }
+
+        Ok(GoogleDriveUploadResult {
+            file_id,
+            file_name: remote_video_name.clone(),
+            size_bytes,
+            web_view_link,
+            srt_file_id,
+            srt_web_view_link,
+        })
+    })
+    .await
+}
+
+/// Record the complete upload, including OAuth and optional subtitles, through the job engine.
+/// Upload errors are permanent here: retrying the entire operation could create duplicate files.
+async fn execute_drive_upload<F, Fut>(
+    engine: &JobEngine,
+    job_id: &str,
+    chapter_id: &str,
+    mut upload: F,
+) -> Result<GoogleDriveUploadResult>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<GoogleDriveUploadResult>>,
+{
+    let output = engine
+        .execute_job(
+            job_id,
+            chapter_id,
+            PipelineStep::PublishYoutube,
+            "gdrive_upload",
+            ResourceKind::Api,
+            |_token| {
+                let pending = upload();
+                async move {
+                    let result = pending
+                        .await
+                        .map_err(|error| JobError::Permanent(error.to_string()))?;
+                    serde_json::to_string(&result)
+                        .map_err(|error| JobError::Permanent(error.to_string()))
+                }
+            },
         )
         .await
-        {
-            srt_file_id = Some(sid);
-            srt_web_view_link = Some(slink);
-        }
-    }
-
-    engine.emit_progress(
-        &job_id,
-        chapter_id,
-        PipelineStep::PublishYoutube.as_str(),
-        "gdrive_upload",
-        JobStatus::Succeeded,
-        100,
-        Some(format!("Đã đẩy {remote_video_name} lên Google Drive")),
-        true,
-    );
-
-    Ok(GoogleDriveUploadResult {
-        file_id,
-        file_name: remote_video_name,
-        size_bytes,
-        web_view_link,
-        srt_file_id,
-        srt_web_view_link,
-    })
+        .map_err(|error| anyhow!(error.to_string()))?;
+    serde_json::from_str(&output).context("Không đọc được kết quả upload Google Drive")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn upload_fixture() -> (SqlitePool, JobEngine, String, String) {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("../../migrations").run(&pool).await.unwrap();
+        let series = crate::db::create_series(
+            &pool,
+            "Upload fixture",
+            "auto",
+            crate::models::ReadingDirection::Ltr,
+            "",
+        )
+        .await
+        .unwrap();
+        let chapter = crate::db::upsert_chapter(&pool, &series.id, "1", "")
+            .await
+            .unwrap();
+        let engine = JobEngine::new(pool.clone(), crate::job::ResourceLimits::with_api_concurrency(1));
+        let job = engine
+            .enqueue_job(
+                &chapter.id,
+                PipelineStep::PublishYoutube,
+                "gdrive_upload",
+                "fixture.mp4",
+            )
+            .await
+            .unwrap();
+        (pool, engine, chapter.id, job)
+    }
+
+    fn uploaded_file() -> GoogleDriveUploadResult {
+        GoogleDriveUploadResult {
+            file_id: "fixture-file".into(),
+            file_name: "fixture.mp4".into(),
+            size_bytes: 1234,
+            web_view_link: "https://drive.google.com/file/d/fixture-file/view".into(),
+            srt_file_id: None,
+            srt_web_view_link: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_success_is_persisted_with_the_result() {
+        let (pool, engine, chapter, job) = upload_fixture().await;
+        let result = execute_drive_upload(&engine, &job, &chapter, || async {
+            let state: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?")
+                .bind(&job)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(state, "running");
+            Ok(uploaded_file())
+        })
+        .await
+        .unwrap();
+        let (status, attempts, output, finished): (String, i64, String, Option<String>) =
+            sqlx::query_as(
+                "SELECT status, attempts, output_ref, finished_at FROM jobs WHERE id = ?",
+            )
+            .bind(&job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "succeeded");
+        assert_eq!(attempts, 1);
+        assert!(finished.is_some());
+        let saved: GoogleDriveUploadResult = serde_json::from_str(&output).unwrap();
+        assert_eq!(saved.web_view_link, result.web_view_link);
+        assert_eq!(saved.file_id, result.file_id);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn upload_error_is_saved_without_retrying_the_entire_upload() {
+        let (pool, engine, chapter, job) = upload_fixture().await;
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let result = execute_drive_upload(&engine, &job, &chapter, || async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(anyhow!("Google OAuth2 HTTP 500: sk-local-fixture-secret"))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let (status, attempts, error, finished): (String, i64, String, Option<String>) =
+            sqlx::query_as("SELECT status, attempts, error, finished_at FROM jobs WHERE id = ?")
+                .bind(&job)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(attempts, 1);
+        assert!(error.contains("Google OAuth2"));
+        assert!(!error.contains("sk-local-fixture-secret"));
+        assert!(finished.is_some());
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_upload_persists_cancelled_and_releases_the_slot() {
+        let (pool, engine, chapter, job) = upload_fixture().await;
+        let started = tokio::sync::Notify::new();
+        let upload = execute_drive_upload(&engine, &job, &chapter, || async {
+            started.notify_one();
+            std::future::pending::<Result<GoogleDriveUploadResult>>().await
+        });
+        tokio::pin!(upload);
+        tokio::select! {
+            result = &mut upload => panic!("Upload returned early: {result:?}"),
+            _ = started.notified() => {},
+        }
+        engine.cancel_job(&job).await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut upload)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let status: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?")
+            .bind(&job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "cancelled");
+        // A later upload can use the same API resource without waiting on the cancelled task.
+        let next = engine
+            .enqueue_job(
+                &chapter,
+                PipelineStep::PublishYoutube,
+                "gdrive_upload",
+                "next.mp4",
+            )
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                execute_drive_upload(&engine, &next, &chapter, || async { Ok(uploaded_file()) })
+            )
+            .await
+            .unwrap()
+            .is_ok()
+        );
+        pool.close().await;
+    }
 
     #[test]
     fn parses_dotenv_lines_cleanly() {
@@ -619,7 +789,9 @@ GOOGLE_DRIVE_CLIENT_ID=cid.apps.googleusercontent.com
 "#;
         let parsed = parse_dotenv_str(raw);
         assert_eq!(
-            parsed.get("STORAGE_GOOGLE_DRIVE_ENABLED").map(String::as_str),
+            parsed
+                .get("STORAGE_GOOGLE_DRIVE_ENABLED")
+                .map(String::as_str),
             Some("true")
         );
         assert_eq!(

@@ -314,8 +314,9 @@ async fn synthesize_openai_tts(
     cfg: &TtsConfig,
     provider: ProviderId,
     custom_base: Option<&str>,
+    custom_provider_id: Option<&str>,
 ) -> Result<Vec<u8>> {
-    let api_key = get_provider_api_key(provider)?
+    let api_key = get_provider_api_key(provider, custom_provider_id)?
         .ok_or_else(|| anyhow!("Chưa lưu API key cho {:?} trong Cài đặt.", provider))?;
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -347,16 +348,11 @@ async fn synthesize_gemini_tts(
     text: &str,
     cfg: &TtsConfig,
     custom_base: Option<&str>,
+    provider_id: ProviderId,
+    custom_provider_id: Option<&str>,
 ) -> Result<Vec<u8>> {
-    let (provider_id, api_key) = match get_provider_api_key(ProviderId::Gemini)? {
-        Some(k) => (ProviderId::Gemini, k),
-        None => {
-            let k = get_provider_api_key(ProviderId::Custom)?.ok_or_else(|| {
-                anyhow!("Chưa lưu API key Gemini hoặc Custom Proxy trong Cài đặt.")
-            })?;
-            (ProviderId::Custom, k)
-        }
-    };
+    let api_key = get_provider_api_key(provider_id, custom_provider_id)?
+        .ok_or_else(|| anyhow!("Chưa lưu API key Gemini hoặc Custom Proxy đã chọn trong Cài đặt."))?;
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(90))
@@ -716,12 +712,32 @@ pub async fn synthesize_segment_tts(
 
     let settings = load_settings(pool).await?;
     let gemini_direct =
-        cfg.backend == TtsBackend::Gemini && get_provider_api_key(ProviderId::Gemini)?.is_some();
+        cfg.backend == TtsBackend::Gemini && get_provider_api_key(ProviderId::Gemini, None)?.is_some();
+    let connection = match cfg.backend {
+        TtsBackend::Local => None,
+        TtsBackend::OpenAi => Some(settings.provider_connection(ProviderId::OpenAi, None)?),
+        TtsBackend::Gemini if gemini_direct => {
+            Some(settings.provider_connection(ProviderId::Gemini, None)?)
+        }
+        TtsBackend::Custom | TtsBackend::Gemini => {
+            let custom_id = settings
+                .task_profiles
+                .get("tts")
+                .filter(|p| p.provider == ProviderId::Custom)
+                .and_then(|p| p.custom_provider_id.as_deref());
+            Some(settings.provider_connection(ProviderId::Custom, custom_id)?)
+        }
+    };
+    let custom_base = connection.as_ref().and_then(|c| c.base_url).map(String::from);
+    let custom_provider_id = connection
+        .as_ref()
+        .and_then(|c| c.custom_provider_id)
+        .map(String::from);
     let key = sha256_hex(
         json!({
             "tts": tts_cache_key(&spoken_text, &cfg), "audio_mode": mode, "speaker": seg.speaker_id,
             "emotion": seg.emotion, "pronunciations": series.project_settings.pronunciations,
-            "provider_base_urls": settings.provider_base_urls,
+            "provider_connection": connection,
             "gemini_direct": gemini_direct,
         })
         .to_string()
@@ -741,26 +757,6 @@ pub async fn synthesize_segment_tts(
         TtsBackend::OpenAi | TtsBackend::Gemini | TtsBackend::Custom => ResourceKind::Api,
     };
 
-    let custom_base = match cfg.backend {
-        TtsBackend::OpenAi => settings
-            .provider_base_urls
-            .get(&ProviderId::OpenAi)
-            .cloned(),
-        TtsBackend::Gemini => settings
-            .provider_base_urls
-            .get(&if gemini_direct {
-                ProviderId::Gemini
-            } else {
-                ProviderId::Custom
-            })
-            .cloned(),
-        TtsBackend::Custom => settings
-            .provider_base_urls
-            .get(&ProviderId::Custom)
-            .cloned(),
-        TtsBackend::Local => None,
-    };
-
     let job_id = engine
         .enqueue_job(chapter_id, PipelineStep::Tts, &seg.id, &key)
         .await?;
@@ -770,6 +766,7 @@ pub async fn synthesize_segment_tts(
     let cached_clone = cached_wav.clone();
     let final_clone = final_wav.clone();
     let custom_base_clone = custom_base.clone();
+    let custom_provider_id_clone = custom_provider_id.clone();
 
     let _ = engine
         .execute_job(
@@ -784,6 +781,7 @@ pub async fn synthesize_segment_tts(
                 let cached = cached_clone.clone();
                 let final_out = final_clone.clone();
                 let custom_base = custom_base_clone.clone();
+                let custom_provider_id = custom_provider_id_clone.clone();
                 async move {
                     if !cached.exists()
                         || (cfg.backend == TtsBackend::Local && !local_cache_matches(&cached, &cfg))
@@ -796,38 +794,52 @@ pub async fn synthesize_segment_tts(
                                 } else {
                                     ProviderId::OpenAi
                                 };
-                                let bytes =
-                                    synthesize_openai_tts(&text, &cfg, pid, custom_base.as_deref())
-                                        .await
-                                        .map_err(|e| {
-                                            let msg = e.to_string();
-                                            if is_transient_error(&msg) {
-                                                JobError::Retryable {
-                                                    message: msg,
-                                                    retry_after_secs: None,
-                                                }
-                                            } else {
-                                                JobError::Permanent(msg)
-                                            }
-                                        })?;
+                                let bytes = synthesize_openai_tts(
+                                    &text,
+                                    &cfg,
+                                    pid,
+                                    custom_base.as_deref(),
+                                    custom_provider_id.as_deref(),
+                                )
+                                .await
+                                .map_err(|e| {
+                                    let msg = e.to_string();
+                                    if is_transient_error(&msg) {
+                                        JobError::Retryable {
+                                            message: msg,
+                                            retry_after_secs: None,
+                                        }
+                                    } else {
+                                        JobError::Permanent(msg)
+                                    }
+                                })?;
                                 write_atomic(&raw_tmp, &bytes)
                                     .map_err(|e| JobError::Permanent(e.to_string()))?;
                             }
                             TtsBackend::Gemini => {
-                                let bytes =
-                                    synthesize_gemini_tts(&text, &cfg, custom_base.as_deref())
-                                        .await
-                                        .map_err(|e| {
-                                            let msg = e.to_string();
-                                            if is_transient_error(&msg) {
-                                                JobError::Retryable {
-                                                    message: msg,
-                                                    retry_after_secs: None,
-                                                }
-                                            } else {
-                                                JobError::Permanent(msg)
-                                            }
-                                        })?;
+                                let bytes = synthesize_gemini_tts(
+                                    &text,
+                                    &cfg,
+                                    custom_base.as_deref(),
+                                    if gemini_direct {
+                                        ProviderId::Gemini
+                                    } else {
+                                        ProviderId::Custom
+                                    },
+                                    custom_provider_id.as_deref(),
+                                )
+                                .await
+                                .map_err(|e| {
+                                    let msg = e.to_string();
+                                    if is_transient_error(&msg) {
+                                        JobError::Retryable {
+                                            message: msg,
+                                            retry_after_secs: None,
+                                        }
+                                    } else {
+                                        JobError::Permanent(msg)
+                                    }
+                                })?;
                                 write_atomic(&raw_tmp, &bytes)
                                     .map_err(|e| JobError::Permanent(e.to_string()))?;
                             }

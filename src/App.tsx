@@ -14,6 +14,7 @@ import {
   ScrollText,
   Settings,
   SlidersHorizontal,
+  Upload,
   Zap,
 } from "lucide-react";
 import { AutomationView } from "./components/AutomationView";
@@ -28,6 +29,8 @@ import { SettingsView } from "./components/SettingsView";
 import { TimelineView } from "./components/TimelineView";
 import { TranslateView } from "./components/TranslateView";
 import { ProjectSettingsView } from "./components/ProjectSettingsView";
+import { PublishView } from "./components/PublishView";
+import { StoryMemoryView } from "./components/StoryMemoryView";
 import { secondaryButtonClass } from "./lib/projectSettings";
 import { isTauriRuntime, tauriApi } from "./lib/tauriApi";
 import { useWorkspaceSync } from "./lib/useWorkspaceSync";
@@ -45,6 +48,7 @@ interface NavItem {
 const MANAGE: NavItem[] = [
   { id: "library", label: "Thư viện", icon: Library, help: "Xem, sửa, xóa bộ truyện và chương; xem video đã xuất." },
   { id: "project", label: "Cài đặt bộ truyện", icon: SlidersHorizontal, help: "Nhân vật, giọng đọc, phong cách nói và tự động lấy chương mới." },
+  { id: "story", label: "Cốt truyện", icon: ScrollText, help: "Xem và sửa bộ nhớ từng chương, nhân vật, quan hệ, thuật ngữ và tuyến truyện còn dở." },
   { id: "automation", label: "Tiến trình tự động", icon: Zap, help: "Theo dõi các lượt tạo video: hủy, chạy tiếp hoặc xem kết quả." },
 ];
 
@@ -55,10 +59,11 @@ const STEPS: NavItem[] = [
   { id: "translate", label: "Hiểu ảnh & Dịch", step: "5–6", icon: Languages, help: "Cho AI đọc ảnh và dịch, sau đó sửa câu hoặc người nói nếu sai." },
   { id: "script", label: "Kịch bản & Giọng", step: "7–8", icon: ScrollText, help: "Tạo kịch bản, kiểm tra từng đoạn rồi tạo giọng đọc." },
   { id: "timeline", label: "Xuất video", step: "9", icon: Film, help: "Đồng bộ timeline, xem trước 540p rồi xuất bản 1080p." },
+  { id: "publish", label: "Đăng YouTube", step: "10", icon: Upload, help: "Kiểm tra tiêu đề, mô tả, chế độ hiển thị rồi đăng video 1080p lên kênh." },
 ];
 
 const SYSTEM: NavItem[] = [
-  { id: "settings", label: "Cài đặt AI & API", icon: Settings, help: "Khóa API, model, giới hạn chi phí và Google Drive." },
+  { id: "settings", label: "Cài đặt AI & API", icon: Settings, help: "Khóa API, model, giới hạn chi phí, Google Drive và kênh YouTube." },
   { id: "jobs", label: "Nhật ký tác vụ", icon: Activity, help: "Chi tiết từng tác vụ nhỏ và lỗi kỹ thuật." },
 ];
 
@@ -144,12 +149,14 @@ export default function App() {
 
   const renderContent = () => {
     if (activeTab === "project") return <ProjectSettingsView />;
+    if (activeTab === "story") return <StoryMemoryView />;
     if (activeTab === "import") return <ImportView />;
     if (activeTab === "panels") return <PanelsView />;
     if (activeTab === "clean") return <CleanView />;
     if (activeTab === "translate") return <TranslateView />;
     if (activeTab === "script") return <ScriptView />;
     if (activeTab === "timeline") return <TimelineView />;
+    if (activeTab === "publish") return <PublishView />;
     if (activeTab === "settings") return <SettingsView />;
     if (activeTab === "jobs") return <JobsView />;
     if (activeTab === "automation") return <AutomationView />;
@@ -220,7 +227,7 @@ export default function App() {
               {next && <button type="button" className={`inline-flex items-center gap-1.5 ${secondaryButtonClass}`} onClick={() => setActiveTab(next.id)}>{next.label}<ArrowRight className="h-4 w-4" /></button>}
             </div>}
           </div>
-          {(stepIndex >= 0 || currentItem.id === "project") && <ContextBar showChapter={stepIndex >= 0} />}
+          {(stepIndex >= 0 || currentItem.id === "project" || currentItem.id === "story") && <ContextBar showChapter={stepIndex >= 0 || currentItem.id === "story"} />}
         </header>
 
         <section className="flex-1 overflow-y-auto p-6">

@@ -213,8 +213,9 @@ async fn preflight(pool: &SqlitePool, chapter: &Chapter, series: &Series) -> Res
             .ok_or_else(|| {
                 anyhow!("Chưa chọn model cho tác vụ '{task}'. Vào Cài đặt để chọn model.")
             })?;
+        let connection = settings.task_connection(profile)?;
         ensure!(
-            get_provider_api_key(profile.provider)?.is_some(),
+            get_provider_api_key(connection.provider, connection.custom_provider_id)?.is_some(),
             "Chưa cấu hình API key cho tác vụ '{task}'."
         );
     }
@@ -443,9 +444,11 @@ async fn produce_chapter(
     prepare_timeline(ws, chapter_id, &project.automation, progress).await?;
 
     progress.step("render", "Render video 1080p").await?;
-    let video = render_chapter_video(pool, ws, engine, chapter_id, false)
-        .await?
-        .output_abs_path;
+    let rendered = render_chapter_video(pool, ws, engine, chapter_id, false).await?;
+    if let Some(warning) = rendered.thumbnail_warning {
+        progress.warn(warning).await?;
+    }
+    let video = rendered.output_abs_path;
     // The video exists from here on, even if the upload below is cancelled or fails.
     sqlx::query("UPDATE auto_runs SET video_path = ? WHERE id = ?")
         .bind(&video)

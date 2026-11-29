@@ -20,6 +20,7 @@ from comic_worker.inpaint import inpaint_page
 from comic_worker.panels import split_panels
 from comic_worker.text_detect import detect_and_ocr_page
 from comic_worker.tts_local import synthesize_local_tts, list_local_tts_voices
+from comic_worker.thumbnails import compose_thumbnails
 
 logger = logging.getLogger("comic_worker")
 
@@ -136,6 +137,7 @@ def handle_tts_synthesize(params: dict[str, Any]) -> dict[str, Any]:
 
 
 METHODS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+    "compose_thumbnails": compose_thumbnails,
     "ping": handle_ping,
     "split_panels": handle_split_panels,
     "ocr_page": handle_ocr_page,

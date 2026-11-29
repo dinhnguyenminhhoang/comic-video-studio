@@ -43,6 +43,7 @@ pub enum PipelineStep {
     Tts = 8,
     TimelineRender = 9,
     PublishYoutube = 10,
+    StoryMemory = 11,
 }
 
 impl PipelineStep {
@@ -58,6 +59,7 @@ impl PipelineStep {
             PipelineStep::Tts => "tts",
             PipelineStep::TimelineRender => "timeline_render",
             PipelineStep::PublishYoutube => "publish_youtube",
+            PipelineStep::StoryMemory => "story_memory",
         }
     }
 
@@ -70,6 +72,7 @@ impl PipelineStep {
                 Inpaint,
                 VisionScene,
                 Translate,
+                StoryMemory,
                 Script,
                 Tts,
                 TimelineRender,
@@ -80,6 +83,7 @@ impl PipelineStep {
                 Inpaint,
                 VisionScene,
                 Translate,
+                StoryMemory,
                 Script,
                 Tts,
                 TimelineRender,
@@ -89,18 +93,20 @@ impl PipelineStep {
                 Inpaint,
                 VisionScene,
                 Translate,
+                StoryMemory,
                 Script,
                 Tts,
                 TimelineRender,
                 PublishYoutube,
             ],
             Inpaint => &[TimelineRender, PublishYoutube],
-            VisionScene => &[Translate, Script, Tts, TimelineRender, PublishYoutube],
-            Translate => &[Script, Tts, TimelineRender, PublishYoutube],
+            VisionScene => &[Translate, StoryMemory, Script, Tts, TimelineRender, PublishYoutube],
+            Translate => &[StoryMemory, Script, Tts, TimelineRender, PublishYoutube],
             Script => &[Tts, TimelineRender, PublishYoutube],
             Tts => &[TimelineRender, PublishYoutube],
             TimelineRender => &[PublishYoutube],
             PublishYoutube => &[],
+            StoryMemory => &[],
         }
     }
 }
@@ -819,6 +825,8 @@ pub struct RenderResult {
     pub segments_rendered: usize,
     pub segments_reused_from_cache: usize,
     pub total_duration_ms: u64,
+    #[serde(default)]
+    pub thumbnail_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -880,6 +888,8 @@ pub enum JobProgressEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskProfile {
     pub provider: ProviderId,
+    #[serde(default)]
+    pub custom_provider_id: Option<String>,
     pub model: String,
     pub temperature: f32,
 }
@@ -952,6 +962,13 @@ pub struct GoogleDriveUploadResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomProviderConfig {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub workspace_root: Option<String>,
     pub api_concurrency: usize,
@@ -959,6 +976,8 @@ pub struct AppSettings {
     /// Optional custom base URLs per provider (e.g. `https://oxy.portfolio-platform.store/api-proxy`)
     #[serde(default = "default_provider_base_urls")]
     pub provider_base_urls: HashMap<ProviderId, String>,
+    #[serde(default)]
+    pub custom_providers: Vec<CustomProviderConfig>,
     /// Keys: `vision_scene`, `translate`, `script`, `metadata`, `tts`
     pub task_profiles: HashMap<String, TaskProfile>,
     #[serde(default)]
@@ -981,6 +1000,7 @@ impl Default for AppSettings {
             "vision_scene".into(),
             TaskProfile {
                 provider: ProviderId::Custom,
+                custom_provider_id: Some("custom".into()),
                 model: String::new(),
                 temperature: 0.2,
             },
@@ -989,6 +1009,7 @@ impl Default for AppSettings {
             "translate".into(),
             TaskProfile {
                 provider: ProviderId::Custom,
+                custom_provider_id: Some("custom".into()),
                 model: String::new(),
                 temperature: 0.4,
             },
@@ -997,6 +1018,7 @@ impl Default for AppSettings {
             "script".into(),
             TaskProfile {
                 provider: ProviderId::Custom,
+                custom_provider_id: Some("custom".into()),
                 model: String::new(),
                 temperature: 0.6,
             },
@@ -1005,6 +1027,7 @@ impl Default for AppSettings {
             "metadata".into(),
             TaskProfile {
                 provider: ProviderId::Custom,
+                custom_provider_id: Some("custom".into()),
                 model: String::new(),
                 temperature: 0.4,
             },
@@ -1013,6 +1036,7 @@ impl Default for AppSettings {
             "tts".into(),
             TaskProfile {
                 provider: ProviderId::Custom,
+                custom_provider_id: Some("custom".into()),
                 model: String::new(),
                 temperature: 0.0,
             },
@@ -1022,6 +1046,11 @@ impl Default for AppSettings {
             api_concurrency: 3,
             budgets: BudgetConfig::default(),
             provider_base_urls: default_provider_base_urls(),
+            custom_providers: vec![CustomProviderConfig {
+                id: "custom".into(),
+                name: "Custom 1".into(),
+                base_url: "https://oxy.portfolio-platform.store/api-proxy".into(),
+            }],
             task_profiles: profiles,
             google_drive: GoogleDriveSettings::default(),
         }

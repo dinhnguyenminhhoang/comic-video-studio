@@ -1,7 +1,7 @@
 use crate::ai::{
     ChatMessage, ContentPart, LlmProvider, ModelInfo, ProviderCaps, UnifiedRequest, UnifiedResponse,
 };
-use crate::models::{PanelBbox, ProviderId, TokenUsage};
+use crate::models::{AppSettings, PanelBbox, ProviderId, TaskProfile, TokenUsage};
 use crate::secrets::{get_provider_api_key, redact_secrets};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -113,11 +113,30 @@ pub fn resolve_gemini_generate_url(custom_base: Option<&str>, model: &str) -> St
 #[derive(Debug, Clone)]
 pub struct HttpLlmProvider {
     provider: ProviderId,
+    custom_provider_id: Option<String>,
     api_key: String,
     base_url: Option<String>,
 }
 
 impl HttpLlmProvider {
+    pub fn cache_identity(&self) -> String {
+        serde_json::json!({
+            "provider": self.provider,
+            "custom_provider_id": self.custom_provider_id,
+            "base_url": self.base_url,
+        })
+        .to_string()
+    }
+
+    pub fn from_profile(settings: &AppSettings, profile: &TaskProfile) -> Result<Self> {
+        let connection = settings.task_connection(profile)?;
+        Self::from_keyring_with_base_and_id(
+            connection.provider,
+            connection.base_url,
+            connection.custom_provider_id,
+        )
+    }
+
     pub fn from_keyring(provider: ProviderId) -> Result<Self> {
         Self::from_keyring_with_base(provider, None)
     }
@@ -126,13 +145,22 @@ impl HttpLlmProvider {
         provider: ProviderId,
         custom_base_url: Option<&str>,
     ) -> Result<Self> {
-        let api_key = get_provider_api_key(provider)?
+        Self::from_keyring_with_base_and_id(provider, custom_base_url, None)
+    }
+
+    fn from_keyring_with_base_and_id(
+        provider: ProviderId,
+        custom_base_url: Option<&str>,
+        custom_provider_id: Option<&str>,
+    ) -> Result<Self> {
+        let api_key = get_provider_api_key(provider, custom_provider_id)?
             .ok_or_else(|| anyhow!("Chưa cấu hình API key cho provider {:?}", provider))?;
         let cleaned_base = custom_base_url
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         Ok(Self {
             provider,
+            custom_provider_id: custom_provider_id.map(String::from),
             api_key,
             base_url: cleaned_base,
         })
@@ -145,6 +173,7 @@ impl HttpLlmProvider {
     ) -> Self {
         Self {
             provider,
+            custom_provider_id: None,
             api_key: api_key.into(),
             base_url,
         }
@@ -532,6 +561,7 @@ impl LlmProvider for HttpLlmProvider {
         let res = crate::ai::verify::verify_provider_key_and_list_models(
             self.provider,
             self.base_url.as_deref(),
+            self.custom_provider_id.as_deref(),
         )
         .await;
         if !res.ok {

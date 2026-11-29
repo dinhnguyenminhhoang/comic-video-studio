@@ -3,7 +3,7 @@ import { isTauriRuntime, tauriApi, type CharacterProfile, type CharacterRecord, 
 import { confirmDialog } from "../lib/dialog";
 import { buttonClass, defaultCharacterProfile, defaultTtsConfig, inputClass } from "../lib/projectSettings";
 
-export function CharactersEditor({ seriesId, tts = defaultTtsConfig }: { seriesId: string; tts?: TtsConfig }) {
+export function CharactersEditor({ seriesId, tts = defaultTtsConfig, onChanged }: { seriesId: string; tts?: TtsConfig; onChanged?: () => void }) {
   const [characters, setCharacters] = useState<CharacterRecord[]>([]);
   const [editing, setEditing] = useState<CharacterRecord | null>(null);
   const [name, setName] = useState("");
@@ -32,13 +32,14 @@ export function CharactersEditor({ seriesId, tts = defaultTtsConfig }: { seriesI
         aliases: aliases.split(",").map(a => a.trim()).filter(Boolean), description,
         refPanelIds: editing?.ref_panel_ids ?? [], profile });
       setCharacters(await tauriApi.listCharacters(seriesId)); reset(); setNotice("Đã lưu nhân vật.");
+      onChanged?.();
     } catch (err) { setNotice(`Lỗi lưu nhân vật: ${String(err)}`); }
     finally { setBusy(false); }
   };
   const remove = async (c: CharacterRecord) => {
     if (!await confirmDialog({ title: "Xóa nhân vật", message: `Xóa nhân vật “${c.name}”? Các câu đã gán sẽ dùng giọng mặc định.`, confirmLabel: "Xóa nhân vật", danger: true })) return;
     setBusy(true);
-    try { await tauriApi.deleteCharacter(c.id); setCharacters(await tauriApi.listCharacters(seriesId)); if (editing?.id === c.id) reset(); }
+    try { await tauriApi.deleteCharacter(c.id); setCharacters(await tauriApi.listCharacters(seriesId)); if (editing?.id === c.id) reset(); onChanged?.(); }
     catch (err) { setNotice(String(err)); } finally { setBusy(false); }
   };
   return <div className="space-y-4">

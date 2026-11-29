@@ -355,7 +355,7 @@ async fn main() -> Result<()> {
         }
         Commands::VerifyKey { provider, base_url } => {
             let res =
-                verify_provider_key_and_list_models(provider.into(), base_url.as_deref()).await;
+                verify_provider_key_and_list_models(provider.into(), base_url.as_deref(), None).await;
             println!("{}", serde_json::to_string_pretty(&res)?);
             if !res.ok {
                 std::process::exit(1);

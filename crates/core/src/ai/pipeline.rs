@@ -10,8 +10,8 @@ use crate::ai::{ChatMessage, ContentPart, UnifiedRequest};
 use crate::db::{
     SqlitePool, VisionPanelDialogues, apply_ai_translations, apply_vision_dialogues,
     assign_text_region_panels, get_chapter_by_id, get_series_by_id, list_chapter_panels,
-    list_chapter_text_regions, list_characters, list_pages, list_previous_chapter_summaries,
-    list_script_segments, record_api_call, save_generated_script, slugify, update_chapter_summary,
+    list_chapter_text_regions, list_pages,
+    list_script_segments, record_api_call, save_generated_script, slugify,
     update_script_segment,
 };
 use crate::job::{
@@ -50,7 +50,7 @@ fn require_profile(profiles: &HashMap<String, TaskProfile>, key: &str) -> Result
 /// Pause before asking again when there was no answer; short outages need longer than a back-off.
 const RECONNECT_DELAY_SECS: u64 = 10;
 
-fn classify_llm_error(err: anyhow::Error) -> JobError {
+pub(crate) fn classify_llm_error(err: anyhow::Error) -> JobError {
     let msg = err.to_string();
     let chain = format!("{err:#}");
     if is_transient_error(&chain) {
@@ -278,11 +278,7 @@ pub async fn run_vision_scene_chapter(
         .check_api_budget(chapter_id, &settings.budgets)
         .await?;
     let profile = require_profile(&settings.task_profiles, "vision_scene")?;
-    let base_url = settings
-        .provider_base_urls
-        .get(&profile.provider)
-        .map(String::as_str);
-    let provider = HttpLlmProvider::from_keyring_with_base(profile.provider, base_url)?;
+    let provider = HttpLlmProvider::from_profile(&settings, &profile)?;
 
     let chapter = get_chapter_by_id(pool, chapter_id)
         .await?
@@ -296,7 +292,8 @@ pub async fn run_vision_scene_chapter(
     }
 
     let panels = list_chapter_panels(pool, chapter_id).await?;
-    let characters = list_characters(pool, &series.id).await?;
+    let memory_hints = crate::story_memory::chapter_hints(pool, ws, chapter_id).await?;
+    let continuity = crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
     let prompt = load_prompt("vision_scene");
 
     // Text detection may have run before the panels were split, so link regions to panels here.
@@ -412,9 +409,7 @@ pub async fn run_vision_scene_chapter(
         .collect();
     let units = page_units(page_items, VISION_PANELS_PER_REQUEST);
 
-    let char_context =
-        json!({"characters": crate::project::ai_characters(&characters), "project": crate::project::ai_context(&series)})
-            .to_string();
+    let char_context = continuity.to_string();
     let schema = json!({
         "type": "object",
         "properties": {
@@ -464,10 +459,10 @@ pub async fn run_vision_scene_chapter(
             let hash = sha256_hex(
                 format!(
                     "{}|{}|{}|{}|{char_context}|{identity}",
-                    profile.provider.as_str(),
+                    provider.cache_identity(),
                     profile.model,
                     prompt.text,
-                    series.glossary_json
+                    continuity["glossary"]
                 )
                 .as_bytes(),
             );
@@ -511,7 +506,7 @@ pub async fn run_vision_scene_chapter(
                         let mut parts = vec![ContentPart {
                             text: Some(format!(
                                 "Series: {}\nGlossary: {}\nCharacters: {}\nAnalyze the following {} panel images in order. Return one entry for every Panel ID and keep each scene_summary under 40 words. OCR regions list `box` as [x1,y1,x2,y2] on a 0-1000 scale of that panel image: reuse a region_id for the text found in its box, and omit region_id for text without a listed region.",
-                                series.name, series.glossary_json, char_context, chunk.len()
+                                series.name, "See continuity context", char_context, chunk.len()
                             )),
                             image_path: None,
                         }];
@@ -674,6 +669,7 @@ pub async fn run_vision_scene_chapter(
     }
 
     if produced_new {
+        crate::story_memory::invalidate_source(pool, chapter_id).await?;
         let _ = engine
             .mark_downstream_stale(chapter_id, PipelineStep::VisionScene)
             .await;
@@ -698,11 +694,7 @@ pub async fn run_translate_chapter(
         .check_api_budget(chapter_id, &settings.budgets)
         .await?;
     let profile = require_profile(&settings.task_profiles, "translate")?;
-    let base_url = settings
-        .provider_base_urls
-        .get(&profile.provider)
-        .map(String::as_str);
-    let provider = HttpLlmProvider::from_keyring_with_base(profile.provider, base_url)?;
+    let provider = HttpLlmProvider::from_profile(&settings, &profile)?;
 
     let chapter = get_chapter_by_id(pool, chapter_id)
         .await?
@@ -714,8 +706,8 @@ pub async fn run_translate_chapter(
     let story = crate::story::load_story_material(pool, ws, chapter_id).await?;
     let pages = story.pages;
     let regions = story.regions;
-    let characters = list_characters(pool, &series.id).await?;
-    let previous = list_previous_chapter_summaries(pool, &series.id, chapter_id, 3).await?;
+    let memory_hints = crate::story_memory::chapter_hints(pool, ws, chapter_id).await?;
+    let continuity = crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
     let chapter_dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
     let scenes: Vec<ScenePanelSummary> =
         std::fs::read_to_string(chapter_dir.join("ai/scenes.json"))
@@ -740,6 +732,7 @@ pub async fn run_translate_chapter(
         .collect();
     let units = page_units(page_lines, TRANSLATE_LINES_PER_REQUEST);
     if units.is_empty() {
+        crate::story_memory::update_after_translation(pool, ws, engine, chapter_id).await;
         return Ok(regions);
     }
 
@@ -777,8 +770,7 @@ pub async fn run_translate_chapter(
             .collect::<Vec<_>>();
         json!({
             "project": crate::project::ai_context(&series),
-            "characters": crate::project::ai_characters(&characters),
-            "previous_chapters": previous,
+            "continuity": continuity,
             "scenes": scenes.iter().filter(|s| panel_ids.contains(&&s.panel_id) || page_ids.contains(&&s.panel_id)).collect::<Vec<_>>(),
             "nearby_dialogues": regions.iter().filter(|r| page_ids.contains(&&r.page_id)).map(|r| json!({"region_id": r.id, "source": r.src_text, "speaker_id": r.delivery_edited.then_some(&r.speaker_id), "emotion": r.delivery_edited.then_some(&r.emotion)})).collect::<Vec<_>>(),
             "items": lines
@@ -798,11 +790,11 @@ pub async fn run_translate_chapter(
             let hash = sha256_hex(
                 format!(
                     "{}|{}|{}|{}|{}|{}",
-                    profile.provider.as_str(),
+                    provider.cache_identity(),
                     profile.model,
                     profile.temperature,
                     system,
-                    series.glossary_json,
+                    "See continuity context",
                     payload(&u.items)
                 )
                 .as_bytes(),
@@ -837,7 +829,7 @@ pub async fn run_translate_chapter(
                                 text: Some(format!(
                                     "Series: {}\nGlossary (must follow strictly): {}\nDialogues to translate to Vietnamese:\n{}",
                                     series.name,
-                                    series.glossary_json,
+                                    "See continuity context",
                                     payload(chunk)
                                 )),
                                 image_path: None,
@@ -940,6 +932,7 @@ pub async fn run_translate_chapter(
     failures.sort();
     finish_units(total, &failures)?;
 
+    crate::story_memory::update_after_translation(pool, ws, engine, chapter_id).await;
     Ok(updated)
 }
 
@@ -1033,11 +1026,7 @@ pub async fn run_generate_script_confirmed(
         .check_api_budget(chapter_id, &settings.budgets)
         .await?;
     let profile = require_profile(&settings.task_profiles, "script")?;
-    let base_url = settings
-        .provider_base_urls
-        .get(&profile.provider)
-        .map(String::as_str);
-    let provider = HttpLlmProvider::from_keyring_with_base(profile.provider, base_url)?;
+    let provider = HttpLlmProvider::from_profile(&settings, &profile)?;
 
     let chapter = get_chapter_by_id(pool, chapter_id)
         .await?
@@ -1055,8 +1044,8 @@ pub async fn run_generate_script_confirmed(
     let pages = story.pages;
     let regions = story.regions;
     let panels = story.panels;
-    let characters = list_characters(pool, &series.id).await?;
-    let prev_summaries = list_previous_chapter_summaries(pool, &series.id, chapter_id, 3).await?;
+    let memory_hints = crate::story_memory::chapter_hints(pool, ws, chapter_id).await?;
+    let continuity = crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
 
     // Include split panels per page, or whole-page ID for any unsplit page
     let page_panel_ids: Vec<(usize, Vec<String>)> = pages
@@ -1086,13 +1075,8 @@ pub async fn run_generate_script_confirmed(
     crate::db::set_chapter_target_minutes(pool, chapter_id, target_minutes).await?;
 
     // Context budget guard: keep glossary intact, trim older summaries first if large
-    let prev_text: String = serde_json::to_string(&prev_summaries)?
-        .chars()
-        .take(6000)
-        .collect();
-    let characters_json =
-        json!({"characters": crate::project::ai_characters(&characters), "project": crate::project::ai_context(&series)})
-            .to_string();
+    let prev_text = continuity["story_memory"].to_string();
+    let characters_json = continuity.to_string();
     let total_words = (target_minutes * 155.0).round().max(1.0) as usize;
 
     let prompt = load_prompt("script");
@@ -1176,14 +1160,14 @@ pub async fn run_generate_script_confirmed(
         .map(|u| {
             let (unit_scenes, lines) = material(u.page_no, u.part, &u.items);
             let identity = json!({
-                "provider": profile.provider.as_str(),
+                "provider": provider.cache_identity(),
                 "model": profile.model,
                 "prompt": system,
                 "audio_mode": "narration",
                 "direct_opening": direct_opening,
                 "temperature": profile.temperature,
                 "style": series.style_prompt,
-                "glossary": series.glossary_json,
+                "glossary": continuity["glossary"],
                 "characters": characters_json,
                 "previous": prev_text,
                 "words": words_for(u.items.len()),
@@ -1280,7 +1264,7 @@ pub async fn run_generate_script_confirmed(
                             pages.len(),
                             series.style_prompt,
                             words_for(chunk.len()),
-                            series.glossary_json,
+                            "See continuity context",
                             characters_json,
                             prev_text,
                             narrated,
@@ -1442,9 +1426,6 @@ pub async fn run_generate_script_confirmed(
             .join(" "),
         segments: generated.into_iter().flat_map(|g| g.segments).collect(),
     };
-    if !combined.chapter_summary.is_empty() {
-        update_chapter_summary(pool, chapter_id, &combined.chapter_summary).await?;
-    }
     write_atomic(
         &chapter_dir.join("ai").join("script.json"),
         serde_json::to_string_pretty(&combined)?.as_bytes(),
@@ -1466,11 +1447,7 @@ pub async fn rewrite_script_segment(
         .check_api_budget(chapter_id, &settings.budgets)
         .await?;
     let profile = require_profile(&settings.task_profiles, "script")?;
-    let base_url = settings
-        .provider_base_urls
-        .get(&profile.provider)
-        .map(String::as_str);
-    let provider = HttpLlmProvider::from_keyring_with_base(profile.provider, base_url)?;
+    let provider = HttpLlmProvider::from_profile(&settings, &profile)?;
 
     let segments = list_script_segments(pool, chapter_id).await?;
     let target = segments
@@ -1585,11 +1562,7 @@ pub async fn generate_chapter_metadata(
         .check_api_budget(chapter_id, &settings.budgets)
         .await?;
     let profile = require_profile(&settings.task_profiles, "metadata")?;
-    let base_url = settings
-        .provider_base_urls
-        .get(&profile.provider)
-        .map(String::as_str);
-    let provider = HttpLlmProvider::from_keyring_with_base(profile.provider, base_url)?;
+    let provider = HttpLlmProvider::from_profile(&settings, &profile)?;
 
     let chapter = get_chapter_by_id(pool, chapter_id)
         .await?
@@ -1681,15 +1654,7 @@ pub async fn generate_chapter_metadata(
         .await
         .map_err(|e| anyhow!(e.to_string()))?;
 
-    let mut meta: ChapterMetadataSuggestion = serde_json::from_str(&out_str)?;
-    // Enforce YouTube title constraints: <= 100 chars and no '<' or '>'
-    meta.title = meta
-        .title
-        .replace(['<', '>'], "")
-        .chars()
-        .take(100)
-        .collect();
-    Ok(meta)
+    Ok(crate::youtube::fit_metadata(serde_json::from_str(&out_str)?))
 }
 
 /// Reuse the complete Vision pass so non-story cards are found anywhere in a chapter.
