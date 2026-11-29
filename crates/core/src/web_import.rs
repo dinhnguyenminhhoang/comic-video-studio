@@ -37,7 +37,7 @@ const IGNORED_URL_KEYWORDS: &[&str] = &[
     "button",
 ];
 
-fn build_http_client() -> Result<Client> {
+pub(crate) fn build_http_client() -> Result<Client> {
     Ok(Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(45))
@@ -74,7 +74,7 @@ fn looks_like_non_comic_asset(url: &str) -> bool {
 }
 
 /// Extracts an HTML attribute value (case-insensitive) from a raw `<img ...>` tag string.
-fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
+pub(crate) fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
     let lower = tag.to_ascii_lowercase();
     let needle = format!("{attr_name}=");
     let mut search_from = 0usize;
@@ -175,6 +175,40 @@ pub fn extract_image_urls_from_html(
     }
 
     urls
+}
+
+pub(crate) struct FetchedPage {
+    pub status: u16,
+    /// Address after redirects.
+    pub url: Url,
+    pub html: String,
+}
+
+/// Fetches a web page, rejecting anti-bot challenges. Other HTTP statuses are left to the caller.
+pub(crate) async fn fetch_page(client: &Client, url: &Url) -> Result<FetchedPage> {
+    let resp = client
+        .get(url.clone())
+        .header(USER_AGENT, BROWSER_UA)
+        .header(ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")
+        .send()
+        .await
+        .with_context(|| format!("Không kết nối được tới {url}"))?;
+    let status = resp.status().as_u16();
+    let final_url = resp.url().clone();
+    let html = resp
+        .text()
+        .await
+        .with_context(|| format!("Không đọc được nội dung {url}"))?;
+    if is_antibot_challenge_html(status, &html) {
+        return Err(anyhow!(
+            "Trang web đang bật bảo vệ chống bot / CAPTCHA (HTTP {status})."
+        ));
+    }
+    Ok(FetchedPage {
+        status,
+        url: final_url,
+        html,
+    })
 }
 
 /// Imports a chapter directly from:
@@ -305,6 +339,7 @@ pub async fn import_chapter_from_url(
 
     let mut imported_count = 0usize;
     let mut skipped_duplicates = 0usize;
+    let mut failed_downloads = 0usize;
     let min_dim = min_dimension.max(64);
 
     for img_url in &image_urls {
@@ -316,13 +351,19 @@ pub async fn import_chapter_from_url(
             .send()
             .await
         else {
+            failed_downloads += 1;
             continue;
         };
 
         if !resp.status().is_success() {
+            // A 4xx image is usually a dead decoration; 429 and 5xx can succeed later.
+            if resp.status().is_server_error() || resp.status().as_u16() == 429 {
+                failed_downloads += 1;
+            }
             continue;
         }
         let Ok(bytes) = resp.bytes().await else {
+            failed_downloads += 1;
             continue;
         };
         if bytes.len() < 1024 {
@@ -414,6 +455,7 @@ pub async fn import_chapter_from_url(
         chapter: updated_chapter,
         imported_count,
         skipped_duplicates,
+        failed_downloads,
         pages,
     })
 }

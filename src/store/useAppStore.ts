@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import type {
   AppSettings,
+  AutoRun,
   BootstrapInfo,
   Chapter,
   JobProgressEvent,
@@ -23,6 +24,7 @@ export type WorkspaceTab =
   | "script"
   | "timeline"
   | "publish"
+  | "automation"
   | "jobs"
   | "settings";
 
@@ -38,6 +40,8 @@ interface AppState {
   selectedChapterId: string | null;
   pages: PageItem[];
   jobs: JobRecord[];
+  autoRuns: AutoRun[];
+  setAutoRuns: (runs: AutoRun[]) => void;
   lastJobUpdate: JobUpdate | null;
   ttsDrafts: Record<string, TtsConfig>;
   setTtsDraft: (seriesId: string, config: TtsConfig) => void;
@@ -74,6 +78,8 @@ export const useAppStore = create<AppState>((set) => ({
   selectedChapterId: null,
   pages: [],
   jobs: [],
+  autoRuns: [],
+  setAutoRuns: (autoRuns) => set({ autoRuns }),
   lastJobUpdate: null,
   ttsDrafts: {},
   setTtsDraft: (seriesId, config) => set(state => ({ ttsDrafts: { ...state.ttsDrafts, [seriesId]: config } })),

@@ -4,9 +4,11 @@ import { buttonClass, defaultProjectSettings, inputClass } from "../lib/projectS
 import { useAppStore } from "../store/useAppStore";
 import { CharactersEditor } from "./CharactersEditor";
 import { TtsSettingsFields } from "./TtsSettingsFields";
+import { AutomationSettingsFields } from "./AutomationSettingsFields";
+import { TriggerSettings } from "./TriggerSettings";
 
 const tabs = [{ id: "context", label: "Ngữ cảnh" }, { id: "characters", label: "Nhân vật" },
-  { id: "style", label: "Phong cách AI" }, { id: "voice", label: "Giọng đọc" }] as const;
+  { id: "style", label: "Phong cách AI" }, { id: "voice", label: "Giọng đọc" }, { id: "automation", label: "Tự động" }] as const;
 
 export function ProjectSettingsView() {
   const { seriesList, selectedSeriesId, setSeriesList, setSelectedSeriesId, setActiveTab } = useAppStore();
@@ -94,6 +96,7 @@ export function ProjectSettingsView() {
             <label className="block space-y-1 text-xs text-zinc-400">Ghi chú phong cách (style_prompt)<textarea className={inputClass} rows={4} value={draft.style_prompt} onChange={e => update({ style_prompt: e.target.value })} placeholder="Quy tắc riêng về giọng văn, thái độ, nhịp kể…" /></label>
             <label className="block space-y-1 text-xs text-zinc-400">Vài câu mẫu bạn thích<textarea className={inputClass} rows={4} value={settings.sample_lines} onChange={e => updateSettings({ sample_lines: e.target.value })} /></label>
           </>}
+          {tab === "automation" && <AutomationSettingsFields value={settings.automation} onChange={automation => updateSettings({ automation })} />}
           {tab === "voice" && <>
             <TtsSettingsFields value={settings.tts} onChange={tts => updateSettings({ tts })} />
             <div className="space-y-2 border-t border-zinc-800 pt-4">
@@ -108,6 +111,9 @@ export function ProjectSettingsView() {
           </>}
         </fieldset>}
       </section>
+      {tab === "automation" && <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
+        <TriggerSettings key={draft.id} seriesId={draft.id} />
+      </section>}
       <div className="flex justify-end gap-3">
         <button className={buttonClass} disabled={saving || !draft.name.trim()} onClick={() => save()}>{saving ? "Đang lưu…" : "Lưu cài đặt dự án"}</button>
         <button className="rounded-md border border-zinc-700 px-3 py-2 text-sm disabled:opacity-40" disabled={saving || !draft.name.trim()} onClick={() => save(true)}>Lưu & nhập chương →</button>

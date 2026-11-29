@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod automation;
 pub mod db;
 pub mod gdrive;
 pub mod image_ops;
@@ -12,6 +13,7 @@ pub mod secrets;
 pub mod settings;
 pub mod story;
 pub mod timeline;
+pub mod trigger;
 pub mod tts;
 pub mod web_import;
 pub mod worker;

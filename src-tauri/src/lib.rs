@@ -1,4 +1,5 @@
 use pipeline_core::Workspace;
+use pipeline_core::automation::{Automation, list_runs as core_list_auto_runs};
 use pipeline_core::ai::pipeline::{
     RunMode, filter_non_story_panels_chapter,
     generate_chapter_metadata as core_generate_chapter_metadata,
@@ -42,6 +43,7 @@ use pipeline_core::models::{
     ProviderCheckResult, ProviderId, ReadingDirection, RenderResult, ScenePanelSummary,
     ScriptSegmentRecord, Series, TextRegionRecord, TimelineDocument, TtsConfig,
 };
+use pipeline_core::models::{AutoRun, SeriesTrigger, SeriesTriggerConfig, TriggerCheckResult};
 use pipeline_core::render::{
     detect_ffmpeg_capabilities, render_chapter_video as core_render_video,
 };
@@ -63,8 +65,8 @@ use pipeline_core::workspace::sha256_hex;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::State;
 use tauri::ipc::Channel;
+use tauri::{Manager, State};
 use tokio::sync::OnceCell;
 
 #[derive(Clone)]
@@ -72,6 +74,7 @@ pub struct AppContext {
     pub workspace: Workspace,
     pub pool: SqlitePool,
     pub job_engine: JobEngine,
+    pub automation: Automation,
     pub recovered_jobs: u64,
     pub cleaned_tmp_files: usize,
 }
@@ -104,10 +107,18 @@ impl AppState {
                 let limits = ResourceLimits::with_api_concurrency(settings.api_concurrency);
                 let job_engine = JobEngine::new(pool.clone(), limits);
 
+                let automation = Automation::new(pool.clone(), ws.clone(), job_engine.clone());
+                // Started here so that they run exactly once, after the database is ready.
+                let queue = automation.clone();
+                tauri::async_runtime::spawn(async move { queue.run_queue_forever().await });
+                let scheduler = automation.clone();
+                tauri::async_runtime::spawn(async move { scheduler.run_scheduler_forever().await });
+
                 Ok(Arc::new(AppContext {
                     workspace: ws,
                     pool,
                     job_engine,
+                    automation,
                     recovered_jobs,
                     cleaned_tmp_files,
                 }))
@@ -1086,6 +1097,72 @@ async fn upload_chapter_to_google_drive(
     .map_err(|e| e.to_string())
 }
 
+// --- Automation: scheduled chapter checks and end-to-end production ---
+
+#[tauri::command]
+async fn get_series_trigger(
+    state: State<'_, AppState>,
+    series_id: String,
+) -> Result<Option<SeriesTrigger>, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::trigger::get_trigger(&ctx.pool, &series_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_series_trigger(
+    state: State<'_, AppState>,
+    config: SeriesTriggerConfig,
+) -> Result<SeriesTrigger, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::trigger::save_trigger(&ctx.pool, &config)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_series_trigger(
+    state: State<'_, AppState>,
+    series_id: String,
+) -> Result<TriggerCheckResult, String> {
+    let ctx = state.get_or_init().await?;
+    ctx.automation
+        .check_series(&series_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn start_auto_run(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    confirm_overwrite: bool,
+) -> Result<AutoRun, String> {
+    let ctx = state.get_or_init().await?;
+    ctx.automation
+        .start_run(&chapter_id, confirm_overwrite)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_auto_runs(state: State<'_, AppState>) -> Result<Vec<AutoRun>, String> {
+    let ctx = state.get_or_init().await?;
+    core_list_auto_runs(&ctx.pool, 100)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cancel_auto_run(state: State<'_, AppState>, run_id: String) -> Result<bool, String> {
+    let ctx = state.get_or_init().await?;
+    ctx.automation
+        .cancel_run(&run_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // --- Jobs ---
 
 #[tauri::command]
@@ -1155,6 +1232,16 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
+        .setup(|app| {
+            // Scheduled checks must start even if no screen asks for data.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = handle.state::<AppState>().get_or_init().await {
+                    tracing::error!("Could not initialize the application core: {error}");
+                }
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_info,
             get_settings,
@@ -1224,6 +1311,12 @@ pub fn run() {
             cancel_job,
             retry_job,
             subscribe_jobs,
+            get_series_trigger,
+            save_series_trigger,
+            check_series_trigger,
+            start_auto_run,
+            list_auto_runs,
+            cancel_auto_run,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

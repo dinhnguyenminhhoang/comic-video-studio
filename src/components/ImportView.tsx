@@ -19,6 +19,7 @@ import {
 } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
 import { ImagePreview } from "./ImagePreview";
+import { QuickProduceButton } from "./QuickProduce";
 
 export function ImportView() {
   const {
@@ -97,6 +98,8 @@ export function ImportView() {
       .then(setPages)
       .catch((err) => setStatusMsg(`Lỗi tải danh sách trang: ${String(err)}`));
   }, [selectedChapterId, setPages]);
+
+  const selectedChapter = chapters.find((c) => c.id === selectedChapterId);
 
   const handleCreateSeries = async () => {
     if (!newSeriesName.trim()) return;
@@ -450,6 +453,15 @@ export function ImportView() {
             </select>
           )}
         </div>
+
+        {selectedChapter && (
+          <div className="mt-3 rounded-lg border border-indigo-500/30 bg-indigo-500/5 p-3">
+            <QuickProduceButton key={selectedChapter.id} chapter={selectedChapter} />
+            <p className="mt-2 text-xs text-zinc-500">
+              Chạy mọi bước còn thiếu đến video 1080p theo cài đặt đã lưu của bộ truyện, không dừng ở các điểm duyệt.
+            </p>
+          </div>
+        )}
 
         {pages.length === 0 ? (
           <p className="mt-4 text-xs text-zinc-500">

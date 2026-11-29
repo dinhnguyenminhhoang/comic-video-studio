@@ -62,9 +62,32 @@ Cache local mới có chính sách `strict-v1` và xác nhận engine/giọng t�
 
 Khi chỉnh cao độ sau chuẩn hóa loudness, app đưa âm thanh về 48 kHz ngay sau `loudnorm` rồi mới dùng `asetrate`: `loudnorm` có thể nâng nội bộ lên 192 kHz, nên bỏ bước này sẽ khiến audio chậm/trầm khoảng 4 lần. Cache VieNeu trước bản sửa và cache API có chỉnh cao độ trước bản sửa được tách phiên bản để tránh dùng lại audio sai. Bài test FFmpeg kiểm tra cả thời lượng lẫn tần số thật; bài test VieNeu offline dùng đoạn khoảng 50 tiếng có nhãn hồi hộp và kiểm tra giới hạn thời lượng.
 
+## Tạo toàn bộ video và tự động lấy chương mới
+
+**Cài đặt dự án → Tự động** lưu lựa chọn dựng video của bộ truyện: tách khung, xóa chữ, OCR local hay AI Vision, thời lượng mục tiêu, chuyển động khung, phụ đề, nhạc nền, logo và đẩy Google Drive. Giọng đọc, chế độ audio và phong cách lấy từ các mục còn lại. Phải nhấn **Lưu cài đặt dự án**; thay đổi chưa lưu không được dùng.
+
+**Tạo toàn bộ video** (màn Nhập chương hoặc **Tự động hóa**) xếp chương vào hàng đợi và chạy các bước còn thiếu đến bản 1080p, không dừng ở các điểm duyệt. Hàng đợi chạy một chương mỗi lần, được lưu trong SQLite và tiếp tục sau khi mở lại app. Dừng vì lỗi thì dùng **Chạy tiếp**.
+
+Phần đã có được giữ nguyên:
+
+- Trang đã có khung, vùng chữ hoặc ảnh đã xóa chữ không bị làm lại. Khi chương đã chạy AI Hiểu ảnh hoặc đã có kịch bản thì không tách khung/OCR lại.
+- Hiểu ảnh, Dịch và Kịch bản chỉ yêu cầu phần còn thiếu. Kịch bản kể chuyện đã đủ mọi khung được giữ.
+- Nếu đổi chế độ audio hoặc phần giữ/bỏ làm kịch bản cũ không còn đúng, app hỏi xác nhận trước khi thay. Chương chạy tự động không bao giờ tự xác nhận.
+- Timeline còn khớp kịch bản và audio được giữ, kể cả chỉnh tay; cài đặt nhạc nền/logo/chuyển động mới chỉ áp dụng khi timeline được dựng lại.
+- Giọng đọc luôn theo cài đặt đã lưu của bộ truyện (không dùng cấu hình tạm ở Bước 8).
+
+**Tự động lấy chương mới** lưu riêng từng bộ truyện và chỉ chạy khi ứng dụng đang mở. Có hai cách tìm:
+
+- **Trang danh sách chương:** đọc link trong HTML. Mặc định chỉ nhận link cùng tên miền và chứa tên bộ truyện lấy từ link trang; nếu không khớp, nhập **Lọc link chương**.
+- **Mẫu link theo số:** thử lần lượt `{n}` = số kế tiếp, dừng khi trang trả 404, bị chuyển hướng hoặc chưa đủ số trang tối thiểu. Cần **Chỉ lấy chương sau số** (hoặc bộ truyện đã có chương).
+
+Khi bỏ trống **Chỉ lấy chương sau số**, app lấy các chương sau chương lớn nhất đã có (có thể tải dần rất nhiều chương nếu bạn mới có vài chương đầu; hãy nhập số để giới hạn). Nếu chưa có chương nào, cách đọc danh sách chỉ ghi nhận chương mới nhất ở lần đầu, không tải toàn bộ truyện. Chương tải thiếu ảnh bị xóa và thử lại lần sau; các chương sau chờ chương đó để giữ đúng thứ tự. Chương đã có sẵn trong app không bị tải lại. App không vượt chống bot/CAPTCHA và không đọc được trang dựng nội dung bằng JavaScript.
+
+Bật **Tải xong thì tạo video luôn** sẽ phát sinh chi phí API mà không hỏi lại; giới hạn ngân sách ở Cài đặt vẫn áp dụng cho các bước AI viết/đọc ảnh.
+
 ## Nâng cấp và kiểm thử
 
-Migration `0002_project_audio.sql` bổ sung cấu hình và metadata; `0003_dialogue_delivery_edits.sql` tách chỉnh sửa người nói/cảm xúc khỏi chỉnh sửa bản dịch, để câu chưa dịch vẫn được AI xử lý. Bộ truyện/chương cũ giữ chế độ Kể chuyện, phong cách, đoạn sửa tay và audio hiện tại. Prompt được nhúng vào binary, không phụ thuộc thư mục chạy của bản đóng gói.
+Migration `0002_project_audio.sql` bổ sung cấu hình và metadata; `0006_automation.sql` thêm cài đặt theo dõi chương mới và hàng đợi tạo video. `0003_dialogue_delivery_edits.sql` tách chỉnh sửa người nói/cảm xúc khỏi chỉnh sửa bản dịch, để câu chưa dịch vẫn được AI xử lý. Bộ truyện/chương cũ giữ chế độ Kể chuyện, phong cách, đoạn sửa tay và audio hiện tại. Prompt được nhúng vào binary, không phụ thuộc thư mục chạy của bản đóng gói.
 
 Kiểm tra: `pnpm.cmd build`, `cargo check --workspace`, `cargo test --workspace`, và `worker/.venv/Scripts/python.exe -m pytest worker/tests -q -p no:cacheprovider --basetemp=worker/.pytest_tmp/project-audio`.
 

@@ -357,6 +357,7 @@ pub struct ProjectSettings {
     pub sample_lines: String,
     pub tts: TtsConfig,
     pub pronunciations: Vec<Pronunciation>,
+    pub automation: AutomationSettings,
 }
 
 impl Default for ProjectSettings {
@@ -372,8 +373,138 @@ impl Default for ProjectSettings {
             sample_lines: String::new(),
             tts: TtsConfig::default(),
             pronunciations: Vec::new(),
+            automation: AutomationSettings::default(),
         }
     }
+}
+
+/// Saved choices that take a chapter from imported pages to a finished video in one go.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutomationSettings {
+    pub split_panels: bool,
+    /// Detect text and erase it from the pages before rendering.
+    pub clean_text: bool,
+    /// Read text with the local OCR; otherwise AI Vision reads it.
+    pub local_ocr: bool,
+    /// Narration length target.
+    pub target_minutes: f32,
+    pub motion: MotionPreset,
+    pub burn_subtitles: bool,
+    pub bgm_path: Option<String>,
+    pub bgm_volume: f32,
+    pub logo_path: Option<String>,
+    pub logo_position: LogoPosition,
+    pub logo_opacity: f32,
+    /// Upload the 1080p video when Google Drive auto upload is also enabled in Settings.
+    pub upload_drive: bool,
+}
+
+impl Default for AutomationSettings {
+    fn default() -> Self {
+        Self {
+            split_panels: true,
+            clean_text: true,
+            local_ocr: true,
+            target_minutes: 5.0,
+            motion: MotionPreset::Static,
+            burn_subtitles: true,
+            bgm_path: None,
+            bgm_volume: 0.12,
+            logo_path: None,
+            logo_position: LogoPosition::TopRight,
+            logo_opacity: 0.85,
+            upload_drive: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerMode {
+    /// Read the chapter links listed on the series page.
+    #[default]
+    List,
+    /// Try the next chapter numbers in a URL such as `https://site/truyen/chapter-{n}`.
+    Template,
+}
+
+impl TriggerMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Template => "template",
+        }
+    }
+    pub fn from_db(value: &str) -> Self {
+        if value == "template" {
+            Self::Template
+        } else {
+            Self::List
+        }
+    }
+}
+
+/// The user-editable part of a series' new-chapter trigger.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeriesTriggerConfig {
+    pub series_id: String,
+    pub enabled: bool,
+    pub mode: TriggerMode,
+    pub source_url: String,
+    /// List mode: a chapter link must contain this text. Empty means "same series slug".
+    pub link_filter: String,
+    /// Image URL filter passed to the chapter import.
+    pub image_filter: String,
+    pub min_dimension: u32,
+    /// A chapter with fewer pages is treated as not fully published.
+    pub min_pages: u32,
+    pub interval_minutes: u32,
+    pub max_per_check: u32,
+    /// Queue the video production as soon as a chapter is imported.
+    pub auto_produce: bool,
+    /// Only chapters numbered above this are new. Empty: decided on the first check.
+    pub last_chapter: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeriesTrigger {
+    #[serde(flatten)]
+    pub config: SeriesTriggerConfig,
+    /// Unix seconds.
+    pub last_checked_at: Option<i64>,
+    pub next_check_at: Option<i64>,
+    pub last_result: String,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TriggerCheckResult {
+    /// Chapter numbers downloaded by this check.
+    pub imported: Vec<String>,
+    pub message: String,
+    pub error: Option<String>,
+}
+
+/// One end-to-end production of a chapter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoRun {
+    pub id: String,
+    pub chapter_id: String,
+    pub chapter_number: String,
+    pub series_id: String,
+    pub series_name: String,
+    /// `quick` (button) or `trigger`.
+    pub source: String,
+    pub status: JobStatus,
+    pub step: String,
+    pub detail: String,
+    pub error: Option<String>,
+    pub warnings: Vec<String>,
+    pub video_path: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -629,6 +760,9 @@ pub struct ImportChapterResult {
     pub chapter: Chapter,
     pub imported_count: usize,
     pub skipped_duplicates: usize,
+    /// Images that could not be downloaded because of a network or server error.
+    #[serde(default)]
+    pub failed_downloads: usize,
     pub pages: Vec<Page>,
 }
 

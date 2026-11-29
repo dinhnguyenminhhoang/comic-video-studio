@@ -23,6 +23,22 @@ pub fn validate_tts(config: &TtsConfig) -> Result<()> {
     Ok(())
 }
 
+pub fn validate_automation(settings: &AutomationSettings) -> Result<()> {
+    ensure!(
+        settings.target_minutes.is_finite() && (1.0..=30.0).contains(&settings.target_minutes),
+        "Thời lượng mục tiêu phải từ 1 đến 30 phút."
+    );
+    ensure!(
+        settings.bgm_volume.is_finite() && (0.0..=1.0).contains(&settings.bgm_volume),
+        "Âm lượng nhạc nền phải từ 0 đến 1."
+    );
+    ensure!(
+        settings.logo_opacity.is_finite() && (0.1..=1.0).contains(&settings.logo_opacity),
+        "Độ rõ của logo phải từ 0.1 đến 1."
+    );
+    Ok(())
+}
+
 pub async fn save_project(
     pool: &SqlitePool,
     series_id: &str,
@@ -42,6 +58,7 @@ pub async fn save_project(
         "Mức cảm xúc phải từ 1 đến 5."
     );
     validate_tts(&settings.tts)?;
+    validate_automation(&settings.automation)?;
     let previous = db::get_series_by_id(pool, series_id)
         .await?
         .context("Không tìm thấy bộ truyện.")?;

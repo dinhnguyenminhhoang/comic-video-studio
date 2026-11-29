@@ -15,6 +15,64 @@ export interface ProjectSettings {
   sample_lines: string;
   tts: TtsConfig;
   pronunciations: Pronunciation[];
+  automation: AutomationSettings;
+}
+export interface AutomationSettings {
+  split_panels: boolean;
+  clean_text: boolean;
+  local_ocr: boolean;
+  target_minutes: number;
+  motion: MotionPreset;
+  burn_subtitles: boolean;
+  bgm_path: string | null;
+  bgm_volume: number;
+  logo_path: string | null;
+  logo_position: LogoPosition;
+  logo_opacity: number;
+  upload_drive: boolean;
+}
+export type TriggerMode = "list" | "template";
+export interface SeriesTriggerConfig {
+  series_id: string;
+  enabled: boolean;
+  mode: TriggerMode;
+  source_url: string;
+  link_filter: string;
+  image_filter: string;
+  min_dimension: number;
+  min_pages: number;
+  interval_minutes: number;
+  max_per_check: number;
+  auto_produce: boolean;
+  last_chapter: number | null;
+}
+export interface SeriesTrigger extends SeriesTriggerConfig {
+  last_checked_at: number | null;
+  next_check_at: number | null;
+  last_result: string;
+  last_error: string | null;
+}
+export interface TriggerCheckResult {
+  imported: string[];
+  message: string;
+  error: string | null;
+}
+export interface AutoRun {
+  id: string;
+  chapter_id: string;
+  chapter_number: string;
+  series_id: string;
+  series_name: string;
+  source: "quick" | "trigger";
+  status: JobStatus;
+  step: string;
+  detail: string;
+  error: string | null;
+  warnings: string[];
+  video_path: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
 }
 export interface CharacterProfile {
   vietnamese_name: string;
@@ -361,6 +419,7 @@ export interface ImportChapterResult {
   chapter: Chapter;
   imported_count: number;
   skipped_duplicates: number;
+  failed_downloads: number;
   pages: PageItem[];
 }
 
@@ -608,6 +667,16 @@ export const tauriApi = {
     preview540p: boolean;
     filePath?: string | null;
   }) => invoke<GoogleDriveUploadResult>("upload_chapter_to_google_drive", params),
+  getSeriesTrigger: (seriesId: string) =>
+    invoke<SeriesTrigger | null>("get_series_trigger", { seriesId }),
+  saveSeriesTrigger: (config: SeriesTriggerConfig) =>
+    invoke<SeriesTrigger>("save_series_trigger", { config }),
+  checkSeriesTrigger: (seriesId: string) =>
+    invoke<TriggerCheckResult>("check_series_trigger", { seriesId }),
+  startAutoRun: (chapterId: string, confirmOverwrite: boolean) =>
+    invoke<AutoRun>("start_auto_run", { chapterId, confirmOverwrite }),
+  listAutoRuns: () => invoke<AutoRun[]>("list_auto_runs"),
+  cancelAutoRun: (runId: string) => invoke<boolean>("cancel_auto_run", { runId }),
   listJobs: (chapterId?: string) =>
     invoke<JobRecord[]>("list_jobs", { chapterId: chapterId ?? null }),
   cancelJob: (jobId: string) => invoke<boolean>("cancel_job", { jobId }),

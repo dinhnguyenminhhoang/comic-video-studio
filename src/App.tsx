@@ -9,7 +9,9 @@ import {
   ScrollText,
   Settings,
   Upload,
+  Zap,
 } from "lucide-react";
+import { AutomationView } from "./components/AutomationView";
 import { CleanView } from "./components/CleanView";
 import { ImportView } from "./components/ImportView";
 import { JobsView } from "./components/JobsView";
@@ -55,6 +57,7 @@ const NAV_ITEMS: Array<{
     reviewGate: "Điểm duyệt 3",
   },
   { id: "publish", label: "Đăng YouTube", step: "Bước 10", icon: Upload },
+  { id: "automation", label: "Tự động hóa", step: "Nhanh", icon: Zap },
   { id: "jobs", label: "Hàng đợi Job", step: "Engine", icon: Activity },
   { id: "settings", label: "Cài đặt", step: "Hệ thống", icon: Settings },
 ];
@@ -67,6 +70,7 @@ export default function App() {
     setBootstrap,
     setJobs,
     setLastJobUpdate,
+    setAutoRuns,
   } = useAppStore();
   const [runtimeMode, setRuntimeMode] = useState<"tauri" | "browser">("browser");
   const [error, setError] = useState<string | null>(null);
@@ -89,6 +93,20 @@ export default function App() {
       .catch(() => {});
   }, [setBootstrap, setJobs, setLastJobUpdate]);
 
+  // Runs also start from the scheduler, so poll instead of waiting for a user action.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const refresh = () => {
+      tauriApi.listAutoRuns().then((runs) => {
+        // Skip unchanged results so that screens do not re-render every few seconds.
+        if (JSON.stringify(runs) !== JSON.stringify(useAppStore.getState().autoRuns)) setAutoRuns(runs);
+      }).catch(() => {});
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 3000);
+    return () => window.clearInterval(timer);
+  }, [setAutoRuns]);
+
   const currentItem =
     NAV_ITEMS.find((item) => item.id === activeTab) ?? NAV_ITEMS[0];
 
@@ -102,6 +120,7 @@ export default function App() {
     if (activeTab === "timeline") return <TimelineView />;
     if (activeTab === "settings") return <SettingsView />;
     if (activeTab === "jobs") return <JobsView />;
+    if (activeTab === "automation") return <AutomationView />;
 
     return (
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-6 text-sm text-zinc-300">

@@ -273,6 +273,7 @@ pub async fn import_chapter(
         chapter: updated_chapter,
         imported_count,
         skipped_duplicates,
+        failed_downloads: 0,
         pages,
     })
 }

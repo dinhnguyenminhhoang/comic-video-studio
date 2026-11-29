@@ -1,0 +1,665 @@
+//! End-to-end production of a chapter from the saved project settings, and its persistent queue.
+use crate::Workspace;
+use crate::ai::pipeline::{
+    RunMode, run_generate_script_confirmed, run_translate_chapter, run_vision_scene_chapter,
+};
+use crate::db::{self, SqlitePool};
+use crate::gdrive::{get_google_drive_status, upload_chapter_render_to_drive};
+use crate::image_ops::{
+    detect_page_text_ocr, inpaint_page_clean, page_artifact_paths, resolve_worker_python,
+    split_page_panels,
+};
+use crate::job::JobEngine;
+use crate::models::*;
+use crate::render::{detect_ffmpeg_capabilities, render_chapter_video};
+use crate::secrets::{get_provider_api_key, redact_secrets};
+use crate::settings::load_settings;
+use crate::timeline::{
+    build_chapter_timeline, load_chapter_timeline, save_chapter_timeline, validate_timeline_sources,
+};
+use crate::tts::synthesize_segment_tts;
+use anyhow::{Context, Result, anyhow, ensure};
+use sqlx::Row;
+use sqlx::sqlite::{SqliteConnection, SqliteRow};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+pub const SOURCE_QUICK: &str = "quick";
+pub const SOURCE_TRIGGER: &str = "trigger";
+
+const IDLE_WAIT: Duration = Duration::from_secs(5);
+const SCHEDULER_TICK: Duration = Duration::from_secs(30);
+const CANCEL_SWEEP: Duration = Duration::from_millis(250);
+const INPAINT_TILE: u32 = 1024;
+
+const SELECT_RUNS: &str = "SELECT r.id, r.chapter_id, r.source, r.status, r.step, r.detail, r.error, r.warnings_json, r.video_path, r.created_at, r.started_at, r.finished_at, c.number AS chapter_number, s.id AS series_id, s.name AS series_name FROM auto_runs r JOIN chapters c ON c.id = r.chapter_id JOIN series s ON s.id = c.series_id";
+
+fn run_from_row(row: &SqliteRow) -> AutoRun {
+    AutoRun {
+        id: row.get("id"),
+        chapter_id: row.get("chapter_id"),
+        chapter_number: row.get("chapter_number"),
+        series_id: row.get("series_id"),
+        series_name: row.get("series_name"),
+        source: row.get("source"),
+        status: JobStatus::from_db(&row.get::<String, _>("status")),
+        step: row.get("step"),
+        detail: row.get("detail"),
+        error: row.get("error"),
+        warnings: serde_json::from_str(&row.get::<String, _>("warnings_json")).unwrap_or_default(),
+        video_path: row.get("video_path"),
+        created_at: row.get("created_at"),
+        started_at: row.get("started_at"),
+        finished_at: row.get("finished_at"),
+    }
+}
+
+/// Newest first.
+pub async fn list_runs(pool: &SqlitePool, limit: u32) -> Result<Vec<AutoRun>> {
+    let rows = sqlx::query(&format!("{SELECT_RUNS} ORDER BY r.rowid DESC LIMIT ?"))
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.iter().map(run_from_row).collect())
+}
+
+/// Adds a chapter to the production queue. A chapter that is already queued or running keeps
+/// its single run; confirming an overwrite is applied to it while it is still queued.
+pub async fn enqueue_run(
+    pool: &SqlitePool,
+    chapter_id: &str,
+    source: &str,
+    confirm_overwrite: bool,
+) -> Result<AutoRun> {
+    db::get_chapter_by_id(pool, chapter_id)
+        .await?
+        .context("Không tìm thấy chương.")?;
+    insert_run(
+        &mut *pool.acquire().await?,
+        chapter_id,
+        source,
+        confirm_overwrite,
+    )
+    .await?;
+    if confirm_overwrite {
+        sqlx::query(
+            "UPDATE auto_runs SET confirm_overwrite = 1 WHERE chapter_id = ? AND status = 'queued'",
+        )
+        .bind(chapter_id)
+        .execute(pool)
+        .await?;
+    }
+    // Newest rather than "active": the queue may already have finished it.
+    let row = sqlx::query(&format!(
+        "{SELECT_RUNS} WHERE r.chapter_id = ? ORDER BY r.rowid DESC LIMIT 1"
+    ))
+    .bind(chapter_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(run_from_row(&row))
+}
+
+/// Does nothing when the chapter already has a queued or running run.
+pub(crate) async fn insert_run(
+    conn: &mut SqliteConnection,
+    chapter_id: &str,
+    source: &str,
+    confirm_overwrite: bool,
+) -> Result<()> {
+    sqlx::query("INSERT OR IGNORE INTO auto_runs (id, chapter_id, source, confirm_overwrite) VALUES (?, ?, ?, ?)")
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(chapter_id)
+        .bind(source)
+        .bind(confirm_overwrite)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Puts runs interrupted by closing the app back in the queue; finished steps are not redone.
+pub async fn recover_interrupted_runs(pool: &SqlitePool) -> Result<u64> {
+    let result = sqlx::query(
+        "UPDATE auto_runs SET status = 'queued', started_at = NULL WHERE status = 'running'",
+    )
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Records where a run is, and stops it between two units of work once cancelled.
+struct Progress<'a> {
+    pool: &'a SqlitePool,
+    run_id: &'a str,
+    cancel: &'a CancellationToken,
+    warnings: Vec<String>,
+}
+
+impl Progress<'_> {
+    async fn step(&self, step: &str, detail: impl AsRef<str>) -> Result<()> {
+        ensure!(!self.cancel.is_cancelled(), "Đã hủy.");
+        sqlx::query("UPDATE auto_runs SET step = ?, detail = ? WHERE id = ?")
+            .bind(step)
+            .bind(detail.as_ref())
+            .bind(self.run_id)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn warn(&mut self, message: impl Into<String>) -> Result<()> {
+        self.warnings.push(redact_secrets(&message.into()));
+        sqlx::query("UPDATE auto_runs SET warnings_json = ? WHERE id = ?")
+            .bind(serde_json::to_string(&self.warnings)?)
+            .bind(self.run_id)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Whether an earlier job of this step finished, even if its result was later marked stale.
+async fn step_was_done(
+    pool: &SqlitePool,
+    chapter_id: &str,
+    step: PipelineStep,
+    item_key: Option<&str>,
+) -> Result<bool> {
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE chapter_id = ? AND step = ? AND (? IS NULL OR item_key = ?) AND status IN ('succeeded', 'stale')")
+        .bind(chapter_id)
+        .bind(step.as_str())
+        .bind(item_key)
+        .bind(item_key)
+        .fetch_one(pool)
+        .await?;
+    Ok(count > 0)
+}
+
+async fn load_chapter_and_series(pool: &SqlitePool, chapter_id: &str) -> Result<(Chapter, Series)> {
+    let chapter = db::get_chapter_by_id(pool, chapter_id)
+        .await?
+        .context("Không tìm thấy chương.")?;
+    let series = db::get_series_by_id(pool, &chapter.series_id)
+        .await?
+        .context("Không tìm thấy bộ truyện.")?;
+    Ok((chapter, series))
+}
+
+/// Fails before any paid request when a later step could not possibly run.
+async fn preflight(pool: &SqlitePool, chapter: &Chapter, series: &Series) -> Result<()> {
+    ensure!(chapter.page_count > 0, "Chương chưa có trang ảnh nào.");
+    ensure!(
+        !crate::trigger::is_downloading(pool, chapter).await?,
+        "Chương chưa tải xong từ lịch theo dõi. Chờ tải xong hoặc bấm “Lưu & kiểm tra ngay” rồi chạy lại."
+    );
+    let project = &series.project_settings;
+    crate::project::validate_automation(&project.automation)?;
+    crate::project::validate_tts(&project.tts)?;
+
+    let settings = load_settings(pool).await?;
+    let narration = chapter.audio_mode.unwrap_or(series.audio_mode) == AudioMode::Narration;
+    let mut tasks = vec!["vision_scene", "translate"];
+    if narration {
+        tasks.push("script");
+    }
+    for task in tasks {
+        let profile = settings
+            .task_profiles
+            .get(task)
+            .filter(|p| !p.model.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow!("Chưa chọn model cho tác vụ '{task}'. Vào Cài đặt để chọn model.")
+            })?;
+        ensure!(
+            get_provider_api_key(profile.provider)?.is_some(),
+            "Chưa cấu hình API key cho tác vụ '{task}'."
+        );
+    }
+    ensure!(
+        detect_ffmpeg_capabilities().await.ffmpeg_path.is_some(),
+        "Không tìm thấy FFmpeg. Cài FFmpeg trước khi chạy tự động."
+    );
+    let automation = &project.automation;
+    if automation.split_panels || automation.clean_text || project.tts.backend == TtsBackend::Local
+    {
+        resolve_worker_python()?;
+    }
+    Ok(())
+}
+
+/// Steps 2–4. Pages that already have panels, text or a cleaned image are left as they are,
+/// so manual corrections survive and a resumed run does not repeat work.
+async fn prepare_pages(
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter: &Chapter,
+    series: &Series,
+    progress: &Progress<'_>,
+) -> Result<()> {
+    let pool = progress.pool;
+    let automation = &series.project_settings.automation;
+    let pages = db::list_pages(pool, &chapter.id, ws.root()).await?;
+    let total = pages.len();
+    // Changing panels or text after AI Vision would invalidate results that were already paid for.
+    let analysed = step_was_done(pool, &chapter.id, PipelineStep::VisionScene, None).await?
+        || !db::list_script_segments(pool, &chapter.id)
+            .await?
+            .is_empty();
+
+    if automation.split_panels && !analysed {
+        for (n, page) in pages.iter().enumerate() {
+            progress
+                .step("panel_split", format!("Trang {}/{total}", n + 1))
+                .await?;
+            if db::list_panels(pool, &page.id).await?.is_empty()
+                && !step_was_done(pool, &chapter.id, PipelineStep::PanelSplit, Some(&page.id))
+                    .await?
+            {
+                split_page_panels(pool, ws, engine, &page.id, series.reading_dir).await?;
+            }
+        }
+    }
+    if !automation.clean_text {
+        return Ok(());
+    }
+    if !analysed {
+        let lang = if automation.local_ocr {
+            series.source_lang.as_str()
+        } else {
+            "skip"
+        };
+        for (n, page) in pages.iter().enumerate() {
+            progress
+                .step("ocr", format!("Trang {}/{total}", n + 1))
+                .await?;
+            if db::list_text_regions(pool, &page.id).await?.is_empty()
+                && !step_was_done(
+                    pool,
+                    &chapter.id,
+                    PipelineStep::TextDetectOcr,
+                    Some(&page.id),
+                )
+                .await?
+            {
+                detect_page_text_ocr(pool, ws, engine, &page.id, lang).await?;
+            }
+        }
+    }
+    for (n, page) in pages.iter().enumerate() {
+        progress
+            .step("inpaint", format!("Trang {}/{total}", n + 1))
+            .await?;
+        let paths = page_artifact_paths(ws, page);
+        if !paths.clean_path.exists()
+            && (paths.auto_mask_path.exists() || paths.user_mask_path.exists())
+        {
+            inpaint_page_clean(pool, ws, engine, &page.id, false, INPAINT_TILE).await?;
+        }
+    }
+    Ok(())
+}
+
+/// A narration script is complete when it is current and narrates every kept visual.
+async fn narration_is_complete(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+) -> Result<bool> {
+    let (chapter, series) = load_chapter_and_series(pool, chapter_id).await?;
+    let mode = chapter.audio_mode.unwrap_or(series.audio_mode);
+    if mode != AudioMode::Narration
+        || chapter.script_audio_mode != mode
+        || chapter.story_revision != chapter.script_story_revision
+    {
+        return Ok(false);
+    }
+    let segments = db::list_script_segments(pool, chapter_id).await?;
+    if segments.is_empty() {
+        return Ok(false);
+    }
+    let narrated: HashSet<&str> = segments
+        .iter()
+        .flat_map(|s| s.panel_ids.iter().map(String::as_str))
+        .collect();
+    let story = crate::story::load_story_material(pool, ws, chapter_id).await?;
+    Ok(story.pages.iter().all(|page| {
+        let mut panels = story
+            .panels
+            .iter()
+            .filter(|p| p.page_id == page.id)
+            .peekable();
+        if panels.peek().is_none() {
+            narrated.contains(page.id.as_str())
+        } else {
+            panels.all(|p| narrated.contains(p.id.as_str()))
+        }
+    }))
+}
+
+/// Keeps a timeline that still matches the script and audio (it may hold manual edits);
+/// otherwise builds one and applies the saved render settings.
+async fn prepare_timeline(
+    ws: &Workspace,
+    chapter_id: &str,
+    automation: &AutomationSettings,
+    progress: &mut Progress<'_>,
+) -> Result<()> {
+    let pool = progress.pool;
+    if let Ok(Some(existing)) = load_chapter_timeline(pool, ws, chapter_id).await
+        && validate_timeline_sources(pool, ws, &existing).await.is_ok()
+    {
+        return progress
+            .warn("Giữ timeline đã có. Muốn áp cài đặt dựng video mới, bấm “Đồng bộ Timeline” ở Bước 9 rồi chỉnh tại đó.")
+            .await;
+    }
+    let mut timeline = build_chapter_timeline(pool, ws, chapter_id).await?;
+    for segment in &mut timeline.segments {
+        segment.motion = automation.motion;
+        for clip in &mut segment.clips {
+            clip.motion = automation.motion;
+        }
+    }
+    for (path, target, label) in [
+        (&automation.bgm_path, &mut timeline.bgm_path, "nhạc nền"),
+        (&automation.logo_path, &mut timeline.logo_path, "logo"),
+    ] {
+        let Some(path) = path.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        if Path::new(path).exists() {
+            *target = Some(path.to_string());
+        } else {
+            progress
+                .warn(format!(
+                    "Không tìm thấy file {label} “{path}”, video được dựng không có {label}."
+                ))
+                .await?;
+        }
+    }
+    timeline.bgm_volume = automation.bgm_volume;
+    timeline.burn_subtitles = automation.burn_subtitles;
+    timeline.logo_position = automation.logo_position;
+    timeline.logo_opacity = automation.logo_opacity;
+    save_chapter_timeline(pool, ws, &timeline).await?;
+    Ok(())
+}
+
+/// Runs every remaining step of a chapter and returns the 1080p video path.
+async fn produce_chapter(
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    confirm_overwrite: bool,
+    progress: &mut Progress<'_>,
+) -> Result<String> {
+    let pool = progress.pool;
+    progress.step("preflight", "Kiểm tra cấu hình").await?;
+    let (chapter, series) = load_chapter_and_series(pool, chapter_id).await?;
+    preflight(pool, &chapter, &series).await?;
+    let project = &series.project_settings;
+
+    prepare_pages(ws, engine, &chapter, &series, progress).await?;
+
+    progress.step("vision", "AI hiểu ảnh").await?;
+    run_vision_scene_chapter(pool, ws, engine, chapter_id, RunMode::MissingOnly).await?;
+
+    progress.step("translate", "Dịch thoại").await?;
+    run_translate_chapter(pool, ws, engine, chapter_id, RunMode::MissingOnly).await?;
+
+    progress.step("script", "Tạo kịch bản").await?;
+    if narration_is_complete(pool, ws, chapter_id).await? {
+        progress.warn("Giữ kịch bản đã có.").await?;
+    } else {
+        run_generate_script_confirmed(
+            pool,
+            ws,
+            engine,
+            chapter_id,
+            project.automation.target_minutes,
+            RunMode::MissingOnly,
+            confirm_overwrite,
+        )
+        .await?;
+    }
+
+    let segments = db::list_script_segments(pool, chapter_id).await?;
+    ensure!(
+        !segments.is_empty(),
+        "Chương chưa có đoạn kịch bản nào để tạo TTS."
+    );
+    for (n, segment) in segments.iter().enumerate() {
+        progress
+            .step("tts", format!("Đoạn {}/{}", n + 1, segments.len()))
+            .await?;
+        synthesize_segment_tts(pool, ws, engine, chapter_id, &segment.id, &project.tts).await?;
+    }
+
+    progress.step("timeline", "Dựng timeline").await?;
+    prepare_timeline(ws, chapter_id, &project.automation, progress).await?;
+
+    progress.step("render", "Render video 1080p").await?;
+    let video = render_chapter_video(pool, ws, engine, chapter_id, false)
+        .await?
+        .output_abs_path;
+    // The video exists from here on, even if the upload below is cancelled or fails.
+    sqlx::query("UPDATE auto_runs SET video_path = ? WHERE id = ?")
+        .bind(&video)
+        .bind(progress.run_id)
+        .execute(pool)
+        .await?;
+
+    if project.automation.upload_drive {
+        let drive = get_google_drive_status(pool, ws).await?;
+        if drive.enabled && drive.auto_upload_1080p && drive.configured {
+            progress.step("upload", "Đẩy lên Google Drive").await?;
+            if let Err(error) =
+                upload_chapter_render_to_drive(pool, ws, engine, chapter_id, false, Some(&video))
+                    .await
+            {
+                progress
+                    .warn(format!(
+                        "Video đã render nhưng đẩy Google Drive lỗi: {error}"
+                    ))
+                    .await?;
+            }
+        }
+    }
+
+    Ok(video)
+}
+
+/// Owns the production queue and the new-chapter schedule. Both only advance while the app runs.
+#[derive(Clone)]
+pub struct Automation {
+    pool: SqlitePool,
+    ws: Workspace,
+    engine: JobEngine,
+    wake: Arc<Notify>,
+    active: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// Two checks must never download the same chapter at once.
+    check_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Automation {
+    pub fn new(pool: SqlitePool, ws: Workspace, engine: JobEngine) -> Self {
+        Self {
+            pool,
+            ws,
+            engine,
+            wake: Arc::new(Notify::new()),
+            active: Arc::new(Mutex::new(HashMap::new())),
+            check_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Queues a chapter requested by the user.
+    pub async fn start_run(&self, chapter_id: &str, confirm_overwrite: bool) -> Result<AutoRun> {
+        let run = enqueue_run(&self.pool, chapter_id, SOURCE_QUICK, confirm_overwrite).await?;
+        self.wake.notify_one();
+        Ok(run)
+    }
+
+    /// Cancels a queued run immediately; a running one stops at its current unit of work.
+    pub async fn cancel_run(&self, run_id: &str) -> Result<bool> {
+        let queued = sqlx::query("UPDATE auto_runs SET status = 'cancelled', finished_at = datetime('now') WHERE id = ? AND status = 'queued'")
+            .bind(run_id)
+            .execute(&self.pool)
+            .await?;
+        if queued.rows_affected() > 0 {
+            return Ok(true);
+        }
+        match self.active.lock().unwrap().get(run_id) {
+            Some(token) => {
+                token.cancel();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Produces the oldest queued chapter. Returns `false` when the queue is empty.
+    pub async fn run_next(&self) -> Result<bool> {
+        let next: Option<(String, String, bool)> = sqlx::query_as(
+            "SELECT id, chapter_id, confirm_overwrite FROM auto_runs WHERE status = 'queued' ORDER BY rowid LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((run_id, chapter_id, confirm_overwrite)) = next else {
+            return Ok(false);
+        };
+        // Registered before claiming so that a cancel can never fall between the two.
+        let token = CancellationToken::new();
+        self.active
+            .lock()
+            .unwrap()
+            .insert(run_id.clone(), token.clone());
+        let result = self
+            .run_claimed(&run_id, &chapter_id, confirm_overwrite, &token)
+            .await;
+        self.active.lock().unwrap().remove(&run_id);
+        result?;
+        Ok(true)
+    }
+
+    async fn run_claimed(
+        &self,
+        run_id: &str,
+        chapter_id: &str,
+        confirm_overwrite: bool,
+        token: &CancellationToken,
+    ) -> Result<()> {
+        let claimed = sqlx::query("UPDATE auto_runs SET status = 'running', started_at = datetime('now'), finished_at = NULL, error = NULL, warnings_json = '[]' WHERE id = ? AND status = 'queued'")
+            .bind(run_id)
+            .execute(&self.pool)
+            .await?;
+        if claimed.rows_affected() == 0 {
+            return Ok(());
+        }
+        let mut progress = Progress {
+            pool: &self.pool,
+            run_id,
+            cancel: token,
+            warnings: Vec::new(),
+        };
+        let result = {
+            let work = produce_chapter(
+                &self.ws,
+                &self.engine,
+                chapter_id,
+                confirm_overwrite,
+                &mut progress,
+            );
+            tokio::pin!(work);
+            tokio::select! {
+                result = &mut work => result,
+                _ = token.cancelled() => loop {
+                    // Steps create jobs as they go, so keep cancelling until the work returns.
+                    self.cancel_chapter_jobs(chapter_id).await;
+                    tokio::select! {
+                        result = &mut work => break result,
+                        _ = tokio::time::sleep(CANCEL_SWEEP) => {}
+                    }
+                },
+            }
+        };
+        let (status, error) = match result {
+            Ok(_) => (JobStatus::Succeeded, None),
+            Err(_) if token.is_cancelled() => (JobStatus::Cancelled, None),
+            Err(error) => (
+                JobStatus::Failed,
+                Some(redact_secrets(&format!("{error:#}"))),
+            ),
+        };
+        sqlx::query("UPDATE auto_runs SET status = ?, error = ?, finished_at = datetime('now') WHERE id = ?")
+            .bind(status.as_str())
+            .bind(error)
+            .bind(run_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn cancel_chapter_jobs(&self, chapter_id: &str) {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM jobs WHERE chapter_id = ? AND status IN ('queued', 'running')",
+        )
+        .bind(chapter_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        for id in ids {
+            if let Err(error) = self.engine.cancel_job(&id).await {
+                tracing::warn!("Could not cancel job {id}: {error}");
+            }
+        }
+    }
+
+    /// Checks one series for new chapters, whether or not its schedule is enabled.
+    pub async fn check_series(&self, series_id: &str) -> Result<TriggerCheckResult> {
+        let _guard = self.check_lock.lock().await;
+        let result = crate::trigger::check_series(&self.pool, &self.ws, series_id).await;
+        // Chapters imported before a later failure are already queued.
+        self.wake.notify_one();
+        result
+    }
+
+    /// Checks every enabled series whose next check time has passed.
+    pub async fn check_due(&self) -> Result<()> {
+        for series_id in crate::trigger::due_series(&self.pool).await? {
+            if let Err(error) = self.check_series(&series_id).await {
+                tracing::warn!("New chapter check failed for series {series_id}: {error:#}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Works through the queue one chapter at a time, for the lifetime of the app.
+    pub async fn run_queue_forever(&self) {
+        if let Err(error) = recover_interrupted_runs(&self.pool).await {
+            tracing::warn!("Could not recover interrupted runs: {error}");
+        }
+        loop {
+            match self.run_next().await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => tracing::error!("Automation queue error: {error:#}"),
+            }
+            tokio::select! {
+                _ = self.wake.notified() => {}
+                _ = tokio::time::sleep(IDLE_WAIT) => {}
+            }
+        }
+    }
+
+    pub async fn run_scheduler_forever(&self) {
+        loop {
+            if let Err(error) = self.check_due().await {
+                tracing::warn!("Trigger scheduler error: {error:#}");
+            }
+            tokio::time::sleep(SCHEDULER_TICK).await;
+        }
+    }
+}
