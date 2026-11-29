@@ -137,6 +137,8 @@ export interface Chapter {
   summary: string;
   audio_mode: AudioMode | null;
   script_audio_mode: AudioMode;
+  story_revision: number;
+  script_story_revision: number;
   page_count: number;
   created_at: string;
   updated_at: string;
@@ -166,6 +168,15 @@ export interface PanelRecord {
   idx: number;
   bbox: PanelBbox;
   locked: boolean;
+}
+
+export interface VisualDecision {
+  visual_id: string;
+  page_id: string;
+  panel_id: string | null;
+  excluded: boolean;
+  manual: boolean;
+  reason: string;
 }
 
 export interface TextRegionRecord {
@@ -212,6 +223,9 @@ export interface ScriptSegmentRecord {
   edited: boolean;
   audio_file: string | null;
   duration_ms: number | null;
+  audio_engine: string | null;
+  audio_voice: string | null;
+  audio_config: TtsConfig | null;
   input_hash: string;
   speaker_id: string | null;
   emotion: string;
@@ -239,6 +253,8 @@ export interface ScenePanelSummary {
   characters: string[];
   emotion: string;
   dialogues: SceneDialogue[];
+  is_story: boolean;
+  skip_reason: string;
 }
 
 export interface ChapterMetadataSuggestion {
@@ -248,6 +264,14 @@ export interface ChapterMetadataSuggestion {
 }
 
 export type TtsBackend = "open_ai" | "gemini" | "custom" | "local";
+export interface LocalVoiceCatalog {
+  engine: "edge" | "vieneu";
+  installed: boolean;
+  version: string | null;
+  default_voice: string;
+  voices: Array<{ id: string; name: string; description: string; gender: string }>;
+  message: string | null;
+}
 export type MotionPreset =
   | "scroll_down"
   | "zoom_in"
@@ -386,6 +410,7 @@ export function toAssetUrl(absPath: string): string {
 }
 
 export const tauriApi = {
+  listLocalTtsVoices: (engine: "edge" | "vieneu") => invoke<LocalVoiceCatalog>("list_local_tts_voices", { engine }),
   getBootstrapInfo: () => invoke<BootstrapInfo>("get_bootstrap_info"),
   getSettings: () => invoke<AppSettings>("get_settings"),
   updateSettings: (settings: AppSettings) =>
@@ -454,6 +479,10 @@ export const tauriApi = {
     invoke<PanelRecord[]>("save_page_panels", { chapterId, pageId, panels }),
   filterNonStoryPanels: (chapterId: string) =>
     invoke<FilterPanelsResult>("filter_non_story_panels", { chapterId }),
+  listVisualDecisions: (chapterId: string) =>
+    invoke<VisualDecision[]>("list_visual_decisions", { chapterId }),
+  restoreVisual: (chapterId: string, visualId: string) =>
+    invoke<VisualDecision[]>("restore_visual", { chapterId, visualId }),
   listPageTextRegions: (pageId: string) =>
     invoke<TextRegionRecord[]>("list_page_text_regions", { pageId }),
   detectPageText: (pageId: string, lang: string) =>

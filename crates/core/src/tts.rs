@@ -1,6 +1,6 @@
 use crate::db::{
     SqlitePool, get_chapter_by_id, get_series_by_id, list_characters, list_script_segments,
-    slugify, update_script_segment_audio,
+    slugify, update_script_segment_audio_metadata,
 };
 use crate::image_ops::resolve_worker_python;
 use crate::job::{JobEngine, JobError, ResourceKind};
@@ -17,6 +17,7 @@ use crate::workspace::{Workspace, sha256_hex, write_atomic};
 use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
 use std::process::Stdio;
@@ -25,11 +26,103 @@ use tokio::process::Command;
 
 /// Deterministic cache hash for a segment's TTS audio (Plan Section 2 Step 8).
 pub fn tts_cache_key(text: &str, cfg: &TtsConfig) -> String {
+    if cfg.backend == TtsBackend::Local {
+        let mut canonical = cfg.clone();
+        canonical.voice = normalized_local_voice(&cfg.voice);
+        return sha256_hex(
+            json!({"version": 3, "policy": "strict-v1", "text": text.trim(), "config": canonical})
+                .to_string()
+                .as_bytes(),
+        );
+    }
     sha256_hex(
         serde_json::json!({"version": 2, "text": text.trim(), "config": cfg})
             .to_string()
             .as_bytes(),
     )
+}
+
+pub fn normalized_local_voice(voice: &str) -> String {
+    if let Some((engine, preset)) = voice.trim().split_once(':') {
+        if engine.eq_ignore_ascii_case("vieneu") {
+            return format!("vieneu:{}", preset.trim());
+        }
+    }
+    match voice.trim().to_lowercase().as_str() {
+        "" | "default" | "alloy" | "nam" | "namminh" | "vi-vn-namminhneural" => {
+            "vi-VN-NamMinhNeural".into()
+        }
+        "nu" | "hoaimy" | "nova" | "vi-vn-hoaimyneural" => "vi-VN-HoaiMyNeural".into(),
+        "vieneu" => "vieneu".into(),
+        _ => voice.trim().to_string(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct LocalVoiceIdentity {
+    engine: String,
+    voice: String,
+    engine_policy: String,
+}
+
+fn expected_local_identity(cfg: &TtsConfig) -> LocalVoiceIdentity {
+    let voice = normalized_local_voice(&cfg.voice);
+    LocalVoiceIdentity {
+        engine: if voice == "vieneu" || voice.starts_with("vieneu:") {
+            "vieneu_tts"
+        } else {
+            "edge_tts"
+        }
+        .into(),
+        voice,
+        engine_policy: "strict-v1".into(),
+    }
+}
+
+fn validate_local_identity(data: &serde_json::Value, cfg: &TtsConfig) -> Result<()> {
+    let identity: LocalVoiceIdentity = serde_json::from_value(data.clone()).map_err(|_| {
+        anyhow!("Worker TTS chưa trả thông tin xác nhận engine/giọng. Hãy cập nhật worker.")
+    })?;
+    let expected = expected_local_identity(cfg);
+    if identity != expected {
+        return Err(anyhow!(
+            "Worker trả engine/giọng khác lựa chọn: cần {} / {}, nhận {} / {}. Audio này không được lưu cache.",
+            expected.engine,
+            expected.voice,
+            identity.engine,
+            identity.voice
+        ));
+    }
+    Ok(())
+}
+
+fn local_cache_matches(path: &Path, cfg: &TtsConfig) -> bool {
+    std::fs::read(path.with_extension("json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|metadata| validate_local_identity(&metadata, cfg).is_ok())
+}
+
+pub async fn list_local_voice_catalog(engine: &str) -> Result<crate::models::LocalVoiceCatalog> {
+    anyhow::ensure!(
+        ["edge", "vieneu"].contains(&engine),
+        "Engine local không hợp lệ."
+    );
+    let python = resolve_worker_python()?;
+    let mut client = WorkerClient::spawn(&python, &["-m", "comic_worker"]).await?;
+    let result = client
+        .call(WorkerRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            method: "tts_list_voices".into(),
+            params: json!({"engine": engine}),
+        })
+        .await;
+    let _ = client.shutdown().await;
+    match result? {
+        WorkerEvent::Result { ok: true, data, .. } => Ok(serde_json::from_value(data)?),
+        WorkerEvent::Error { msg, .. } => Err(anyhow!("Không tải được kho giọng: {msg}")),
+        other => Err(anyhow!("Worker không trả danh sách giọng: {other:?}")),
+    }
 }
 
 /// Longest literal match, once only, at word boundaries. Subtitles keep the original text.
@@ -362,13 +455,13 @@ async fn synthesize_local_worker(text: &str, cfg: &TtsConfig, out_path: &Path) -
                 "speed": cfg.speed,
                 "pitch": cfg.pitch,
                 "volume": cfg.volume,
-                "allow_system_sapi": true,
+                "engine_policy": "strict-v1",
             }),
         })
         .await?;
     let _ = client.shutdown().await;
     match evt {
-        WorkerEvent::Result { ok: true, .. } => Ok(()),
+        WorkerEvent::Result { ok: true, data, .. } => validate_local_identity(&data, cfg),
         WorkerEvent::Error { msg, .. } => Err(anyhow!("Local TTS worker error: {msg}")),
         other => Err(anyhow!("Unexpected worker response: {other:?}")),
     }
@@ -504,6 +597,7 @@ pub async fn synthesize_segment_tts(
     segment_id: &str,
     cfg: &TtsConfig,
 ) -> Result<ScriptSegmentRecord> {
+    let requested_config = cfg.clone();
     let chapter = get_chapter_by_id(pool, chapter_id)
         .await?
         .ok_or_else(|| anyhow!("Chapter not found: {chapter_id}"))?;
@@ -517,6 +611,11 @@ pub async fn synthesize_segment_tts(
         .ok_or_else(|| anyhow!("Script segment not found: {segment_id}"))?;
 
     let mode = chapter.audio_mode.unwrap_or(series.audio_mode);
+    if chapter.story_revision != chapter.script_story_revision {
+        return Err(anyhow!(
+            "Phần nội dung giữ/bỏ đã thay đổi. Hãy tạo lại kịch bản trước khi tạo giọng đọc."
+        ));
+    }
     if mode != chapter.script_audio_mode {
         return Err(anyhow!(
             "Chế độ audio đã đổi. Hãy tạo lại kịch bản trước khi tạo TTS."
@@ -546,6 +645,9 @@ pub async fn synthesize_segment_tts(
             _ => "alloy",
         }
         .into();
+    }
+    if voice_cfg.backend == TtsBackend::Local {
+        voice_cfg.voice = normalized_local_voice(&voice_cfg.voice);
     }
     let cfg = delivery_config(
         &voice_cfg,
@@ -641,7 +743,9 @@ pub async fn synthesize_segment_tts(
                 let final_out = final_clone.clone();
                 let custom_base = custom_base_clone.clone();
                 async move {
-                    if !cached.exists() {
+                    if !cached.exists()
+                        || (cfg.backend == TtsBackend::Local && !local_cache_matches(&cached, &cfg))
+                    {
                         let raw_tmp = cached.with_extension("raw.wav");
                         match cfg.backend {
                             TtsBackend::OpenAi | TtsBackend::Custom => {
@@ -688,13 +792,34 @@ pub async fn synthesize_segment_tts(
                             TtsBackend::Local => {
                                 synthesize_local_worker(&text, &cfg, &raw_tmp)
                                     .await
-                                    .map_err(|e| JobError::Permanent(e.to_string()))?;
+                                    .map_err(|e| {
+                                        let message = e.to_string();
+                                        let lower = message.to_lowercase();
+                                        if lower.contains("timeout")
+                                            || lower.contains("timed out")
+                                            || lower.contains("connect")
+                                            || lower.contains("429")
+                                        {
+                                            JobError::Retryable {
+                                                message,
+                                                retry_after_secs: None,
+                                            }
+                                        } else {
+                                            JobError::Permanent(message)
+                                        }
+                                    })?;
                             }
                         }
 
                         postprocess_wav_with_ffmpeg(&raw_tmp, &cached, &cfg)
                             .await
                             .map_err(|e| JobError::Permanent(e.to_string()))?;
+                        if cfg.backend == TtsBackend::Local {
+                            let metadata = serde_json::to_vec(&expected_local_identity(&cfg))
+                                .map_err(|e| JobError::Permanent(e.to_string()))?;
+                            write_atomic(&cached.with_extension("json"), &metadata)
+                                .map_err(|e| JobError::Permanent(e.to_string()))?;
+                        }
                         let _ = std::fs::remove_file(&raw_tmp);
                     }
 
@@ -716,7 +841,21 @@ pub async fn synthesize_segment_tts(
         .unwrap_or(&final_wav)
         .to_string_lossy()
         .replace('\\', "/");
-    let updated = update_script_segment_audio(pool, &seg.id, &rel, duration_ms as i64).await?;
+    let audio_engine_name = if cfg.backend == TtsBackend::Local {
+        expected_local_identity(&cfg).engine
+    } else {
+        cfg.backend.as_str().into()
+    };
+    let updated = update_script_segment_audio_metadata(
+        pool,
+        &seg.id,
+        &rel,
+        duration_ms as i64,
+        Some(&audio_engine_name),
+        Some(&cfg.voice),
+        Some(&requested_config),
+    )
+    .await?;
     let _ = engine
         .mark_downstream_stale(chapter_id, PipelineStep::Tts)
         .await;
@@ -766,6 +905,87 @@ mod tests {
         assert_ne!(
             tts_cache_key("Xin chào", &c1),
             tts_cache_key("Tạm biệt", &c1)
+        );
+    }
+
+    #[test]
+    fn local_cache_separates_voices_and_does_not_reuse_legacy_fallback_audio() {
+        let male = TtsConfig::default();
+        let female = TtsConfig {
+            voice: "vi-VN-HoaiMyNeural".into(),
+            ..male.clone()
+        };
+        assert_ne!(
+            tts_cache_key("Cùng một câu", &male),
+            tts_cache_key("Cùng một câu", &female)
+        );
+        let alias = TtsConfig {
+            voice: "namminh".into(),
+            ..male.clone()
+        };
+        assert_eq!(
+            tts_cache_key("Cùng một câu", &male),
+            tts_cache_key("Cùng một câu", &alias)
+        );
+        let legacy = sha256_hex(
+            json!({"version":2,"text":"Cùng một câu","config":male})
+                .to_string()
+                .as_bytes(),
+        );
+        assert_ne!(tts_cache_key("Cùng một câu", &male), legacy);
+    }
+
+    #[test]
+    fn mismatched_worker_voice_engine_or_missing_policy_is_rejected() {
+        let cfg = TtsConfig::default();
+        assert!(validate_local_identity(&json!({"engine":"edge_tts","voice":"vi-VN-NamMinhNeural","engine_policy":"strict-v1"}), &cfg).is_ok());
+        for invalid in [
+            json!({"engine":"edge_tts","voice":"vi-VN-HoaiMyNeural","engine_policy":"strict-v1"}),
+            json!({"engine":"windows_sapi","voice":"vi-VN-NamMinhNeural","engine_policy":"strict-v1"}),
+            json!({"engine":"edge_tts","voice":"vi-VN-NamMinhNeural"}),
+            json!({"engine":"fallback_wav","voice":"vi-VN-NamMinhNeural","engine_policy":"strict-v1"}),
+        ] {
+            assert!(validate_local_identity(&invalid, &cfg).is_err());
+        }
+    }
+
+    #[test]
+    fn paid_provider_cache_contract_is_unchanged() {
+        let cfg = TtsConfig {
+            backend: TtsBackend::OpenAi,
+            voice: "alloy".into(),
+            ..Default::default()
+        };
+        let original = sha256_hex(
+            json!({"version":2,"text":"Hello","config":cfg})
+                .to_string()
+                .as_bytes(),
+        );
+        assert_eq!(tts_cache_key("Hello", &cfg), original);
+    }
+
+    #[test]
+    fn vieneu_presets_use_vieneu_engine_and_distinct_cache_entries() {
+        let first = TtsConfig {
+            voice: "vieneu:Trúc Ly".into(),
+            ..Default::default()
+        };
+        let second = TtsConfig {
+            voice: "vieneu:Quang Sơn".into(),
+            ..first.clone()
+        };
+        assert_eq!(expected_local_identity(&first).engine, "vieneu_tts");
+        assert_ne!(
+            tts_cache_key("Text", &first),
+            tts_cache_key("Text", &second)
+        );
+        assert!(validate_local_identity(&json!({"engine":"vieneu_tts","voice":"vieneu:Trúc Ly","engine_policy":"strict-v1"}), &first).is_ok());
+        assert!(
+            validate_local_identity(
+                &json!({"engine":"edge_tts","voice":"vieneu:Trúc Ly","engine_policy":"strict-v1"}),
+                &first
+            )
+            .is_err()
         );
     }
 }

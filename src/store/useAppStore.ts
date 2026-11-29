@@ -9,6 +9,7 @@ import type {
   PageItem,
   ProviderId,
   Series,
+  TtsConfig,
 } from "../lib/tauriApi";
 
 export type JobUpdate = Extract<JobProgressEvent, { event: "updated" }>["data"];
@@ -38,6 +39,9 @@ interface AppState {
   pages: PageItem[];
   jobs: JobRecord[];
   lastJobUpdate: JobUpdate | null;
+  ttsDrafts: Record<string, TtsConfig>;
+  setTtsDraft: (seriesId: string, config: TtsConfig) => void;
+  clearTtsDraft: (seriesId: string) => void;
 
   setLastJobUpdate: (update: JobUpdate) => void;
   setActiveTab: (tab: WorkspaceTab) => void;
@@ -71,6 +75,9 @@ export const useAppStore = create<AppState>((set) => ({
   pages: [],
   jobs: [],
   lastJobUpdate: null,
+  ttsDrafts: {},
+  setTtsDraft: (seriesId, config) => set(state => ({ ttsDrafts: { ...state.ttsDrafts, [seriesId]: config } })),
+  clearTtsDraft: (seriesId) => set(state => { const next = { ...state.ttsDrafts }; delete next[seriesId]; return { ttsDrafts: next }; }),
 
   setLastJobUpdate: (lastJobUpdate) => set({ lastJobUpdate }),
   setActiveTab: (activeTab) => set({ activeTab }),

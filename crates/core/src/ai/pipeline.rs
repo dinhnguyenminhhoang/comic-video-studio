@@ -58,7 +58,33 @@ fn classify_llm_error(err: anyhow::Error) -> JobError {
 
 #[derive(Debug, Deserialize, Serialize)]
 struct VisionBatchOutput {
-    panels: Vec<ScenePanelSummary>,
+    panels: Vec<AnalyzedScenePanel>,
+}
+
+/// Require an explicit keep/skip decision in new AI responses while allowing old scene files.
+#[derive(Debug, Deserialize, Serialize)]
+struct AnalyzedScenePanel {
+    panel_id: String,
+    scene_summary: String,
+    characters: Vec<String>,
+    emotion: String,
+    dialogues: Vec<crate::models::SceneDialogue>,
+    is_story: bool,
+    skip_reason: String,
+}
+
+impl From<AnalyzedScenePanel> for ScenePanelSummary {
+    fn from(p: AnalyzedScenePanel) -> Self {
+        Self {
+            panel_id: p.panel_id,
+            scene_summary: p.scene_summary,
+            characters: p.characters,
+            emotion: p.emotion,
+            dialogues: p.dialogues,
+            is_story: p.is_story,
+            skip_reason: p.skip_reason,
+        }
+    }
 }
 
 type TranslateItem = crate::models::DialogueTranslation;
@@ -392,6 +418,8 @@ pub async fn run_vision_scene_chapter(
                     "properties": {
                         "panel_id": { "type": "string" },
                         "scene_summary": { "type": "string" },
+                        "is_story": { "type": "boolean" },
+                        "skip_reason": { "type": "string" },
                         "characters": { "type": "array", "items": { "type": "string" } },
                         "emotion": { "type": "string" },
                         "dialogues": {
@@ -410,7 +438,7 @@ pub async fn run_vision_scene_chapter(
                             }
                         }
                     },
-                    "required": ["panel_id", "scene_summary", "characters", "emotion", "dialogues"]
+                    "required": ["panel_id", "scene_summary", "is_story", "skip_reason", "characters", "emotion", "dialogues"]
                 }
             }
         },
@@ -508,7 +536,7 @@ pub async fn run_vision_scene_chapter(
                     |chunk, output| {
                         chunk
                             .iter()
-                            .filter(|i| !output.panels.iter().any(|p| p.panel_id == i.panel_id && p.dialogues.iter().all(|d|
+                            .filter(|i| !output.panels.iter().any(|p| p.panel_id == i.panel_id && (p.is_story || !p.skip_reason.trim().is_empty()) && p.dialogues.iter().all(|d|
                                 (!d.emotion.trim().is_empty() || !p.emotion.trim().is_empty()) && ["dialogue", "narration", "sfx"].contains(&d.text_kind.as_str())
                             )))
                             .cloned()
@@ -521,7 +549,7 @@ pub async fn run_vision_scene_chapter(
                 let mut answered: HashMap<String, ScenePanelSummary> = outputs
                     .into_iter()
                     .flat_map(|o| o.panels)
-                    .map(|p| (p.panel_id.clone(), p))
+                    .map(|p| (p.panel_id.clone(), p.into()))
                     .collect();
                 // Only panels that were requested, in request order.
                 let result: Vec<ScenePanelSummary> = unit
@@ -563,6 +591,29 @@ pub async fn run_vision_scene_chapter(
         match parsed {
             Ok((unit_scenes, job_id)) => {
                 produced_new |= job_id.is_some();
+                let decisions = unit
+                    .items
+                    .iter()
+                    .filter_map(|item| {
+                        unit_scenes
+                            .iter()
+                            .find(|s| s.panel_id == item.panel_id)
+                            .map(|scene| crate::models::VisualDecision {
+                                visual_id: item.panel_id.clone(),
+                                page_id: item.page_id.clone(),
+                                panel_id: item.db_panel_id.clone(),
+                                excluded: !scene.is_story,
+                                manual: false,
+                                reason: scene.skip_reason.clone(),
+                            })
+                    })
+                    .collect::<Vec<_>>();
+                if let Err(error) =
+                    crate::story::save_visual_decisions(pool, chapter_id, &decisions).await
+                {
+                    failures.push(unit_failure(&label, &error.to_string()));
+                    continue;
+                }
                 // Replay delivery metadata from successful cached results too; manual locks
                 // are enforced in the database independently of translation edits.
                 let writes = unit
@@ -653,8 +704,9 @@ pub async fn run_translate_chapter(
         .await?
         .ok_or_else(|| anyhow!("Series not found: {}", chapter.series_id))?;
 
-    let pages = list_pages(pool, chapter_id, ws.root()).await?;
-    let regions = list_chapter_text_regions(pool, chapter_id).await?;
+    let story = crate::story::load_story_material(pool, ws, chapter_id).await?;
+    let pages = story.pages;
+    let regions = story.regions;
     let characters = list_characters(pool, &series.id).await?;
     let previous = list_previous_chapter_summaries(pool, &series.id, chapter_id, 3).await?;
     let chapter_dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
@@ -909,14 +961,22 @@ pub async fn run_generate_script_confirmed(
     let audio_mode = chapter.audio_mode.unwrap_or(series.audio_mode);
     let existing = list_script_segments(pool, chapter_id).await?;
     let mode_changed = chapter.script_audio_mode != audio_mode;
-    if mode_changed && !existing.is_empty() && !confirm_mode_change {
+    let selection_changed = chapter.story_revision != chapter.script_story_revision;
+    if (mode_changed || selection_changed) && !existing.is_empty() && !confirm_mode_change {
         return Err(anyhow!(
-            "Đổi chế độ audio sẽ thay thế kịch bản và audio hiện tại, kể cả đoạn sửa tay. Cần xác nhận tạo lại."
+            "Chế độ audio hoặc phần nội dung giữ/bỏ đã thay đổi. Cần xác nhận tạo lại kịch bản và audio, kể cả các đoạn sửa tay."
         ));
     }
+    let story = crate::story::load_story_material(pool, ws, chapter_id).await?;
+    if story.pages.is_empty() {
+        return Err(anyhow!(
+            "Không còn khung nội dung nào sau khi AI lọc. Hãy giữ lại khung cần dùng ở Bước 2."
+        ));
+    }
+    let direct_opening = story.decisions.iter().any(|d| d.excluded);
     if audio_mode == AudioMode::Dubbing {
-        let pages = list_pages(pool, chapter_id, ws.root()).await?;
-        let panels = list_chapter_panels(pool, chapter_id).await?;
+        let pages = story.pages;
+        let panels = story.panels;
         let panel_ids = pages
             .iter()
             .flat_map(|page| {
@@ -932,7 +992,7 @@ pub async fn run_generate_script_confirmed(
                 }
             })
             .collect::<Vec<_>>();
-        let regions = list_chapter_text_regions(pool, chapter_id).await?;
+        let regions = story.regions;
         let rows = crate::project::dubbing_rows(&regions, &panel_ids)?;
         let result = save_generated_script(
             pool,
@@ -940,12 +1000,10 @@ pub async fn run_generate_script_confirmed(
             &panel_ids,
             &panel_ids,
             &rows,
-            mode_changed,
+            mode_changed || selection_changed,
         )
         .await?;
-        sqlx::query("UPDATE chapters SET script_audio_mode = 'dubbing' WHERE id = ?")
-            .bind(chapter_id)
-            .execute(pool)
+        crate::story::mark_script_selection(pool, chapter_id, "dubbing", chapter.story_revision)
             .await?;
         let dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
         write_atomic(
@@ -981,9 +1039,9 @@ pub async fn run_generate_script_confirmed(
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
-    let pages = list_pages(pool, chapter_id, ws.root()).await?;
-    let regions = list_chapter_text_regions(pool, chapter_id).await?;
-    let panels = list_chapter_panels(pool, chapter_id).await?;
+    let pages = story.pages;
+    let regions = story.regions;
+    let panels = story.panels;
     let characters = list_characters(pool, &series.id).await?;
     let prev_summaries = list_previous_chapter_summaries(pool, &series.id, chapter_id, 3).await?;
 
@@ -1102,6 +1160,7 @@ pub async fn run_generate_script_confirmed(
                 "model": profile.model,
                 "prompt": prompt.text,
                 "audio_mode": "narration",
+                "direct_opening": direct_opening,
                 "temperature": profile.temperature,
                 "style": series.style_prompt,
                 "glossary": series.glossary_json,
@@ -1125,7 +1184,7 @@ pub async fn run_generate_script_confirmed(
     let mut produced_new = false;
     let mut failures = Vec::new();
     let mut generated: Vec<ScriptGenOutput> = Vec::new();
-    let mut replace_mode = mode_changed;
+    let mut replace_mode = mode_changed || selection_changed;
 
     // Sequential on purpose: each page continues from the narration before it.
     for ((unit, (key, input_hash)), reused) in units.iter().zip(&keys).zip(reused) {
@@ -1181,7 +1240,9 @@ pub async fn run_generate_script_confirmed(
                             .last()
                             .unwrap_or(tail.as_str());
                         let opening = if chunk.first() == chapter_panel_ids.first() {
-                            "This part OPENS the chapter: the first segment is the hook."
+                            if direct_opening {
+                                "START DIRECTLY with the first actual story event. Non-story intro/credit/title cards have been excluded. Ignore the hook rule: no greeting, no intro, no recap, no invented teaser, and do not mention excluded material."
+                            } else { "This part OPENS the chapter: the first segment is the hook." }
                         } else {
                             "This part is NOT the opening: ignore the hook rule, no greeting, no re-introduction, continue the story seamlessly."
                         };
@@ -1319,10 +1380,13 @@ pub async fn run_generate_script_confirmed(
                     )
                     .await?;
                     replace_mode = false;
-                    sqlx::query("UPDATE chapters SET script_audio_mode = 'narration' WHERE id = ?")
-                        .bind(chapter_id)
-                        .execute(pool)
-                        .await?;
+                    crate::story::mark_script_selection(
+                        pool,
+                        chapter_id,
+                        "narration",
+                        chapter.story_revision,
+                    )
+                    .await?;
                     produced_new = true;
                 }
                 generated.push(output);
@@ -1597,213 +1661,52 @@ pub async fn generate_chapter_metadata(
     Ok(meta)
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-struct PanelFilterItem {
-    panel_id: String,
-    is_story: bool,
-    #[serde(default)]
-    reason: String,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct PanelFilterOutput {
-    decisions: Vec<PanelFilterItem>,
-}
-
-/// Uses AI Vision (1 cheap call inspecting the first 3 & last 3 unlocked panels of a chapter)
-/// to detect and remove non-story promo banners, scanlation credit cards, Discord ads, etc.
+/// Reuse the complete Vision pass so non-story cards are found anywhere in a chapter.
+/// Source pages/panels stay available for preview and explicit restoration.
 pub async fn filter_non_story_panels_chapter(
     pool: &SqlitePool,
     ws: &Workspace,
     engine: &JobEngine,
     chapter_id: &str,
 ) -> Result<FilterPanelsResult> {
-    let settings = load_settings(pool).await?;
-    engine
-        .check_api_budget(chapter_id, &settings.budgets)
-        .await?;
-    let profile = require_profile(&settings.task_profiles, "vision_scene")?;
-    let base_url = settings
-        .provider_base_urls
-        .get(&profile.provider)
-        .map(String::as_str);
-    let provider = HttpLlmProvider::from_keyring_with_base(profile.provider, base_url)?;
-
-    let pages = list_pages(pool, chapter_id, ws.root()).await?;
-    let page_map: HashMap<String, _> = pages.iter().map(|p| (p.id.clone(), p)).collect();
-    let panels = list_chapter_panels(pool, chapter_id).await?;
-    if panels.is_empty() {
-        return Err(anyhow!(
-            "Chưa có khung nào. Hãy bấm 'Tách cả chương' ở Bước 2 trước khi lọc."
-        ));
-    }
-
-    // Check first 3 + last 3 panels (where intro/outro credit banners live), or all if <= 6
-    let mut candidate_indices: Vec<usize> = Vec::new();
-    if panels.len() <= 6 {
-        candidate_indices.extend(0..panels.len());
-    } else {
-        candidate_indices.extend(0..3);
-        candidate_indices.extend((panels.len() - 3)..panels.len());
-    }
-
-    let temp_dir = ws.cache_dir().join("panel_filter");
-    std::fs::create_dir_all(&temp_dir)?;
-
-    let mut parts = vec![ContentPart {
-        text: Some(
-            "Inspect each comic panel image below. Classify whether it is actual comic story content (`is_story: true`) or a non-story promo/credit/advertisement/Discord recruitment/website banner (`is_story: false`). Title art that is part of the chapter artwork itself counts as `is_story: true`. Return strictly valid JSON `{ \"decisions\": [{ \"panel_id\": \"...\", \"is_story\": true/false, \"reason\": \"...\" }] }`."
-                .into(),
-        ),
-        image_path: None,
-    }];
-
-    let mut checked_panels = Vec::new();
-    for idx in candidate_indices {
-        let p = &panels[idx];
-        if p.locked {
-            continue;
-        }
-        let Some(page) = page_map.get(&p.page_id) else {
-            continue;
-        };
-        let b64 = prepare_image_jpeg_base64(&PathBuf::from(&page.abs_path), Some(&p.bbox))?;
-        let crop_path = temp_dir.join(format!("{}.jpg", p.id));
-        std::fs::write(
-            &crop_path,
-            base64::engine::general_purpose::STANDARD.decode(&b64)?,
-        )?;
-        parts.push(ContentPart {
-            text: Some(format!(
-                "Panel ID: {} (position #{}/{})",
-                p.id,
-                idx + 1,
-                panels.len()
-            )),
-            image_path: None,
-        });
-        parts.push(ContentPart {
-            text: None,
-            image_path: Some(crop_path),
-        });
-        checked_panels.push(p.id.clone());
-    }
-
-    if checked_panels.is_empty() {
-        return Ok(FilterPanelsResult {
-            checked_count: 0,
-            removed_count: 0,
-            removed: vec![],
-        });
-    }
-
-    let schema = json!({
-        "type": "object",
-        "properties": {
-            "decisions": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "panel_id": { "type": "string" },
-                        "is_story": { "type": "boolean" },
-                        "reason": { "type": "string" }
-                    },
-                    "required": ["panel_id", "is_story", "reason"]
-                }
-            }
-        },
-        "required": ["decisions"]
-    });
-
-    let job_id = engine
-        .enqueue_job(
-            chapter_id,
-            PipelineStep::PanelSplit,
-            "ai_filter_non_story",
-            &sha256_hex(checked_panels.join(",").as_bytes()),
-        )
-        .await?;
-
-    let req = UnifiedRequest {
-        model: profile.model.clone(),
-        system: "You are a comic panel quality filter. Detect non-story credit banners, website promos, and recruitment ads accurately.".into(),
-        messages: vec![ChatMessage {
-            role: "user".into(),
-            parts,
-        }],
-        json_schema: Some(schema),
-        temperature: Some(0.1),
-        max_tokens: Some(4096),
-    };
-
-    let pool_clone = pool.clone();
-    let model_name = profile.model.clone();
-    let jid = job_id.clone();
-
-    let out_str = engine
-        .execute_job(
-            &job_id,
-            chapter_id,
-            PipelineStep::PanelSplit,
-            "ai_filter_non_story",
-            ResourceKind::Api,
-            move |_token| {
-                let provider = provider.clone();
-                let req = req.clone();
-                let pool = pool_clone.clone();
-                let model_name = model_name.clone();
-                let jid = jid.clone();
-                async move {
-                    let t0 = Instant::now();
-                    let (parsed, resp) =
-                        generate_validated_json::<PanelFilterOutput>(&provider, req)
-                            .await
-                            .map_err(classify_llm_error)?;
-                    let cost = estimate_cost_usd(profile.provider, &model_name, &resp.usage);
-                    let _ = record_api_call(
-                        &pool,
-                        Some(&jid),
-                        profile.provider,
-                        &model_name,
-                        "panel_filter.v1",
-                        resp.usage.input_tokens,
-                        resp.usage.output_tokens,
-                        cost,
-                        t0.elapsed().as_millis() as u64,
-                    )
-                    .await;
-                    serde_json::to_string(&parsed).map_err(|e| JobError::Permanent(e.to_string()))
-                }
-            },
-        )
-        .await
-        .map_err(|e| anyhow!(e.to_string()))?;
-
-    let out: PanelFilterOutput = serde_json::from_str(&out_str)?;
-    let mut removed = Vec::new();
-    for dec in out.decisions {
-        if !dec.is_story && checked_panels.iter().any(|id| id == &dec.panel_id) {
-            sqlx::query("DELETE FROM panels WHERE id = ? AND locked = 0")
-                .bind(&dec.panel_id)
-                .execute(pool)
-                .await?;
-            removed.push(FilteredPanelReason {
-                panel_id: dec.panel_id,
-                reason: dec.reason,
-            });
-        }
-    }
-
-    if !removed.is_empty() {
-        let _ = engine
-            .mark_downstream_stale(chapter_id, PipelineStep::PanelSplit)
-            .await;
-    }
-
+    let scenes =
+        run_vision_scene_chapter(pool, ws, engine, chapter_id, RunMode::MissingOnly).await?;
+    let decisions = crate::story::list_visual_decisions(pool, chapter_id).await?;
+    let removed = decisions
+        .into_iter()
+        .filter(|d| d.excluded)
+        .map(|d| FilteredPanelReason {
+            panel_id: d.visual_id,
+            reason: d.reason,
+        })
+        .collect::<Vec<_>>();
     Ok(FilterPanelsResult {
-        checked_count: checked_panels.len(),
+        checked_count: scenes.len(),
         removed_count: removed.len(),
         removed,
     })
+}
+
+#[cfg(test)]
+mod story_classification_tests {
+    use super::*;
+
+    #[test]
+    fn provider_must_explicitly_classify_story_but_legacy_scene_files_remain_readable() {
+        let panel = json!({"panel_id":"p", "scene_summary":"Credit", "characters":[], "emotion":"trung tính", "dialogues":[]});
+        assert!(
+            serde_json::from_value::<VisionBatchOutput>(json!({"panels":[panel.clone()]})).is_err()
+        );
+        assert!(
+            serde_json::from_value::<ScenePanelSummary>(panel.clone())
+                .unwrap()
+                .is_story
+        );
+        let mut classified = panel;
+        classified["is_story"] = json!(false);
+        classified["skip_reason"] = json!("Credit nhóm dịch");
+        let output =
+            serde_json::from_value::<VisionBatchOutput>(json!({"panels":[classified]})).unwrap();
+        assert!(!output.panels[0].is_story);
+    }
 }

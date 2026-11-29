@@ -59,7 +59,7 @@ pub async fn save_project(
         || serde_json::to_value(&previous.project_settings.pronunciations)?
             != serde_json::to_value(&settings.pronunciations)?
     {
-        sqlx::query("UPDATE script_segments SET audio_file = NULL, duration_ms = NULL WHERE chapter_id IN (SELECT id FROM chapters WHERE series_id = ?)")
+        sqlx::query("UPDATE script_segments SET audio_file = NULL, duration_ms = NULL, audio_engine = NULL, audio_voice = NULL, audio_config_json = NULL WHERE chapter_id IN (SELECT id FROM chapters WHERE series_id = ?)")
             .bind(series_id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
@@ -99,7 +99,7 @@ pub async fn save_character_profile(
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE script_segments SET audio_file = NULL, duration_ms = NULL WHERE chapter_id IN (SELECT c.id FROM chapters c JOIN characters ch ON c.series_id = ch.series_id WHERE ch.id = ?)")
+    sqlx::query("UPDATE script_segments SET audio_file = NULL, duration_ms = NULL, audio_engine = NULL, audio_voice = NULL, audio_config_json = NULL WHERE chapter_id IN (SELECT c.id FROM chapters c JOIN characters ch ON c.series_id = ch.series_id WHERE ch.id = ?)")
         .bind(id).execute(&mut *tx).await?;
     sqlx::query("UPDATE jobs SET status = 'stale' WHERE chapter_id IN (SELECT c.id FROM chapters c JOIN characters ch ON c.series_id = ch.series_id WHERE ch.id = ?) AND status = 'succeeded' AND step IN ('tts', 'timeline_render', 'publish_youtube')")
         .bind(id).execute(&mut *tx).await?;
@@ -296,7 +296,7 @@ pub async fn update_segment_delivery(
     emotion: &str,
 ) -> Result<()> {
     validate_speaker(pool, chapter_id, speaker_id).await?;
-    let changed = sqlx::query("UPDATE script_segments SET speaker_id = ?, emotion = ?, edited = 1, audio_file = NULL, duration_ms = NULL WHERE id = ? AND chapter_id = ?")
+    let changed = sqlx::query("UPDATE script_segments SET speaker_id = ?, emotion = ?, edited = 1, audio_file = NULL, duration_ms = NULL, audio_engine = NULL, audio_voice = NULL, audio_config_json = NULL WHERE id = ? AND chapter_id = ?")
         .bind(speaker_id).bind(emotion).bind(segment_id).bind(chapter_id).execute(pool).await?;
     ensure!(
         changed.rows_affected() == 1,

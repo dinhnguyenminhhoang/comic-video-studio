@@ -20,7 +20,7 @@ import {
   type TtsConfig,
 } from "../lib/tauriApi";
 import { TtsSettingsFields } from "./TtsSettingsFields";
-import { defaultTtsConfig, emotions, inputClass } from "../lib/projectSettings";
+import { defaultTtsConfig, emotions, inputClass, sameTtsConfig, voiceLabel } from "../lib/projectSettings";
 import { useAppStore } from "../store/useAppStore";
 
 export function ScriptView() {
@@ -31,6 +31,7 @@ export function ScriptView() {
   const [cost, setCost] = useState<ChapterCostSummary | null>(null);
   const [targetMinutes, setTargetMinutes] = useState(5);
   const [ttsCfg, setTtsCfg] = useState<TtsConfig>({ ...defaultTtsConfig });
+  const [voiceAvailable, setVoiceAvailable] = useState(true);
   const [speakers, setSpeakers] = useState<import("../lib/tauriApi").CharacterRecord[]>([]);
   const [dirtyIds, setDirtyIds] = useState<Record<string, boolean>>({});
   const [rewriteInstructions, setRewriteInstructions] = useState<
@@ -47,10 +48,13 @@ export function ScriptView() {
   const currentSeries = seriesList.find(s => s.id === currentChapter?.series_id);
   const audioMode = currentChapter?.audio_mode ?? currentSeries?.audio_mode ?? "narration";
   const modeChanged = !!currentChapter && currentChapter.script_audio_mode !== audioMode;
+  const selectionChanged = !!currentChapter && currentChapter.story_revision !== currentChapter.script_story_revision;
+  const mustRegenerate = modeChanged || selectionChanged;
   const unsaved = Object.values(dirtyIds).some(Boolean);
   const missingAudioCount = segments.filter(s => !s.audio_file).length;
   useEffect(() => {
-    setTtsCfg({ ...defaultTtsConfig, ...currentSeries?.project_settings.tts });
+    const draft = currentSeries ? useAppStore.getState().ttsDrafts[currentSeries.id] : undefined;
+    setTtsCfg({ ...defaultTtsConfig, ...(draft ?? currentSeries?.project_settings.tts) });
   }, [selectedChapterId, currentSeries]);
   useEffect(() => {
     let active = true;
@@ -79,6 +83,7 @@ export function ScriptView() {
       const saved = await tauriApi.saveProjectSettings({ seriesId: currentSeries.id, name: currentSeries.name,
         sourceLang: currentSeries.source_lang, readingDir: currentSeries.reading_dir, stylePrompt: currentSeries.style_prompt,
         audioMode: currentSeries.audio_mode, settings: { ...currentSeries.project_settings, tts: ttsCfg } });
+      useAppStore.getState().clearTtsDraft(saved.id);
       setSeriesList(seriesList.map(s => s.id === saved.id ? saved : s));
       await reloadScript(selectedChapterId);
       setNotice("Đã lưu giọng đọc mặc định cho bộ truyện.");
@@ -112,11 +117,13 @@ export function ScriptView() {
     Promise.all([
       tauriApi.listScriptSegments(selectedChapterId),
       tauriApi.getChapterCost(selectedChapterId),
+      currentChapter ? tauriApi.listChapters(currentChapter.series_id) : Promise.resolve(null),
     ])
-      .then(([segs, c]) => {
+      .then(([segs, c, chapterList]) => {
         if (!active) return;
         setSegments(segs);
         setCost(c);
+        if (chapterList) setChapters(chapterList);
         hydrateAudioUrls(segs);
       })
       .catch(() => {});
@@ -158,6 +165,7 @@ export function ScriptView() {
     if (!isTauriRuntime() || !selectedChapterId) return;
     if (unsaved && !window.confirm("Có đoạn chưa lưu. Tiếp tục tạo kịch bản sẽ bỏ phần chưa lưu?")) return;
     if (modeChanged && segments.length > 0 && !window.confirm("Đổi chế độ audio sẽ thay thế toàn bộ kịch bản và audio hiện tại, kể cả đoạn đã sửa tay. Bản dịch vẫn được giữ. Tiếp tục?")) return;
+    if (selectionChanged && !modeChanged && segments.length > 0 && !window.confirm("Phần nội dung giữ/bỏ đã thay đổi. Tạo lại kịch bản sẽ thay lời kể và audio cũ, kể cả đoạn sửa tay, để không đọc phần đã cắt. Tiếp tục?")) return;
     setBusy(true);
     setNotice(null);
     try {
@@ -165,7 +173,7 @@ export function ScriptView() {
         selectedChapterId,
         targetMinutes,
         redoAll,
-        modeChanged
+        mustRegenerate
       );
       const pendingAudio = segs.filter(s => !s.audio_file).length;
       setNotice(
@@ -318,6 +326,7 @@ export function ScriptView() {
         </select></label>
         <span className="text-xs text-zinc-400">{audioMode === "dubbing" ? "Mỗi câu dịch là một đoạn; thời lượng theo thoại." : "AI viết lời dẫn, một giọng kể theo cảm xúc."}</span>
         {modeChanged && segments.length > 0 && <p className="w-full text-xs text-amber-300">Chế độ đã đổi. Tạo lại kịch bản trước khi tạo audio.</p>}
+        {selectionChanged && segments.length > 0 && <p className="w-full text-xs text-amber-300">AI đã thay đổi phần nội dung giữ/bỏ. Tạo lại kịch bản để vào thẳng phần truyện được giữ.</p>}
         {unsaved && <p className="w-full text-xs text-amber-300">Lưu các đoạn đã sửa trước khi tạo audio.</p>}
       </div>
       {/* Script generation bar */}
@@ -378,10 +387,12 @@ export function ScriptView() {
       <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
         <h3 className="flex items-center gap-2 text-sm font-medium"><Volume2 className="h-4 w-4 text-indigo-400" />Giọng đọc (Bước 8)</h3>
         {missingAudioCount > 0 && <p className="text-xs text-amber-300">{missingAudioCount}/{segments.length} đoạn chưa có giọng đọc. Sau khi duyệt kịch bản, bấm “Tạo TTS cả chương” để nghe và dựng video.</p>}
-        <TtsSettingsFields value={ttsCfg} onChange={setTtsCfg} disabled={busy || !!ttsBusyId} />
+        <TtsSettingsFields value={ttsCfg} onChange={config => { setTtsCfg(config); if (currentSeries) useAppStore.getState().setTtsDraft(currentSeries.id, config); }} disabled={busy || !!ttsBusyId} onAvailabilityChange={setVoiceAvailable} />
+        <p className="text-xs text-zinc-400">Đang chọn: {voiceLabel(ttsCfg.voice)}. Bấm “Tạo TTS” để áp dụng giọng này cho audio. Dùng “Lưu giọng cho bộ truyện” để giữ lựa chọn sau khi mở lại app.</p>
+        {audioMode === "dubbing" && <p className="text-xs text-zinc-400">Trong chế độ Lồng tiếng, giọng riêng đã gán cho nhân vật được ưu tiên; các câu còn lại dùng giọng mặc định ở trên.</p>}
         <div className="flex flex-wrap justify-end gap-2">
           <button className="rounded-md border border-zinc-700 px-3 py-2 text-xs" disabled={busy || !!ttsBusyId || unsaved} onClick={saveProjectVoice}>Lưu giọng cho bộ truyện</button>
-          <button className="inline-flex items-center gap-2 rounded-md bg-emerald-600 px-3 py-2 text-xs font-medium disabled:opacity-40" disabled={busy || !!ttsBusyId || unsaved || modeChanged || segments.length === 0} onClick={handleSynthesizeAllTts}><Mic className="h-4 w-4" />Tạo TTS cả chương</button>
+          <button className="inline-flex items-center gap-2 rounded-md bg-emerald-600 px-3 py-2 text-xs font-medium disabled:opacity-40" disabled={busy || !!ttsBusyId || unsaved || mustRegenerate || !voiceAvailable || segments.length === 0} onClick={handleSynthesizeAllTts}><Mic className="h-4 w-4" />Tạo TTS cả chương</button>
         </div>
       </div>
 
@@ -431,7 +442,7 @@ export function ScriptView() {
                   <button
                     type="button"
                     onClick={() => handleSynthesizeSegmentTts(seg)}
-                    disabled={working || !!dirtyIds[seg.id] || modeChanged}
+                    disabled={working || !!dirtyIds[seg.id] || mustRegenerate || !voiceAvailable}
                     className="inline-flex items-center gap-1 rounded bg-emerald-600/20 px-2 py-1 text-[11px] text-emerald-300 ring-1 ring-emerald-500/30 hover:bg-emerald-600/30 disabled:opacity-40"
                   >
                     {ttsBusyId === seg.id ? (
@@ -493,6 +504,9 @@ export function ScriptView() {
 
               {seg.audio_file && !dirtyIds[seg.id] && audioUrls[seg.id] && (
                 <div className="mt-2.5">
+                  <p className="mb-1 text-xs text-zinc-400">Giọng của audio này: {voiceLabel(seg.audio_voice)}{seg.audio_engine ? ` · ${seg.audio_engine}` : ""}</p>
+                  {!seg.audio_config ? <p className="mb-1 text-xs text-amber-300">Audio cũ chưa có thông tin xác nhận giọng. Tạo lại TTS để cập nhật.</p>
+                    : !sameTtsConfig(seg.audio_config, ttsCfg) && <p className="mb-1 text-xs text-amber-300">Thiết lập đang chọn khác với audio này. Bấm “Tạo TTS” để áp dụng.</p>}
                   <audio
                     controls
                     src={audioUrls[seg.id]}

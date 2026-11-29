@@ -497,6 +497,29 @@ async fn filter_non_story_panels(
 }
 
 #[tauri::command]
+async fn list_visual_decisions(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<Vec<pipeline_core::models::VisualDecision>, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::story::list_visual_decisions(&ctx.pool, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn restore_visual(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    visual_id: String,
+) -> Result<Vec<pipeline_core::models::VisualDecision>, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::story::restore_visual(&ctx.pool, &chapter_id, &visual_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn list_page_text_regions(
     state: State<'_, AppState>,
     page_id: String,
@@ -895,6 +918,15 @@ async fn synthesize_segment_tts(
 }
 
 #[tauri::command]
+async fn list_local_tts_voices(
+    engine: String,
+) -> Result<pipeline_core::models::LocalVoiceCatalog, String> {
+    pipeline_core::tts::list_local_voice_catalog(&engine)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn synthesize_chapter_tts(
     state: State<'_, AppState>,
     chapter_id: String,
@@ -1147,6 +1179,8 @@ pub fn run() {
             detect_page_panels,
             save_page_panels,
             filter_non_story_panels,
+            list_visual_decisions,
+            restore_visual,
             list_page_text_regions,
             detect_page_text,
             update_text_region,
@@ -1174,6 +1208,7 @@ pub fn run() {
             get_ffmpeg_capabilities,
             resolve_workspace_file,
             synthesize_segment_tts,
+            list_local_tts_voices,
             synthesize_chapter_tts,
             build_chapter_timeline,
             get_chapter_timeline,

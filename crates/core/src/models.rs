@@ -185,6 +185,8 @@ pub struct Chapter {
     pub summary: String,
     pub audio_mode: Option<AudioMode>,
     pub script_audio_mode: AudioMode,
+    pub story_revision: i64,
+    pub script_story_revision: i64,
     pub page_count: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -288,6 +290,9 @@ pub struct ScriptSegmentRecord {
     pub speaker_id: Option<String>,
     pub emotion: String,
     pub source_region_id: Option<String>,
+    pub audio_config: Option<TtsConfig>,
+    pub audio_engine: Option<String>,
+    pub audio_voice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -426,6 +431,24 @@ pub struct ScenePanelSummary {
     pub characters: Vec<String>,
     pub emotion: String,
     pub dialogues: Vec<SceneDialogue>,
+    #[serde(default = "default_is_story")]
+    pub is_story: bool,
+    #[serde(default)]
+    pub skip_reason: String,
+}
+
+fn default_is_story() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisualDecision {
+    pub visual_id: String,
+    pub page_id: String,
+    pub panel_id: Option<String>,
+    pub excluded: bool,
+    pub manual: bool,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -480,6 +503,24 @@ impl Default for TtsConfig {
             instructions: String::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TtsVoiceOption {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub gender: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalVoiceCatalog {
+    pub engine: String,
+    pub installed: bool,
+    pub version: Option<String>,
+    pub default_voice: String,
+    pub voices: Vec<TtsVoiceOption>,
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

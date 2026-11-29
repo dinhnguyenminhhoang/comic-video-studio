@@ -402,6 +402,47 @@ async fn delivery_edits_validate_series_ownership_and_clear_audio() {
 }
 
 #[tokio::test]
+async fn audio_identity_roundtrips_and_is_cleared_after_a_script_edit() {
+    let f = Fixture::new().await;
+    f.dialogues().await;
+    set_chapter_audio_mode(&f.pool, &f.chapter.id, Some(AudioMode::Dubbing))
+        .await
+        .unwrap();
+    let rows = f.generate(false).await.unwrap();
+    let cfg = TtsConfig {
+        voice: "vi-VN-HoaiMyNeural".into(),
+        ..Default::default()
+    };
+    update_script_segment_audio_metadata(
+        &f.pool,
+        &rows[0].id,
+        "voice.wav",
+        1000,
+        Some("edge_tts"),
+        Some(&cfg.voice),
+        Some(&cfg),
+    )
+    .await
+    .unwrap();
+    let recorded = list_script_segments(&f.pool, &f.chapter.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(recorded.audio_voice.as_deref(), Some("vi-VN-HoaiMyNeural"));
+    assert_eq!(recorded.audio_engine.as_deref(), Some("edge_tts"));
+    assert_eq!(recorded.audio_config.unwrap().voice, cfg.voice);
+    let edited = update_script_segment(&f.pool, &recorded.id, "Lời khác", None, "new")
+        .await
+        .unwrap();
+    assert!(
+        edited.audio_file.is_none()
+            && edited.audio_voice.is_none()
+            && edited.audio_config.is_none()
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn changing_project_pronunciation_invalidates_saved_audio() {
     let f = Fixture::new().await;
     f.dialogues().await;
@@ -511,6 +552,296 @@ fn shipped_prompts_include_full_vietnamese_instructions() {
     assert_eq!(load_prompt("translate").version, "translate.v2");
     assert!(load_prompt("script").text.contains("Hook"));
     assert!(load_prompt("script").text.contains("emotion"));
+}
+
+#[tokio::test]
+async fn ai_story_filter_keeps_sources_and_excludes_intro_from_dialogue_and_video() {
+    use pipeline_core::story::*;
+    use pipeline_core::timeline::build_chapter_timeline;
+    let f = Fixture::new().await;
+    f.dialogues().await;
+    let banner = VisualDecision {
+        visual_id: "silent-start".into(),
+        page_id: "page".into(),
+        panel_id: Some("silent-start".into()),
+        excluded: true,
+        manual: false,
+        reason: "Banner nhóm dịch".into(),
+    };
+    assert!(
+        save_visual_decisions(&f.pool, &f.chapter.id, std::slice::from_ref(&banner))
+            .await
+            .unwrap()
+    );
+    let revision = get_chapter_by_id(&f.pool, &f.chapter.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .story_revision;
+    assert!(
+        !save_visual_decisions(&f.pool, &f.chapter.id, &[banner])
+            .await
+            .unwrap(),
+        "cached decisions must not invalidate a fresh script again"
+    );
+    assert_eq!(
+        get_chapter_by_id(&f.pool, &f.chapter.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .story_revision,
+        revision
+    );
+    assert_eq!(
+        list_chapter_panels(&f.pool, &f.chapter.id)
+            .await
+            .unwrap()
+            .len(),
+        4,
+        "source panels stay available for preview"
+    );
+    let selected = load_story_material(&f.pool, &f.ws, &f.chapter.id)
+        .await
+        .unwrap();
+    assert_eq!(selected.panels.len(), 3);
+    set_chapter_audio_mode(&f.pool, &f.chapter.id, Some(AudioMode::Dubbing))
+        .await
+        .unwrap();
+    let script = f.generate(false).await.unwrap();
+    assert!(
+        script
+            .iter()
+            .all(|s| !s.panel_ids.contains(&"silent-start".into()))
+    );
+    let timeline = build_chapter_timeline(&f.pool, &f.ws, &f.chapter.id)
+        .await
+        .unwrap();
+    assert!(
+        timeline
+            .segments
+            .iter()
+            .flat_map(|s| &s.clips)
+            .all(|c| c.panel_id != "silent-start")
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_page_with_every_panel_excluded_never_falls_back_to_its_full_image() {
+    use pipeline_core::story::*;
+    let f = Fixture::new().await;
+    let decisions = list_chapter_panels(&f.pool, &f.chapter.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|panel| VisualDecision {
+            visual_id: panel.id.clone(),
+            page_id: panel.page_id,
+            panel_id: Some(panel.id),
+            excluded: true,
+            manual: false,
+            reason: "Trang credit".into(),
+        })
+        .collect::<Vec<_>>();
+    save_visual_decisions(&f.pool, &f.chapter.id, &decisions)
+        .await
+        .unwrap();
+    let selected = load_story_material(&f.pool, &f.ws, &f.chapter.id)
+        .await
+        .unwrap();
+    assert!(selected.pages.is_empty() && selected.panels.is_empty());
+    assert_eq!(
+        list_pages(&f.pool, &f.chapter.id, f.ws.root())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn restoring_a_visual_is_preserved_against_later_ai_decisions() {
+    use pipeline_core::story::*;
+    let f = Fixture::new().await;
+    let decision = VisualDecision {
+        visual_id: "talk".into(),
+        page_id: "page".into(),
+        panel_id: Some("talk".into()),
+        excluded: true,
+        manual: false,
+        reason: "AI đoán nhầm".into(),
+    };
+    save_visual_decisions(&f.pool, &f.chapter.id, std::slice::from_ref(&decision))
+        .await
+        .unwrap();
+    let restored = restore_visual(&f.pool, &f.chapter.id, "talk")
+        .await
+        .unwrap();
+    assert!(!restored[0].excluded && restored[0].manual);
+    assert!(
+        !save_visual_decisions(&f.pool, &f.chapter.id, &[decision])
+            .await
+            .unwrap()
+    );
+    assert!(
+        load_story_material(&f.pool, &f.ws, &f.chapter.id)
+            .await
+            .unwrap()
+            .panels
+            .iter()
+            .any(|p| p.id == "talk")
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn saving_or_reordering_panels_keeps_exclusion_and_dialogue_references() {
+    use pipeline_core::story::*;
+    let f = Fixture::new().await;
+    f.dialogues().await;
+    save_visual_decisions(
+        &f.pool,
+        &f.chapter.id,
+        &[VisualDecision {
+            visual_id: "silent-start".into(),
+            page_id: "page".into(),
+            panel_id: Some("silent-start".into()),
+            excluded: true,
+            manual: false,
+            reason: "Credit".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let mut panels = list_chapter_panels(&f.pool, &f.chapter.id).await.unwrap();
+    panels.swap(1, 2);
+    panels[0].locked = true;
+    save_page_panels(&f.pool, "page", &panels).await.unwrap();
+    assert!(list_visual_decisions(&f.pool, &f.chapter.id).await.unwrap()[0].excluded);
+    let regions = list_chapter_text_regions(&f.pool, &f.chapter.id)
+        .await
+        .unwrap();
+    assert!(
+        regions.iter().all(|r| r.panel_id.is_some()),
+        "saving stable panels must not detach their dialogue"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn changed_story_selection_requires_confirmation_and_rejects_old_audio_timeline() {
+    use pipeline_core::story::*;
+    use pipeline_core::timeline::{build_chapter_timeline, validate_timeline_sources};
+    let f = Fixture::new().await;
+    f.dialogues().await;
+    set_chapter_audio_mode(&f.pool, &f.chapter.id, Some(AudioMode::Dubbing))
+        .await
+        .unwrap();
+    let old = f.generate(false).await.unwrap();
+    update_script_segment(&f.pool, &old[0].id, "Lời sửa tay", None, "manual")
+        .await
+        .unwrap();
+    let old_timeline = build_chapter_timeline(&f.pool, &f.ws, &f.chapter.id)
+        .await
+        .unwrap();
+    save_visual_decisions(
+        &f.pool,
+        &f.chapter.id,
+        &[VisualDecision {
+            visual_id: "silent-start".into(),
+            page_id: "page".into(),
+            panel_id: Some("silent-start".into()),
+            excluded: true,
+            manual: false,
+            reason: "Intro".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    assert!(
+        f.generate(false)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("xác nhận")
+    );
+    assert!(
+        validate_timeline_sources(&f.pool, &f.ws, &old_timeline)
+            .await
+            .is_err()
+    );
+    let updated = f.generate(true).await.unwrap();
+    assert!(updated.iter().all(|s| s.id != old[0].id));
+    let chapter = get_chapter_by_id(&f.pool, &f.chapter.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(chapter.story_revision, chapter.script_story_revision);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn excluded_regions_are_not_used_by_translation_or_dubbing_and_cannot_cross_chapters() {
+    use pipeline_core::story::*;
+    let f = Fixture::new().await;
+    f.dialogues().await;
+    let wrong = VisualDecision {
+        visual_id: "talk".into(),
+        page_id: "wrong-page".into(),
+        panel_id: Some("talk".into()),
+        excluded: true,
+        manual: false,
+        reason: "Invalid".into(),
+    };
+    assert!(
+        save_visual_decisions(&f.pool, &f.chapter.id, &[wrong])
+            .await
+            .is_err()
+    );
+    save_visual_decisions(
+        &f.pool,
+        &f.chapter.id,
+        &[VisualDecision {
+            visual_id: "talk".into(),
+            page_id: "page".into(),
+            panel_id: Some("talk".into()),
+            excluded: true,
+            manual: false,
+            reason: "Credit".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let story = load_story_material(&f.pool, &f.ws, &f.chapter.id)
+        .await
+        .unwrap();
+    assert!(
+        story
+            .regions
+            .iter()
+            .all(|r| r.panel_id.as_deref() != Some("talk"))
+    );
+    assert!(
+        dubbing_rows(
+            &story.regions,
+            &story
+                .panels
+                .iter()
+                .map(|p| p.id.clone())
+                .collect::<Vec<_>>()
+        )
+        .is_err(),
+        "SFX-only chapter must not become narration"
+    );
+    assert_eq!(
+        list_chapter_text_regions(&f.pool, &f.chapter.id)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    f.close().await;
 }
 
 #[tokio::test]

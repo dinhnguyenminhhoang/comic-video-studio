@@ -26,6 +26,9 @@ dev = [
     "pytest>=8.3.0",
     "pyinstaller>=6.11.0",
 ]
+vieneu = [
+    "vieneu==3.8.5",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/comic_worker"]

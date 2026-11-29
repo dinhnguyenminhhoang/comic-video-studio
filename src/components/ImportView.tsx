@@ -18,6 +18,7 @@ import {
   type ReadingDirection,
 } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
+import { ImagePreview } from "./ImagePreview";
 
 export function ImportView() {
   const {
@@ -47,6 +48,8 @@ export function ImportView() {
   const [minDimension, setMinDimension] = useState(250);
   const [importing, setImporting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
+  useEffect(() => { setPreviewIndex(null); }, [selectedChapterId]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -222,6 +225,7 @@ export function ImportView() {
 
   return (
     <div className="space-y-6">
+      {previewIndex !== null && <ImagePreview initialIndex={previewIndex} onClose={() => setPreviewIndex(null)} images={pages.map((p, index) => ({ id: p.id, src: toAssetUrl(p.abs_path), title: `Trang ${index + 1}`, width: p.width, height: p.height }))} />}
       {statusMsg && (
         <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-4 py-2.5 text-sm text-indigo-200">
           {statusMsg}
@@ -458,14 +462,14 @@ export function ImportView() {
                 key={page.id}
                 className="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950"
               >
-                <div className="aspect-[3/4] overflow-hidden bg-zinc-900">
+                <button type="button" aria-label={`Xem lớn trang ${index + 1}`} onClick={() => setPreviewIndex(index)} className="block aspect-[3/4] w-full cursor-zoom-in overflow-hidden bg-zinc-900">
                   <img
                     src={toAssetUrl(page.abs_path)}
                     alt={`Trang ${index + 1}`}
                     loading="lazy"
                     className="h-full w-full object-contain"
                   />
-                </div>
+                </button>
                 <div className="flex items-center justify-between border-t border-zinc-800 px-2 py-1.5 text-[11px] text-zinc-300">
                   <span className="font-mono">
                     #{index + 1} · {page.width}×{page.height}

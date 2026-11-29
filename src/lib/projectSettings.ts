@@ -18,3 +18,20 @@ export function defaultCharacterProfile(): CharacterProfile {
   return { vietnamese_name: "", pronunciation: "", gender: "", age: "", personality: "", speech_style: "", pronouns: [], voice: null };
 }
 export const emotions = ["trung tính", "hồi hộp", "giận", "buồn", "vui", "dịu dàng", "kinh ngạc"];
+
+export function sameTtsConfig(left: TtsConfig | null | undefined, right: TtsConfig): boolean {
+  return !!left && left.backend === right.backend && left.model === right.model && left.voice === right.voice
+    && left.speed === right.speed && left.pitch === right.pitch && left.volume === right.volume && left.instructions === right.instructions;
+}
+
+export function voiceLabel(voice: string | null | undefined): string {
+  if (voice?.startsWith("vieneu:")) return `VieNeu · ${voice.slice(7)}`;
+  if (voice === "vi-VN-NamMinhNeural") return "Nam Minh";
+  if (voice === "vi-VN-HoaiMyNeural") return "Hoài My";
+  if (voice === "vieneu") return "VieNeu-TTS";
+  return voice || "Chưa ghi nhận giọng";
+}
+
+export function isVieNeuVoice(voice: string): boolean {
+  return voice === "vieneu" || voice.startsWith("vieneu:");
+}

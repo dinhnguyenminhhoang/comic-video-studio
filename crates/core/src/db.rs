@@ -257,7 +257,7 @@ pub async fn upsert_chapter(
 pub async fn get_chapter_by_id(pool: &SqlitePool, chapter_id: &str) -> Result<Option<Chapter>> {
     let row = sqlx::query(
         r#"
-        SELECT c.id, c.series_id, c.number, c.title, c.status, c.summary, c.audio_mode, c.script_audio_mode,
+        SELECT c.id, c.series_id, c.number, c.title, c.status, c.summary, c.audio_mode, c.script_audio_mode, c.story_revision, c.script_story_revision,
                c.created_at, c.updated_at,
                (SELECT COUNT(*) FROM pages p WHERE p.chapter_id = c.id) AS page_count
         FROM chapters c
@@ -279,6 +279,8 @@ pub async fn get_chapter_by_id(pool: &SqlitePool, chapter_id: &str) -> Result<Op
             .get::<Option<String>, _>("audio_mode")
             .map(|m| AudioMode::from_db(&m)),
         script_audio_mode: AudioMode::from_db(&r.get::<String, _>("script_audio_mode")),
+        story_revision: r.get("story_revision"),
+        script_story_revision: r.get("script_story_revision"),
         page_count: r.get("page_count"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
@@ -288,7 +290,7 @@ pub async fn get_chapter_by_id(pool: &SqlitePool, chapter_id: &str) -> Result<Op
 pub async fn list_chapters_by_series(pool: &SqlitePool, series_id: &str) -> Result<Vec<Chapter>> {
     let rows = sqlx::query(
         r#"
-        SELECT c.id, c.series_id, c.number, c.title, c.status, c.summary, c.audio_mode, c.script_audio_mode,
+        SELECT c.id, c.series_id, c.number, c.title, c.status, c.summary, c.audio_mode, c.script_audio_mode, c.story_revision, c.script_story_revision,
                c.created_at, c.updated_at,
                (SELECT COUNT(*) FROM pages p WHERE p.chapter_id = c.id) AS page_count
         FROM chapters c
@@ -313,6 +315,8 @@ pub async fn list_chapters_by_series(pool: &SqlitePool, series_id: &str) -> Resu
                 .get::<Option<String>, _>("audio_mode")
                 .map(|m| AudioMode::from_db(&m)),
             script_audio_mode: AudioMode::from_db(&r.get::<String, _>("script_audio_mode")),
+            story_revision: r.get("story_revision"),
+            script_story_revision: r.get("script_story_revision"),
             page_count: r.get("page_count"),
             created_at: r.get("created_at"),
             updated_at: r.get("updated_at"),
@@ -625,10 +629,21 @@ pub async fn save_page_panels(
     panels: &[PanelRecord],
 ) -> Result<Vec<PanelRecord>> {
     let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM panels WHERE page_id = ?")
+    // Keep existing IDs and their dialogue/exclusion references when moving or locking panels.
+    let existing: Vec<String> = sqlx::query_scalar("SELECT id FROM panels WHERE page_id = ?")
         .bind(page_id)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
+    for id in existing
+        .iter()
+        .filter(|id| !panels.iter().any(|p| &p.id == *id))
+    {
+        sqlx::query("DELETE FROM panels WHERE id = ? AND page_id = ?")
+            .bind(id)
+            .bind(page_id)
+            .execute(&mut *tx)
+            .await?;
+    }
 
     for (i, panel) in panels.iter().enumerate() {
         let id = if panel.id.trim().is_empty() {
@@ -637,8 +652,8 @@ pub async fn save_page_panels(
             panel.id.clone()
         };
         let bbox_json = serde_json::to_string(&panel.bbox)?;
-        sqlx::query(
-            "INSERT INTO panels (id, page_id, idx, bbox_json, locked) VALUES (?, ?, ?, ?, ?)",
+        let saved = sqlx::query(
+            "INSERT INTO panels (id, page_id, idx, bbox_json, locked) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET idx = excluded.idx, bbox_json = excluded.bbox_json, locked = excluded.locked WHERE panels.page_id = excluded.page_id",
         )
         .bind(&id)
         .bind(page_id)
@@ -647,6 +662,10 @@ pub async fn save_page_panels(
         .bind(if panel.locked { 1i64 } else { 0i64 })
         .execute(&mut *tx)
         .await?;
+        anyhow::ensure!(
+            saved.rows_affected() == 1,
+            "Khung không thuộc trang đang chỉnh sửa."
+        );
     }
     tx.commit().await?;
     list_panels(pool, page_id).await
@@ -977,7 +996,7 @@ pub async fn upsert_character_with_profile(
         }
     };
 
-    sqlx::query("UPDATE script_segments SET audio_file = NULL, duration_ms = NULL WHERE chapter_id IN (SELECT id FROM chapters WHERE series_id = ?)")
+    sqlx::query("UPDATE script_segments SET audio_file = NULL, duration_ms = NULL, audio_engine = NULL, audio_voice = NULL, audio_config_json = NULL WHERE chapter_id IN (SELECT id FROM chapters WHERE series_id = ?)")
         .bind(series_id).execute(&mut *tx).await?;
     sqlx::query("UPDATE jobs SET status = 'stale' WHERE chapter_id IN (SELECT id FROM chapters WHERE series_id = ?) AND status = 'succeeded' AND step IN ('tts', 'timeline_render', 'publish_youtube')")
         .bind(series_id).execute(&mut *tx).await?;
@@ -1004,7 +1023,7 @@ pub async fn upsert_character_with_profile(
 
 pub async fn delete_character(pool: &SqlitePool, character_id: &str) -> Result<()> {
     let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE script_segments SET audio_file = NULL, duration_ms = NULL WHERE chapter_id IN (SELECT c.id FROM chapters c JOIN characters ch ON ch.series_id = c.series_id WHERE ch.id = ?)")
+    sqlx::query("UPDATE script_segments SET audio_file = NULL, duration_ms = NULL, audio_engine = NULL, audio_voice = NULL, audio_config_json = NULL WHERE chapter_id IN (SELECT c.id FROM chapters c JOIN characters ch ON ch.series_id = c.series_id WHERE ch.id = ?)")
         .bind(character_id).execute(&mut *tx).await?;
     sqlx::query("UPDATE jobs SET status = 'stale' WHERE chapter_id IN (SELECT c.id FROM chapters c JOIN characters ch ON ch.series_id = c.series_id WHERE ch.id = ?) AND status = 'succeeded' AND step IN ('tts', 'timeline_render', 'publish_youtube')")
         .bind(character_id).execute(&mut *tx).await?;
@@ -1158,7 +1177,7 @@ pub async fn list_script_segments(
 ) -> Result<Vec<ScriptSegmentRecord>> {
     let rows = sqlx::query(
         r#"
-        SELECT id, chapter_id, idx, text, panel_ids_json, edited, audio_file, duration_ms, input_hash, speaker_id, emotion, source_region_id
+        SELECT id, chapter_id, idx, text, panel_ids_json, edited, audio_file, duration_ms, input_hash, speaker_id, emotion, source_region_id, audio_engine, audio_voice, audio_config_json
         FROM script_segments
         WHERE chapter_id = ?
         ORDER BY idx ASC
@@ -1185,6 +1204,11 @@ pub async fn list_script_segments(
                 speaker_id: r.get("speaker_id"),
                 emotion: r.get("emotion"),
                 source_region_id: r.get("source_region_id"),
+                audio_engine: r.get("audio_engine"),
+                audio_voice: r.get("audio_voice"),
+                audio_config: r
+                    .get::<Option<String>, _>("audio_config_json")
+                    .and_then(|raw| serde_json::from_str(&raw).ok()),
             }
         })
         .collect())
@@ -1675,7 +1699,7 @@ pub async fn update_script_segment(
     if let Some(pids) = panel_ids {
         let pids_json = serde_json::to_string(pids)?;
         sqlx::query(
-            "UPDATE script_segments SET text = ?, panel_ids_json = ?, edited = 1, input_hash = ?, audio_file = NULL, duration_ms = NULL WHERE id = ?",
+            "UPDATE script_segments SET text = ?, panel_ids_json = ?, edited = 1, input_hash = ?, audio_file = NULL, duration_ms = NULL, audio_engine = NULL, audio_voice = NULL, audio_config_json = NULL WHERE id = ?",
         )
         .bind(text.trim())
         .bind(&pids_json)
@@ -1685,7 +1709,7 @@ pub async fn update_script_segment(
         .await?;
     } else {
         sqlx::query(
-            "UPDATE script_segments SET text = ?, edited = 1, input_hash = ?, audio_file = NULL, duration_ms = NULL WHERE id = ?",
+            "UPDATE script_segments SET text = ?, edited = 1, input_hash = ?, audio_file = NULL, duration_ms = NULL, audio_engine = NULL, audio_voice = NULL, audio_config_json = NULL WHERE id = ?",
         )
         .bind(text.trim())
         .bind(input_hash)
@@ -1696,7 +1720,7 @@ pub async fn update_script_segment(
 
     let r = sqlx::query(
         r#"
-        SELECT id, chapter_id, idx, text, panel_ids_json, edited, audio_file, duration_ms, input_hash, speaker_id, emotion, source_region_id
+        SELECT id, chapter_id, idx, text, panel_ids_json, edited, audio_file, duration_ms, input_hash, speaker_id, emotion, source_region_id, audio_engine, audio_voice, audio_config_json
         FROM script_segments WHERE id = ?
         "#,
     )
@@ -1717,6 +1741,11 @@ pub async fn update_script_segment(
         speaker_id: r.get("speaker_id"),
         emotion: r.get("emotion"),
         source_region_id: r.get("source_region_id"),
+        audio_engine: r.get("audio_engine"),
+        audio_voice: r.get("audio_voice"),
+        audio_config: r
+            .get::<Option<String>, _>("audio_config_json")
+            .and_then(|raw| serde_json::from_str(&raw).ok()),
     })
 }
 
@@ -1726,16 +1755,41 @@ pub async fn update_script_segment_audio(
     audio_rel_path: &str,
     duration_ms: i64,
 ) -> Result<ScriptSegmentRecord> {
-    sqlx::query("UPDATE script_segments SET audio_file = ?, duration_ms = ? WHERE id = ?")
+    update_script_segment_audio_metadata(
+        pool,
+        segment_id,
+        audio_rel_path,
+        duration_ms,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+pub async fn update_script_segment_audio_metadata(
+    pool: &SqlitePool,
+    segment_id: &str,
+    audio_rel_path: &str,
+    duration_ms: i64,
+    engine: Option<&str>,
+    voice: Option<&str>,
+    config: Option<&crate::models::TtsConfig>,
+) -> Result<ScriptSegmentRecord> {
+    let config_json = config.map(serde_json::to_string).transpose()?;
+    sqlx::query("UPDATE script_segments SET audio_file = ?, duration_ms = ?, audio_engine = ?, audio_voice = ?, audio_config_json = ? WHERE id = ?")
         .bind(audio_rel_path)
         .bind(duration_ms)
+        .bind(engine)
+        .bind(voice)
+        .bind(config_json)
         .bind(segment_id)
         .execute(pool)
         .await?;
 
     let r = sqlx::query(
         r#"
-        SELECT id, chapter_id, idx, text, panel_ids_json, edited, audio_file, duration_ms, input_hash, speaker_id, emotion, source_region_id
+        SELECT id, chapter_id, idx, text, panel_ids_json, edited, audio_file, duration_ms, input_hash, speaker_id, emotion, source_region_id, audio_engine, audio_voice, audio_config_json
         FROM script_segments WHERE id = ?
         "#,
     )
@@ -1756,6 +1810,11 @@ pub async fn update_script_segment_audio(
         speaker_id: r.get("speaker_id"),
         emotion: r.get("emotion"),
         source_region_id: r.get("source_region_id"),
+        audio_engine: r.get("audio_engine"),
+        audio_voice: r.get("audio_voice"),
+        audio_config: r
+            .get::<Option<String>, _>("audio_config_json")
+            .and_then(|raw| serde_json::from_str(&raw).ok()),
     })
 }
 

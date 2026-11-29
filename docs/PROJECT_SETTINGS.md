@@ -35,16 +35,28 @@ Tạo lại cùng chế độ giữ các đoạn sửa tay. Với lồng tiếng
 5. Tạo TTS; chỉnh cấu hình tại đây có thể dùng cho lần tạo hiện tại hoặc nhấn **Lưu giọng cho bộ truyện** để làm mặc định.
 6. Tạo lại Timeline sau khi kịch bản/audio thay đổi. Render kiểm tra nguồn để tránh dùng lại timeline chứa audio cũ.
 
+## Bỏ phần mở đầu và xem ảnh lớn
+
+AI Hiểu ảnh tự phân loại tất cả khung: bỏ banner nhóm dịch, quảng cáo, credit và trang chỉ có tiêu đề mà chưa có diễn biến truyện. Khung có diễn biến/thoại vẫn được giữ kể cả có watermark; khung không thoại vẫn có thể là nội dung truyện. Có thể chạy riêng bằng **Khung & Bố cục → AI bỏ phần mở đầu / quảng cáo**. Đây là một lượt phân tích các khung của chương, dùng model Vision đã cấu hình.
+
+Phần bị bỏ được lưu như một lựa chọn, giữ nguyên trang ảnh và khung gốc. Danh sách phần đã bỏ có lý do và nút **Giữ lại** nếu AI nhận diện sai; lựa chọn giữ lại không bị AI ghi đè ở lần sau. Sau khi lọc, bản dịch/kịch bản/video chỉ dùng phần truyện được giữ. Nếu đã có kịch bản, phải xác nhận tạo lại kịch bản rồi tạo lại TTS để tránh đọc lại lời cũ. Khi có phần mở đầu bị loại, kịch bản vào thẳng diễn biến đầu tiên, bỏ lời mở đầu/hook.
+
+Ở Nhập chương, bấm vào thumbnail để mở ảnh lớn. Có **Trước / Sau**, phím **← / →**, **Esc** để đóng và cuộn để đọc ảnh dài. Ở Khung & Bố cục, dùng **Xem ảnh lớn** để xem trang, hoặc nút mắt ở từng khung để xem lớn và chuyển giữa các khung.
+
 Giọng riêng nhân vật dùng engine của dự án. Khi đổi engine, cập nhật tên giọng riêng tương ứng; giọng thuộc engine khác sẽ dùng mặc định cho đến khi được cập nhật.
+
+Engine **Edge TTS** và **VieNeu-TTS** được chọn riêng. Nam Minh/Hoài My thuộc Edge; VieNeu đọc kho preset từ bản SDK trong môi trường Python worker, kèm số giọng và phiên bản thực tế. Liệt kê giọng chỉ đọc manifest đã cài, không tải hoặc khởi tạo model. Nếu chưa cài VieNeu, giao diện báo rõ và không trộn hai giọng Edge vào danh sách VieNeu. Sau khi cài, dùng **Tải lại danh sách giọng**. Từng preset được chuyển vào bước `infer` và khóa cache riêng; mục VieNeu cũ vẫn được hỗ trợ như lựa chọn giọng mặc định.
 
 ## Khả năng biểu cảm
 
 - **Gemini:** nhận chỉ dẫn cảm xúc. Dòng Gemini 2.5 dùng chỉ dẫn trong prompt; dòng 3.8 dùng `speech_metadata.style`, giữ transcript riêng. FFmpeg áp dụng tốc độ, cao độ, âm lượng.
 - **OpenAI / Custom tương thích OpenAI:** gửi `instructions` cho model hỗ trợ như `gpt-4o-mini-tts`. `tts-1`/`tts-1-hd` không nhận tham số này.
-- **Edge:** điều chỉnh nhịp, cao độ và âm lượng theo một số nhãn cảm xúc thông dụng; mức biểu cảm hạn chế hơn engine nhận chỉ dẫn. VieNeu/SAPI dự phòng có thể hỗ trợ ít điều khiển hơn.
+- **Edge:** điều chỉnh nhịp, cao độ và âm lượng theo một số nhãn cảm xúc thông dụng; mức biểu cảm hạn chế hơn engine nhận chỉ dẫn. Chọn đúng Nam Minh hoặc Hoài My; khi Edge lỗi, app báo lỗi và có thể thử lại đúng engine, không đổi sang VieNeu/SAPI hay WAV giả. Chọn VieNeu cần VieNeu được cài trong worker; lỗi VieNeu không đổi sang Edge.
 - **Custom Proxy:** app gửi chỉ dẫn; khả năng chuyển tiếp và chất lượng âm thanh cần kiểm tra với proxy/model thực tế. Các kiểm thử tự động trong repo không chứng minh proxy thực sự chuyển tiếp chỉ dẫn hoặc đánh giá chất lượng nghe.
 
 Cache audio bao gồm chữ sau phát âm, engine, model, giọng, tốc độ, cao độ, âm lượng, chỉ dẫn, cảm xúc, chế độ và người nói. Đường dẫn audio chứa hash để cache video phân biệt các cách đọc.
+
+Cache local mới có chính sách `strict-v1` và xác nhận engine/giọng từ worker. Cache local cũ có thể đã chứa audio dự phòng nên không được dùng lại khi tạo TTS; cache OpenAI/Gemini vẫn giữ hợp đồng cũ. Mỗi file audio mới lưu rõ engine, giọng và cấu hình đã dùng, hiển thị cạnh trình nghe. Chọn giọng khác rồi bấm **Tạo TTS** để áp dụng; audio đã tạo vẫn hiển thị giọng riêng của nó. Lựa chọn đang chỉnh được giữ khi chuyển màn hình trong phiên app; **Lưu giọng cho bộ truyện** để giữ sau khi mở lại app.
 
 ## Nâng cấp và kiểm thử
 

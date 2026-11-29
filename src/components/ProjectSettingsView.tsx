@@ -30,6 +30,7 @@ export function ProjectSettingsView() {
       const saved = await tauriApi.saveProjectSettings({ seriesId: draft.id, name: draft.name,
         sourceLang: draft.source_lang, readingDir: draft.reading_dir, stylePrompt: draft.style_prompt,
         audioMode: draft.audio_mode, settings: draft.project_settings });
+      useAppStore.getState().clearTtsDraft(saved.id);
       setSeriesList(useAppStore.getState().seriesList.map(s => s.id === saved.id ? saved : s));
       setNotice("Đã lưu cài đặt. Khi đổi chế độ, tạo lại kịch bản ở Bước 7 để áp dụng; bản dịch được giữ lại.");
       if (next) setActiveTab("import");

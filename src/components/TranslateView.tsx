@@ -82,14 +82,16 @@ export function TranslateView() {
   }, [selectedSeriesId, selectedChapterId]);
 
   const reloadResults = async (chapterId: string) => {
-    const [regs, c, characterList] = await Promise.all([
+    const [regs, c, characterList, chapterList] = await Promise.all([
       tauriApi.listChapterTextRegions(chapterId),
       tauriApi.getChapterCost(chapterId),
       selectedSeriesId ? tauriApi.listCharacters(selectedSeriesId) : Promise.resolve([]),
+      selectedSeriesId ? tauriApi.listChapters(selectedSeriesId) : Promise.resolve(null),
     ]);
     setRegions(regs);
     setCost(c);
     setSpeakers(characterList);
+    if (chapterList) useAppStore.getState().setChapters(chapterList);
   };
 
   // Show each page's dialogue as soon as its request finishes.
@@ -117,7 +119,7 @@ export function TranslateView() {
     try {
       const res = await tauriApi.runVisionScene(selectedChapterId, redoAll);
       setScenes(res);
-      setNotice(`Đã hiểu ${res.length} khung; AI tự nhận diện người nói, cảm xúc và loại chữ.`);
+      setNotice(`Đã hiểu ${res.length} khung; AI tự nhận diện người nói, cảm xúc, loại chữ và bỏ ${res.filter(s => s.is_story === false).length} khung quảng cáo/credit/tiêu đề khỏi nội dung.`);
     } catch (err) {
       setNotice(`Lỗi AI Vision: ${String(err)}`);
     } finally {

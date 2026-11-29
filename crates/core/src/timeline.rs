@@ -1,13 +1,10 @@
-use crate::db::{
-    get_chapter_by_id, get_series_by_id, list_chapter_panels, list_pages, list_script_segments,
-    slugify, SqlitePool,
-};
+use crate::db::{SqlitePool, get_chapter_by_id, get_series_by_id, list_script_segments, slugify};
 use crate::image_ops::page_artifact_paths;
 use crate::models::{
     MotionPreset, Page, PanelBbox, TimelineClip, TimelineDocument, TimelineSegment,
 };
-use crate::workspace::{write_atomic, Workspace};
-use anyhow::{anyhow, Result};
+use crate::workspace::{Workspace, write_atomic};
+use anyhow::{Result, anyhow};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -43,20 +40,29 @@ pub async fn build_chapter_timeline(
     ws: &Workspace,
     chapter_id: &str,
 ) -> Result<TimelineDocument> {
-    let chapter = get_chapter_by_id(pool, chapter_id).await?.ok_or_else(|| anyhow!("Không tìm thấy chương."))?;
-    let series = get_series_by_id(pool, &chapter.series_id).await?.ok_or_else(|| anyhow!("Không tìm thấy bộ truyện."))?;
-    if chapter.audio_mode.unwrap_or(series.audio_mode) != chapter.script_audio_mode {
-        return Err(anyhow!("Chế độ audio đã đổi. Hãy tạo lại kịch bản và audio trước khi dựng timeline."));
+    let chapter = get_chapter_by_id(pool, chapter_id)
+        .await?
+        .ok_or_else(|| anyhow!("Không tìm thấy chương."))?;
+    let series = get_series_by_id(pool, &chapter.series_id)
+        .await?
+        .ok_or_else(|| anyhow!("Không tìm thấy bộ truyện."))?;
+    if chapter.audio_mode.unwrap_or(series.audio_mode) != chapter.script_audio_mode
+        || chapter.story_revision != chapter.script_story_revision
+    {
+        return Err(anyhow!(
+            "Chế độ audio đã đổi. Hãy tạo lại kịch bản và audio trước khi dựng timeline."
+        ));
     }
     let segments = list_script_segments(pool, chapter_id).await?;
     if segments.is_empty() {
         return Err(anyhow!("Chưa có đoạn kịch bản nào để dựng timeline."));
     }
-    let pages = list_pages(pool, chapter_id, ws.root()).await?;
+    let story = crate::story::load_story_material(pool, ws, chapter_id).await?;
+    let pages = story.pages;
     if pages.is_empty() {
         return Err(anyhow!("Chương chưa có trang ảnh nào."));
     }
-    let panels = list_chapter_panels(pool, chapter_id).await?;
+    let panels = story.panels;
 
     let best_image_for_page = |page: &Page| -> String {
         let paths = page_artifact_paths(ws, page);
@@ -160,7 +166,11 @@ pub async fn build_chapter_timeline(
             let slice = &all_units[start_idx..end_idx];
 
             // Distribute segment time proportionally to each unit's height so scroll speed stays consistent
-            let total_h: f64 = slice.iter().map(|u| (u.h.max(1)) as f64).sum::<f64>().max(1.0);
+            let total_h: f64 = slice
+                .iter()
+                .map(|u| (u.h.max(1)) as f64)
+                .sum::<f64>()
+                .max(1.0);
             let mut assigned_ms = 0u64;
             for (ci, unit) in slice.iter().enumerate() {
                 let clip_dur = if ci == slice.len() - 1 {
@@ -218,18 +228,35 @@ pub async fn build_chapter_timeline(
 }
 
 /// A saved timeline must never render an obsolete script or a superseded audio file.
-pub async fn validate_timeline_sources(pool: &SqlitePool, ws: &Workspace, timeline: &TimelineDocument) -> Result<()> {
-    let chapter = get_chapter_by_id(pool, &timeline.chapter_id).await?.ok_or_else(|| anyhow!("Không tìm thấy chương."))?;
-    let series = get_series_by_id(pool, &chapter.series_id).await?.ok_or_else(|| anyhow!("Không tìm thấy bộ truyện."))?;
+pub async fn validate_timeline_sources(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    timeline: &TimelineDocument,
+) -> Result<()> {
+    let chapter = get_chapter_by_id(pool, &timeline.chapter_id)
+        .await?
+        .ok_or_else(|| anyhow!("Không tìm thấy chương."))?;
+    let series = get_series_by_id(pool, &chapter.series_id)
+        .await?
+        .ok_or_else(|| anyhow!("Không tìm thấy bộ truyện."))?;
     let rows = list_script_segments(pool, &timeline.chapter_id).await?;
     let matches = chapter.audio_mode.unwrap_or(series.audio_mode) == chapter.script_audio_mode
+        && chapter.story_revision == chapter.script_story_revision
         && rows.len() == timeline.segments.len()
         && rows.iter().zip(&timeline.segments).all(|(row, seg)| {
-            let audio = row.audio_file.as_ref().map(|file| ws.root().join(file).display().to_string());
-            row.id == seg.segment_id && row.text == seg.text && row.idx == seg.idx && audio == seg.audio_abs_path
+            let audio = row
+                .audio_file
+                .as_ref()
+                .map(|file| ws.root().join(file).display().to_string());
+            row.id == seg.segment_id
+                && row.text == seg.text
+                && row.idx == seg.idx
+                && audio == seg.audio_abs_path
         });
     if !matches {
-        return Err(anyhow!("Kịch bản hoặc audio đã thay đổi. Hãy tạo audio cần thiết và dựng lại Timeline trước khi render."));
+        return Err(anyhow!(
+            "Kịch bản hoặc audio đã thay đổi. Hãy tạo audio cần thiết và dựng lại Timeline trước khi render."
+        ));
     }
     Ok(())
 }

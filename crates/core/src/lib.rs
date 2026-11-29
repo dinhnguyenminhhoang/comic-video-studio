@@ -10,6 +10,7 @@ pub mod project;
 pub mod render;
 pub mod secrets;
 pub mod settings;
+pub mod story;
 pub mod timeline;
 pub mod tts;
 pub mod web_import;

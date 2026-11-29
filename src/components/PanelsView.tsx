@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   Filter,
+  Eye,
   Loader2,
   Lock,
   Save,
@@ -15,11 +16,13 @@ import {
   tauriApi,
   toAssetUrl,
   type PanelRecord,
+  type VisualDecision,
 } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
+import { ImagePreview } from "./ImagePreview";
 
 export function PanelsView() {
-  const { seriesList, selectedSeriesId, selectedChapterId, pages } =
+  const { seriesList, selectedSeriesId, selectedChapterId, pages, setChapters } =
     useAppStore();
 
   const [selectedPageIdx, setSelectedPageIdx] = useState(0);
@@ -28,6 +31,14 @@ export function PanelsView() {
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [decisions, setDecisions] = useState<VisualDecision[]>([]);
+  const [preview, setPreview] = useState<{ mode: "page" | "panel"; index: number } | null>(null);
+  useEffect(() => {
+    let active = true;
+    setDecisions([]); setPreview(null);
+    if (isTauriRuntime() && selectedChapterId) tauriApi.listVisualDecisions(selectedChapterId).then(list => { if (active) setDecisions(list); }).catch(err => { if (active) setNotice(String(err)); });
+    return () => { active = false; };
+  }, [selectedChapterId]);
 
   // Drag-to-draw state (in natural image coordinates)
   const overlayRef = useRef<HTMLDivElement | null>(null);
@@ -102,9 +113,11 @@ export function PanelsView() {
   const handleFilterNonStory = async () => {
     if (!isTauriRuntime() || !selectedChapterId) return;
     setBusy(true);
-    setNotice("AI Vision đang kiểm tra các khung đầu & cuối để lọc banner/quảng cáo...");
+    setNotice("AI đang phân tích các khung để bỏ quảng cáo, credit và phần tiêu đề chưa vào truyện...");
     try {
       const res = await tauriApi.filterNonStoryPanels(selectedChapterId);
+      setDecisions(await tauriApi.listVisualDecisions(selectedChapterId));
+      if (currentSeries) setChapters(await tauriApi.listChapters(currentSeries.id));
       if (currentPage) {
         const refreshed = await tauriApi.listPagePanels(currentPage.id);
         setPanels(refreshed);
@@ -112,7 +125,7 @@ export function PanelsView() {
       if (res.removed_count > 0) {
         const reasons = res.removed.map((r) => r.reason).join("; ");
         setNotice(
-          `AI đã kiểm tra ${res.checked_count} khung và tự động cắt bỏ ${res.removed_count} khung quảng cáo/credit (${reasons}).`
+          `AI đã kiểm tra ${res.checked_count} khung và bỏ ${res.removed_count} khung khỏi nội dung đọc/video (${reasons}). Ảnh gốc vẫn được giữ.`
         );
       } else {
         setNotice(`AI đã kiểm tra ${res.checked_count} khung — không phát hiện banner quảng cáo nào.`);
@@ -122,6 +135,16 @@ export function PanelsView() {
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleRestoreVisual = async (visualId: string) => {
+    if (!selectedChapterId) return;
+    setBusy(true);
+    try {
+      setDecisions(await tauriApi.restoreVisual(selectedChapterId, visualId));
+      if (currentSeries) setChapters(await tauriApi.listChapters(currentSeries.id));
+      setNotice("Đã giữ lại khung. Tạo lại kịch bản và audio để áp dụng.");
+    } catch (err) { setNotice(String(err)); } finally { setBusy(false); }
   };
 
   const handleSavePanels = async () => {
@@ -232,6 +255,9 @@ export function PanelsView() {
 
   return (
     <div className="space-y-4">
+      {preview && <ImagePreview initialIndex={preview.index} onClose={() => setPreview(null)} images={preview.mode === "page"
+        ? pages.map((p, index) => ({ id: p.id, src: toAssetUrl(p.abs_path), title: `Trang ${index + 1}`, width: p.width, height: p.height }))
+        : panels.map((p, index) => ({ id: p.id, src: toAssetUrl(currentPage.abs_path), title: `Khung ${index + 1} · Trang ${selectedPageIdx + 1}`, width: currentPage.width, height: currentPage.height, bbox: p.bbox }))} />}
       {notice && (
         <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-4 py-2 text-xs text-indigo-200">
           {notice}
@@ -281,11 +307,12 @@ export function PanelsView() {
           <button
             type="button"
             onClick={handleFilterNonStory}
-            disabled={busy}
+            disabled={busy || dirty}
+            title={dirty ? "Lưu khung trước khi AI phân tích" : "AI tự nhận diện phần không thuộc diễn biến truyện"}
             className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
           >
             <Filter className="h-3.5 w-3.5" />
-            AI lọc quảng cáo/credit
+            AI bỏ phần mở đầu / quảng cáo
           </button>
           <button
             type="button"
@@ -299,11 +326,21 @@ export function PanelsView() {
         </div>
       </div>
 
+      {decisions.some(d => d.excluded) && <section className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/5 p-4">
+        <h3 className="text-sm font-medium text-amber-200">Đã bỏ khỏi nội dung đọc và video ({decisions.filter(d => d.excluded).length})</h3>
+        {decisions.filter(d => d.excluded).map(d => <div key={d.visual_id} className="flex items-center justify-between gap-3 text-xs">
+          <span className="text-zinc-300">Trang {(pages.find(p => p.id === d.page_id)?.idx ?? 0) + 1}: {d.reason || "Phần mở đầu không có diễn biến truyện"}</span>
+          <button disabled={busy} className="shrink-0 rounded border border-zinc-700 px-2 py-1 text-indigo-300 disabled:opacity-40" onClick={() => handleRestoreVisual(d.visual_id)}>Giữ lại</button>
+        </div>)}
+        <p className="text-xs text-zinc-500">Ảnh gốc còn nguyên. Sau khi đổi phần giữ/bỏ, tạo lại kịch bản và giọng đọc.</p>
+      </section>}
+
       {/* Main split: Interactive Canvas + Panel Order List */}
       <div className="grid gap-4 lg:grid-cols-12">
         <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 lg:col-span-8">
           <div className="mb-2 flex items-center justify-between text-[11px] text-zinc-400">
             <span>Kéo chuột trên ảnh để vẽ thêm khung mới (tự động khóa)</span>
+            <button type="button" onClick={() => setPreview({ mode: "page", index: selectedPageIdx })} className="text-indigo-300">Xem ảnh lớn</button>
             <span className="font-mono">
               {currentPage.width}×{currentPage.height}px
             </span>
@@ -410,11 +447,13 @@ export function PanelsView() {
                     <div className="font-mono font-semibold text-zinc-100">
                       Khung #{idx + 1}
                     </div>
+                    {decisions.some(d => d.visual_id === panel.id && d.excluded) && <div className="text-[11px] text-amber-300">AI đã bỏ khỏi nội dung</div>}
                     <div className="font-mono text-[11px] text-zinc-500">
                       ({panel.bbox.x}, {panel.bbox.y}) · {panel.bbox.w}×{panel.bbox.h}
                     </div>
                   </div>
                   <div className="flex items-center gap-1">
+                    <button type="button" aria-label={`Xem lớn khung ${idx + 1}`} title="Xem khung lớn" onClick={e => { e.stopPropagation(); setPreview({ mode: "panel", index: idx }); }} className="rounded p-1 text-indigo-300 hover:bg-zinc-800"><Eye className="h-3.5 w-3.5" /></button>
                     <button
                       type="button"
                       onClick={(e) => {

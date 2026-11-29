@@ -19,7 +19,7 @@ from comic_worker import __version__
 from comic_worker.inpaint import inpaint_page
 from comic_worker.panels import split_panels
 from comic_worker.text_detect import detect_and_ocr_page
-from comic_worker.tts_local import synthesize_local_tts
+from comic_worker.tts_local import synthesize_local_tts, list_local_tts_voices
 
 logger = logging.getLogger("comic_worker")
 
@@ -125,13 +125,11 @@ def handle_tts_synthesize(params: dict[str, Any]) -> dict[str, Any]:
     out_path = Path(params["out"])
     voice = str(params.get("voice", "default"))
     speed = float(params.get("speed", 1.0))
-    allow_sapi = bool(params.get("allow_system_sapi", True))
     return synthesize_local_tts(
         text=text,
         out_path=out_path,
         voice=voice,
         speed=speed,
-        allow_system_sapi=allow_sapi,
         pitch=float(params.get("pitch", 0.0)),
         volume=float(params.get("volume", 1.0)),
     )
@@ -143,6 +141,7 @@ METHODS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "ocr_page": handle_ocr_page,
     "inpaint_page": handle_inpaint_page,
     "tts_synthesize": handle_tts_synthesize,
+    "tts_list_voices": lambda params: list_local_tts_voices(str(params.get("engine", "edge"))),
 }
 
 
