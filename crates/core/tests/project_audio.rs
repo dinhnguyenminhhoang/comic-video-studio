@@ -443,6 +443,59 @@ async fn audio_identity_roundtrips_and_is_cleared_after_a_script_edit() {
 }
 
 #[tokio::test]
+#[ignore = "Requires installed VieNeu model and FFmpeg; run with COMIC_WORKER_PYTHON and HF_HUB_OFFLINE=1"]
+async fn live_vieneu_preset_uses_selected_voice_through_full_rust_pipeline() {
+    let f = Fixture::new().await;
+    let rows = replace_script_segments_for_panels(
+        &f.pool,
+        &f.chapter.id,
+        &["talk".into()],
+        &["talk".into()],
+        &[(
+              "Cả hai phe đều nghĩ mình nắm đằng chuôi, nhưng ván cờ này rốt cuộc là do ai sắp đặt? Giữa lúc căng thẳng tột độ, cả Trác Phàm lẫn Bách Lý Kinh Vĩ chợt giật mình nhận ra, đối phương căn bản không hề bày ra bố cục này.".into(),
+            vec!["talk".into()],
+            "live".into(),
+        )],
+    )
+    .await
+    .unwrap();
+    let cfg = TtsConfig {
+        voice: "vieneu:Trúc Ly".into(),
+        speed: 1.15,
+        ..Default::default()
+    };
+    update_segment_delivery(&f.pool, &f.chapter.id, &rows[0].id, None, "hồi hộp")
+        .await
+        .unwrap();
+    let engine = JobEngine::new(f.pool.clone(), ResourceLimits::default());
+    let result = pipeline_core::tts::synthesize_segment_tts(
+        &f.pool,
+        &f.ws,
+        &engine,
+        &f.chapter.id,
+        &rows[0].id,
+        &cfg,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.audio_voice.as_deref(), Some("vieneu:Trúc Ly"));
+    assert_eq!(result.audio_engine.as_deref(), Some("vieneu_tts"));
+    assert_eq!(result.audio_config.as_ref().unwrap().speed, 1.15);
+    assert!(
+        (5_000..22_000).contains(&result.duration_ms.unwrap()),
+        "A 50-syllable segment must not be stretched to 37 seconds: {:?}",
+        result.duration_ms
+    );
+    let audio = f.ws.root().join(result.audio_file.as_ref().unwrap());
+    assert!(std::fs::metadata(audio).unwrap().len() > 1000);
+    println!(
+        "Live VieNeu preset verified offline, duration={}ms",
+        result.duration_ms.unwrap()
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn changing_project_pronunciation_invalidates_saved_audio() {
     let f = Fixture::new().await;
     f.dialogues().await;

@@ -47,6 +47,8 @@ Giọng riêng nhân vật dùng engine của dự án. Khi đổi engine, cập
 
 Engine **Edge TTS** và **VieNeu-TTS** được chọn riêng. Nam Minh/Hoài My thuộc Edge; VieNeu đọc kho preset từ bản SDK trong môi trường Python worker, kèm số giọng và phiên bản thực tế. Liệt kê giọng chỉ đọc manifest đã cài, không tải hoặc khởi tạo model. Nếu chưa cài VieNeu, giao diện báo rõ và không trộn hai giọng Edge vào danh sách VieNeu. Sau khi cài, dùng **Tải lại danh sách giọng**. Từng preset được chuyển vào bước `infer` và khóa cache riêng; mục VieNeu cũ vẫn được hỗ trợ như lựa chọn giọng mặc định.
 
+Phần cài đặt local được khai báo bằng extra `vieneu` trong `worker/pyproject.toml`, khóa SDK ở `vieneu==3.8.5`. Để cài/khôi phục môi trường này dùng `uv sync --project worker --extra vieneu --inexact` (thêm `--extra dev` khi cần công cụ test). Khi chạy `uv sync` ở chế độ đồng bộ chính xác, nhớ chọn extra `vieneu` để giữ SDK. Model CPU/ONNX được lưu ở cache Hugging Face của người dùng, không đi qua OpenAI/Gemini. VieNeu áp dụng tốc độ/cao độ/âm lượng của app qua FFmpeg sau khi sinh giọng.
+
 ## Khả năng biểu cảm
 
 - **Gemini:** nhận chỉ dẫn cảm xúc. Dòng Gemini 2.5 dùng chỉ dẫn trong prompt; dòng 3.8 dùng `speech_metadata.style`, giữ transcript riêng. FFmpeg áp dụng tốc độ, cao độ, âm lượng.
@@ -57,6 +59,8 @@ Engine **Edge TTS** và **VieNeu-TTS** được chọn riêng. Nam Minh/Hoài My
 Cache audio bao gồm chữ sau phát âm, engine, model, giọng, tốc độ, cao độ, âm lượng, chỉ dẫn, cảm xúc, chế độ và người nói. Đường dẫn audio chứa hash để cache video phân biệt các cách đọc.
 
 Cache local mới có chính sách `strict-v1` và xác nhận engine/giọng từ worker. Cache local cũ có thể đã chứa audio dự phòng nên không được dùng lại khi tạo TTS; cache OpenAI/Gemini vẫn giữ hợp đồng cũ. Mỗi file audio mới lưu rõ engine, giọng và cấu hình đã dùng, hiển thị cạnh trình nghe. Chọn giọng khác rồi bấm **Tạo TTS** để áp dụng; audio đã tạo vẫn hiển thị giọng riêng của nó. Lựa chọn đang chỉnh được giữ khi chuyển màn hình trong phiên app; **Lưu giọng cho bộ truyện** để giữ sau khi mở lại app.
+
+Khi chỉnh cao độ sau chuẩn hóa loudness, app đưa âm thanh về 48 kHz ngay sau `loudnorm` rồi mới dùng `asetrate`: `loudnorm` có thể nâng nội bộ lên 192 kHz, nên bỏ bước này sẽ khiến audio chậm/trầm khoảng 4 lần. Cache VieNeu trước bản sửa và cache API có chỉnh cao độ trước bản sửa được tách phiên bản để tránh dùng lại audio sai. Bài test FFmpeg kiểm tra cả thời lượng lẫn tần số thật; bài test VieNeu offline dùng đoạn khoảng 50 tiếng có nhãn hồi hộp và kiểm tra giới hạn thời lượng.
 
 ## Nâng cấp và kiểm thử
 

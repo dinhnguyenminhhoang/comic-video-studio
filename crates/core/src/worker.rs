@@ -1,6 +1,6 @@
 use crate::models::{WorkerEvent, WorkerRequest};
 use crate::process_group::ProcessGroup;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

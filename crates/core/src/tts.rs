@@ -30,13 +30,13 @@ pub fn tts_cache_key(text: &str, cfg: &TtsConfig) -> String {
         let mut canonical = cfg.clone();
         canonical.voice = normalized_local_voice(&cfg.voice);
         return sha256_hex(
-            json!({"version": 3, "policy": "strict-v1", "text": text.trim(), "config": canonical})
+            json!({"version": if is_vieneu_voice(&canonical.voice) { 5 } else { 3 }, "policy": "strict-v1", "text": text.trim(), "config": canonical})
                 .to_string()
                 .as_bytes(),
         );
     }
     sha256_hex(
-        serde_json::json!({"version": 2, "text": text.trim(), "config": cfg})
+        serde_json::json!({"version": if cfg.pitch != 0.0 { 3 } else { 2 }, "text": text.trim(), "config": cfg})
             .to_string()
             .as_bytes(),
     )
@@ -58,6 +58,10 @@ pub fn normalized_local_voice(voice: &str) -> String {
     }
 }
 
+fn is_vieneu_voice(voice: &str) -> bool {
+    voice == "vieneu" || voice.starts_with("vieneu:")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct LocalVoiceIdentity {
     engine: String,
@@ -68,7 +72,7 @@ struct LocalVoiceIdentity {
 fn expected_local_identity(cfg: &TtsConfig) -> LocalVoiceIdentity {
     let voice = normalized_local_voice(&cfg.voice);
     LocalVoiceIdentity {
-        engine: if voice == "vieneu" || voice.starts_with("vieneu:") {
+        engine: if is_vieneu_voice(&voice) {
             "vieneu_tts"
         } else {
             "edge_tts"
@@ -474,12 +478,13 @@ async fn postprocess_wav_with_ffmpeg(
     final_wav: &Path,
     cfg: &TtsConfig,
 ) -> Result<()> {
+    let local_vieneu = cfg.backend == TtsBackend::Local && is_vieneu_voice(&cfg.voice);
     let (ffmpeg_opt, _) = resolve_ffmpeg_binaries();
     let Some(ffmpeg) = ffmpeg_opt else {
-        if cfg.backend != TtsBackend::Local
+        if (cfg.backend != TtsBackend::Local || local_vieneu)
             && (cfg.pitch != 0.0
                 || cfg.volume != 1.0
-                || (cfg.backend == TtsBackend::Gemini && cfg.speed != 1.0))
+                || ((cfg.backend == TtsBackend::Gemini || local_vieneu) && cfg.speed != 1.0))
         {
             return Err(anyhow!(
                 "Cần FFmpeg để áp dụng tốc độ/cao độ/âm lượng đã chọn."
@@ -495,8 +500,10 @@ async fn postprocess_wav_with_ffmpeg(
         std::fs::create_dir_all(parent)?;
     }
 
-    let mut filter = "aresample=48000,silenceremove=start_periods=1:start_silence=0.15:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_silence=0.15:start_threshold=-45dB,areverse,loudnorm=I=-16:TP=-1.5:LRA=11".to_string();
-    if cfg.backend != TtsBackend::Local {
+    // loudnorm's dynamic mode internally upsamples to 192 kHz. Restore 48 kHz BEFORE
+    // asetrate, otherwise the pitch filter reinterprets 192 kHz PCM at 48 kHz (4x slow).
+    let mut filter = "aresample=48000,silenceremove=start_periods=1:start_silence=0.15:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_silence=0.15:start_threshold=-45dB,areverse,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000".to_string();
+    if cfg.backend != TtsBackend::Local || local_vieneu {
         let ratio = 2.0_f32.powf(cfg.pitch / 12.0);
         if cfg.pitch != 0.0 {
             filter.push_str(&format!(
@@ -504,7 +511,7 @@ async fn postprocess_wav_with_ffmpeg(
                 1.0 / ratio
             ));
         }
-        if cfg.backend == TtsBackend::Gemini {
+        if cfg.backend == TtsBackend::Gemini || local_vieneu {
             filter.push_str(&format!(",atempo={}", cfg.speed));
         }
     }
@@ -965,6 +972,33 @@ mod tests {
     }
 
     #[test]
+    fn caches_from_the_wrong_sample_rate_pitch_pipeline_are_not_reused() {
+        let local = TtsConfig {
+            voice: "vieneu:Trúc Ly".into(),
+            pitch: -0.24,
+            ..Default::default()
+        };
+        let old_local = sha256_hex(
+            json!({"version":4,"policy":"strict-v1","text":"Text","config":local})
+                .to_string()
+                .as_bytes(),
+        );
+        assert_ne!(tts_cache_key("Text", &local), old_local);
+        let paid = TtsConfig {
+            backend: TtsBackend::OpenAi,
+            voice: "alloy".into(),
+            pitch: 1.0,
+            ..Default::default()
+        };
+        let old_paid = sha256_hex(
+            json!({"version":2,"text":"Text","config":paid})
+                .to_string()
+                .as_bytes(),
+        );
+        assert_ne!(tts_cache_key("Text", &paid), old_paid);
+    }
+
+    #[test]
     fn vieneu_presets_use_vieneu_engine_and_distinct_cache_entries() {
         let first = TtsConfig {
             voice: "vieneu:Trúc Ly".into(),
@@ -987,5 +1021,77 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires FFmpeg; exercises real PCM duration and frequency, no network/model"]
+    async fn postprocess_pitch_preserves_duration_and_frequency() {
+        let root = std::env::temp_dir().join(format!("tts-pitch-rate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let raw = root.join("tone.wav");
+        let pcm = (0..96_000)
+            .flat_map(|i| {
+                let sample =
+                    ((i as f64 * 440.0 * std::f64::consts::TAU / 48_000.0).sin() * 8000.0) as i16;
+                sample.to_le_bytes()
+            })
+            .collect::<Vec<_>>();
+        std::fs::write(&raw, wrap_pcm16_as_wav(&pcm, 48_000, 1)).unwrap();
+        for (n, (backend, voice, speed, pitch)) in [
+            (TtsBackend::Local, "vieneu:Trúc Ly", 1.0948, -0.24),
+            (TtsBackend::Local, "vieneu:Trúc Ly", 1.25, 2.0),
+            (TtsBackend::Gemini, "Kore", 1.2, -1.0),
+            (TtsBackend::OpenAi, "alloy", 1.0, 1.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cfg = TtsConfig {
+                backend,
+                voice: voice.into(),
+                speed,
+                pitch,
+                ..Default::default()
+            };
+            let output = root.join(format!("case-{n}.wav"));
+            postprocess_wav_with_ffmpeg(&raw, &output, &cfg)
+                .await
+                .unwrap();
+            let bytes = std::fs::read(output).unwrap();
+            let actual_ms = parse_wav_duration_ms(&bytes).unwrap() as f64;
+            let expected_ms = 2000.0 / speed as f64;
+            assert!(
+                (actual_ms - expected_ms).abs() < 200.0,
+                "{backend:?}: duration {actual_ms}ms, expected {expected_ms}ms"
+            );
+            let mut offset = 12;
+            let mut samples = Vec::new();
+            while offset + 8 <= bytes.len() {
+                let length =
+                    u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+                if &bytes[offset..offset + 4] == b"data" {
+                    samples = bytes[offset + 8..(offset + 8 + length).min(bytes.len())]
+                        .chunks_exact(2)
+                        .map(|s| i16::from_le_bytes([s[0], s[1]]))
+                        .collect();
+                    break;
+                }
+                offset += 8 + length + length % 2;
+            }
+            assert!(samples.len() > 10_000);
+            let middle = &samples[4800..samples.len() - 4800];
+            let crossings = middle.windows(2).filter(|s| s[0] <= 0 && s[1] > 0).count();
+            let frequency = crossings as f64 * 48_000.0 / middle.len() as f64;
+            let expected_hz = 440.0 * 2.0_f64.powf(pitch as f64 / 12.0);
+            assert!(
+                (frequency - expected_hz).abs() < expected_hz * 0.03,
+                "{backend:?}: frequency {frequency}, expected {expected_hz}"
+            );
+            println!(
+                "{backend:?}: {actual_ms}ms; pitch {frequency:.1}Hz (expected {expected_hz:.1}Hz)"
+            );
+        }
+        assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
