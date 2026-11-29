@@ -5,7 +5,9 @@ use crate::ai::batch::{
 };
 use crate::ai::pricing::estimate_cost_usd;
 use crate::ai::prompts::load_prompt;
-use crate::ai::providers::{HttpLlmProvider, generate_validated_json, prepare_image_jpeg_base64};
+use crate::ai::providers::{
+    HttpLlmProvider, InvalidOutput, generate_validated_json, prepare_image_jpeg_base64,
+};
 use crate::ai::{ChatMessage, ContentPart, UnifiedRequest};
 use crate::db::{
     SqlitePool, VisionPanelDialogues, apply_ai_translations, apply_vision_dialogues,
@@ -54,6 +56,10 @@ const RECONNECT_DELAY_SECS: u64 = 10;
 
 pub(crate) fn classify_llm_error(err: anyhow::Error) -> JobError {
     let msg = err.to_string();
+    // It quotes the model, whose words must not be mistaken for a network error.
+    if err.downcast_ref::<InvalidOutput>().is_some() {
+        return JobError::Permanent(msg);
+    }
     let chain = format!("{err:#}");
     if is_transient_error(&chain) {
         JobError::Retryable {
@@ -67,7 +73,24 @@ pub(crate) fn classify_llm_error(err: anyhow::Error) -> JobError {
 
 #[derive(Debug, Deserialize, Serialize)]
 struct VisionBatchOutput {
+    #[serde(deserialize_with = "explained_panels")]
     panels: Vec<AnalyzedScenePanel>,
+}
+
+/// Single panels that were excluded without a reason are asked for again on their own. When
+/// the answer holds nothing else, it is refused as a whole so that it can be corrected.
+fn explained_panels<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<AnalyzedScenePanel>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let panels = Vec::<AnalyzedScenePanel>::deserialize(deserializer)?;
+    let unexplained = |p: &AnalyzedScenePanel| !p.is_story && p.skip_reason.trim().is_empty();
+    if !panels.is_empty() && panels.iter().all(unexplained) {
+        return Err(serde::de::Error::missing_field("skip_reason"));
+    }
+    Ok(panels)
 }
 
 /// Require an explicit keep/skip decision in new AI responses while allowing old scene files.
@@ -75,11 +98,24 @@ struct VisionBatchOutput {
 struct AnalyzedScenePanel {
     panel_id: String,
     scene_summary: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     characters: Vec<String>,
+    /// Only a fallback for dialogue lines, which are checked on their own.
+    #[serde(default, deserialize_with = "null_as_default")]
     emotion: String,
     dialogues: Vec<crate::models::SceneDialogue>,
     is_story: bool,
+    /// Checked to be present whenever a panel is excluded.
+    #[serde(default, deserialize_with = "null_as_default")]
     skip_reason: String,
+}
+
+fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl From<AnalyzedScenePanel> for ScenePanelSummary {
@@ -100,44 +136,19 @@ type TranslateItem = crate::models::DialogueTranslation;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct TranslateBatchOutput {
-    #[serde(deserialize_with = "translation_list")]
     translations: Vec<TranslateItem>,
 }
 
-/// The requested shape is an array, but some models answer with an object keyed by
-/// `region_id`, a single entry, or the array wrapped in one more object. All of these carry
-/// the same facts. Entries that lack required fields are still rejected.
-fn translation_list<'de, D>(deserializer: D) -> std::result::Result<Vec<TranslateItem>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error;
-    use serde_json::Value;
-    let rows = match Value::deserialize(deserializer)? {
-        Value::Array(rows) => rows,
-        Value::Object(map) if map.contains_key("region_id") => vec![Value::Object(map)],
-        Value::Object(map) if map.len() == 1 && map.values().all(Value::is_array) => map
-            .into_iter()
-            .filter_map(|(_, value)| match value {
-                Value::Array(rows) => Some(rows),
-                _ => None,
-            })
-            .flatten()
-            .collect(),
-        Value::Object(map) => map
-            .into_iter()
-            .map(|(id, mut row)| {
-                if let Some(fields) = row.as_object_mut() {
-                    fields.entry("region_id").or_insert(id.into());
-                }
-                row
-            })
-            .collect(),
-        _ => return Err(D::Error::custom("`translations` must be an array")),
-    };
-    rows.into_iter()
-        .map(|row| serde_json::from_value(row).map_err(D::Error::custom))
-        .collect()
+/// An empty answer must not erase the translation made while reading the image.
+fn has_text(region: &TextRegionRecord, item: &TranslateItem) -> bool {
+    !item.translation.trim().is_empty() || item.text_kind == "sfx" || region.edited
+}
+
+fn is_usable(region: &TextRegionRecord, item: &TranslateItem) -> bool {
+    item.region_id == region.id
+        && !item.emotion.trim().is_empty()
+        && ["dialogue", "narration", "sfx"].contains(&item.text_kind.as_str())
+        && has_text(region, item)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -487,7 +498,7 @@ async fn vision_chapter(
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "region_id": { "type": "string" },
+                                    "region_id": { "type": ["string", "null"] },
                                     "speaker": { "type": ["string", "null"] },
                                     "text_original": { "type": "string" },
                                     "text_vi": { "type": "string" },
@@ -571,16 +582,16 @@ async fn vision_chapter(
                     |chunk, _done| {
                         let mut parts = vec![ContentPart {
                             text: Some(format!(
-                                "Series: {}\nGlossary: {}\nCharacters: {}\nAnalyze the following {} panel images in order. Return one entry for every Panel ID and keep each scene_summary under 40 words. OCR regions list `box` as [x1,y1,x2,y2] on a 0-1000 scale of that panel image: reuse a region_id for the text found in its box, and omit region_id for text without a listed region.",
-                                series.name, "See continuity context", char_context, chunk.len()
+                                "Bộ truyện: {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory): {}\n\nDưới đây là {} khung cần phân tích. Mỗi khung gồm một dòng thông tin, rồi đến ảnh của khung đó. Mảng `panels` phải có đúng {} phần tử, theo đúng thứ tự này. scene_summary dưới 40 từ.",
+                                series.name, char_context, chunk.len(), chunk.len()
                             )),
                             image_path: None,
                         }];
                         for item in chunk {
                             parts.push(ContentPart {
                                 text: Some(format!(
-                                    "Panel ID: {} (Page ID: {}) | Existing OCR regions: {}",
-                                    item.panel_id, item.page_id, item.ocr_desc
+                                    "panel_id: {} | Vùng chữ có sẵn: {}",
+                                    item.panel_id, item.ocr_desc
                                 )),
                                 image_path: None,
                             });
@@ -1073,9 +1084,10 @@ async fn translate_chapter(
                             role: "user".into(),
                             parts: vec![ContentPart {
                                 text: Some(format!(
-                                    "Series: {}\nGlossary (must follow strictly): {}\nDialogues to translate to Vietnamese:\n{}",
+                                    "Bộ truyện: {}\nDịch đúng {} câu trong `items` sang tiếng Việt. Mảng `translations` phải có đúng {} phần tử, mỗi region_id trong `items` xuất hiện một lần. Dữ liệu (JSON):\n{}",
                                     series.name,
-                                    "See continuity context",
+                                    chunk.len(),
+                                    chunk.len(),
                                     payload(chunk)
                                 )),
                                 image_path: None,
@@ -1088,7 +1100,7 @@ async fn translate_chapter(
                     |chunk, output| {
                         chunk
                             .iter()
-                            .filter(|r| !output.translations.iter().any(|t| t.region_id == r.id && !t.emotion.trim().is_empty() && ["dialogue", "narration", "sfx"].contains(&t.text_kind.as_str())))
+                            .filter(|r| !output.translations.iter().any(|t| is_usable(r, t)))
                             .cloned()
                             .collect()
                     },
@@ -1096,10 +1108,20 @@ async fn translate_chapter(
                 .await
                 .map_err(classify_llm_error)?;
 
-                let result: Vec<TranslateItem> = outputs
-                    .into_iter()
-                    .flat_map(|o| o.translations)
-                    .filter(|t| unit.items.iter().any(|r| r.id == t.region_id))
+                // A line that was asked again has several answers: a usable one wins, and one
+                // without text is dropped. Other faults are kept, to be reported when saving.
+                let answers: Vec<TranslateItem> =
+                    outputs.into_iter().flat_map(|o| o.translations).collect();
+                let result: Vec<TranslateItem> = unit
+                    .items
+                    .iter()
+                    .filter_map(|r| {
+                        let mut mine = answers.iter().rev().filter(|t| t.region_id == r.id);
+                        mine.clone()
+                            .find(|t| is_usable(r, t))
+                            .or_else(|| mine.find(|t| has_text(r, t)))
+                            .cloned()
+                    })
                     .collect();
                 serde_json::to_string(&result).map_err(|e| JobError::Permanent(e.to_string()))
             };
@@ -1475,7 +1497,7 @@ pub async fn run_generate_script_confirmed(
             let (provider, prompt, profile, series) = (&provider, &prompt, &profile, &series);
             let (schema, chapter, pages, chapter_panel_ids) =
                 (&schema, &chapter, &pages, &chapter_panel_ids);
-            let (characters_json, prev_text, tail) = (&characters_json, &prev_text, &tail);
+            let (characters_json, tail) = (&characters_json, &tail);
             let (material, words_for) = (&material, &words_for);
             let system = &system;
             async move {
@@ -1508,16 +1530,14 @@ pub async fn run_generate_script_confirmed(
                             "The chapter continues after this part: do not conclude it."
                         };
                         let payload = format!(
-                            "Series: {} (Chapter {}). You are narrating page {} of {}, one part of the chapter.\n{opening} {ending}\nStyle prompt: {}\nTarget length for this part: ~{} Vietnamese words\nIMPORTANT COVERAGE RULE: assign EVERY panel_id listed below, exactly once and in reading order, across your segments (group consecutive panel_ids when there are many).\n`chapter_summary` must summarize only this part in 1-2 sentences.\nGlossary (strict): {}\nCharacters: {}\nPrevious chapters summary: {}\nNarration just before this part (continue from it, do not repeat it): {}\nPanel IDs of this part in reading order: {}\nVision scenes: {}\nTranslated dialogues: {}",
+                            "Series: {} (Chapter {}). You are narrating page {} of {}, one part of the chapter.\n{opening} {ending}\nStyle prompt: {}\nTarget length for this part: ~{} Vietnamese words\nIMPORTANT COVERAGE RULE: assign EVERY panel_id listed below, exactly once and in reading order, across your segments (group consecutive panel_ids when there are many).\n`chapter_summary` must summarize only this part in 1-2 sentences.\nContext (JSON with project, characters, glossary, story_memory of previous chapters): {}\nNarration just before this part (continue from it, do not repeat it): {}\nPanel IDs of this part in reading order: {}\nVision scenes: {}\nTranslated dialogues: {}",
                             series.name,
                             chapter.number,
                             unit.page_no,
                             pages.len(),
                             series.style_prompt,
                             words_for(chunk.len()),
-                            "See continuity context",
                             characters_json,
-                            prev_text,
                             narrated,
                             json!(chunk),
                             json!(chunk_scenes),

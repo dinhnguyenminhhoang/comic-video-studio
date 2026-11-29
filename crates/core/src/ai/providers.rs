@@ -1,3 +1,4 @@
+use crate::ai::shape;
 use crate::ai::{
     ChatMessage, ContentPart, LlmProvider, ModelInfo, ProviderCaps, UnifiedRequest, UnifiedResponse,
 };
@@ -622,7 +623,18 @@ pub fn parse_json_lenient(raw: &str) -> Result<Value> {
         }
     }
 
-    // 4. Fallback: find outermost `{ ... }` JSON object slice
+    // 4. A list that starts before any object, e.g. `Result: [{...}, {...}]`
+    if let (Some(first), Some(last)) = (text.find('['), text.rfind(']'))
+        && first < last
+        && text.find('{').is_none_or(|brace| first < brace)
+        && let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(&text[first..=last])
+        // Not a note such as `[1]` in front of the answer.
+        && rows.iter().any(Value::is_object)
+    {
+        return Ok(Value::Array(rows));
+    }
+
+    // 5. Fallback: find outermost `{ ... }` JSON object slice
     if let (Some(first_brace), Some(last_brace)) = (text.find('{'), text.rfind('}')) {
         if last_brace > first_brace {
             if let Ok(v) = serde_json::from_str::<Value>(&text[first_brace..=last_brace]) {
@@ -663,75 +675,109 @@ fn truncated_error() -> anyhow::Error {
     .into()
 }
 
+/// Reads an answer as `T` after moving it into the expected shape. The error explains the
+/// problem twice: in words for the model, and as the parser reported it.
+fn read_answer<T: DeserializeOwned>(
+    response: &UnifiedResponse,
+    schema: Option<&Value>,
+) -> std::result::Result<T, (String, String)> {
+    let Some(value) = response.json.clone().or_else(|| {
+        response
+            .text
+            .as_deref()
+            .and_then(|text| parse_json_lenient(text).ok())
+    }) else {
+        return Err((
+            "không phải JSON hợp lệ.".into(),
+            "response was not valid JSON".into(),
+        ));
+    };
+    let value = match schema {
+        Some(schema) => shape::fit_to_schema(value, schema),
+        None => value,
+    };
+    if schema.is_some_and(|schema| shape::has_array_for_object(&value, schema)) {
+        return Err((
+            shape::describe_problem(&value, schema, ""),
+            "an array was used where an object is required".into(),
+        ));
+    }
+    serde_json::from_value(value.clone()).map_err(|error| {
+        let error = error.to_string();
+        (shape::describe_problem(&value, schema, &error), error)
+    })
+}
+
+/// What the model answered, also when the provider only returned parsed JSON.
+fn answer_text(response: &UnifiedResponse) -> Option<String> {
+    response
+        .text
+        .clone()
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| response.json.as_ref().map(Value::to_string))
+}
+
 /// Calls `provider.generate` and deserializes into `T`.
-/// Plan Section 6: if JSON fails schema/serde validation, retries ONCE with the validation error,
-/// and fails permanently if the second attempt is still invalid.
+/// The expected shape is also written in the prompt, because some proxies drop the schema.
+/// Plan Section 6: an invalid answer is sent back ONCE with the problem and the shape, and the
+/// call fails permanently if the second answer is still invalid.
 /// A truncated response is not retried unchanged because it would be cut off again.
 pub async fn generate_validated_json<T: DeserializeOwned>(
     provider: &dyn LlmProvider,
     mut req: UnifiedRequest,
 ) -> Result<(T, UnifiedResponse)> {
-    let first = provider.generate(req.clone()).await?;
-    let first_val = first
-        .json
-        .clone()
-        .or_else(|| first.text.as_deref().and_then(|s| parse_json_lenient(s).ok()));
-
-    match first_val {
-        Some(v) => match serde_json::from_value::<T>(v) {
-            Ok(parsed) => return Ok((parsed, first)),
-            Err(_) if is_truncated(&first.finish_reason) => return Err(truncated_error()),
-            Err(err) => {
-                req.messages.push(ChatMessage {
-                    role: "assistant".into(),
-                    parts: vec![ContentPart {
-                        text: first.text.clone().or_else(|| Some("{}".into())),
-                        image_path: None,
-                    }],
-                });
-                req.messages.push(ChatMessage {
-                    role: "user".into(),
-                    parts: vec![ContentPart {
-                        text: Some(format!(
-                            "Your previous JSON failed schema validation: {err}. Please return ONLY valid JSON matching the exact schema."
-                        )),
-                        image_path: None,
-                    }],
-                });
-            }
-        },
-        None if is_truncated(&first.finish_reason) => return Err(truncated_error()),
-        None => {
-            req.messages.push(ChatMessage {
-                role: "user".into(),
-                parts: vec![ContentPart {
-                    text: Some("Your previous response was not valid JSON. Return ONLY strictly valid JSON matching the schema.".into()),
-                    image_path: None,
-                }],
-            });
-        }
+    let schema = req.json_schema.clone();
+    if let Some(schema) = &schema {
+        req.system = format!(
+            "{}\n\n{}",
+            req.system.trim_end(),
+            shape::instructions(schema)
+        );
     }
 
+    let first = provider.generate(req.clone()).await?;
+    let problem = match read_answer::<T>(&first, schema.as_ref()) {
+        Ok(parsed) => return Ok((parsed, first)),
+        Err(_) if is_truncated(&first.finish_reason) => return Err(truncated_error()),
+        Err((problem, _)) => problem,
+    };
+    if let Some(text) = answer_text(&first) {
+        req.messages.push(ChatMessage {
+            role: "assistant".into(),
+            parts: vec![ContentPart {
+                text: Some(text),
+                image_path: None,
+            }],
+        });
+    }
+    req.messages.push(ChatMessage {
+        role: "user".into(),
+        parts: vec![ContentPart {
+            text: Some(shape::correction(schema.as_ref(), &problem)),
+            image_path: None,
+        }],
+    });
+
     let second = provider.generate(req).await?;
-    let parsed = second
-        .json
-        .clone()
-        .or_else(|| {
-            second
-                .text
-                .as_deref()
-                .and_then(|s| parse_json_lenient(s).ok())
-        })
-        .ok_or_else(|| "response was not valid JSON".to_string())
-        .and_then(|v| serde_json::from_value::<T>(v).map_err(|e| e.to_string()));
-    match parsed {
+    match read_answer::<T>(&second, schema.as_ref()) {
         Ok(parsed) => Ok((parsed, second)),
         Err(_) if is_truncated(&second.finish_reason) => Err(truncated_error()),
-        Err(reason) => Err(InvalidOutput {
-            truncated: false,
-            detail: format!("JSON validation failed twice: {reason}"),
+        Err((_, reason)) => {
+            // The start of the answer shows what the model actually did.
+            let preview: String = answer_text(&second)
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(120)
+                .collect();
+            Err(InvalidOutput {
+                truncated: false,
+                detail: format!("JSON validation failed twice: {reason} | AI trả về: {preview}"),
+            }
+            .into())
         }
-        .into()),
     }
 }
 
