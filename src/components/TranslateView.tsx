@@ -143,6 +143,21 @@ export function TranslateView() {
     }
   };
 
+  const handleRunBoth = async (redoAll: boolean) => {
+    if (!isTauriRuntime() || !selectedChapterId) return;
+    setBusy(true);
+    setNotice("Đang hiểu ảnh; trang nào xong sẽ được dịch ngay...");
+    try {
+      await tauriApi.runVisionTranslate(selectedChapterId, redoAll);
+      setNotice("Đã hiểu ảnh và dịch xong cả chương; giữ các chỉnh sửa tay.");
+    } catch (err) {
+      setNotice(`Lỗi hiểu ảnh & dịch: ${String(err)}`);
+    } finally {
+      await reloadResults(selectedChapterId).catch(() => {});
+      setBusy(false);
+    }
+  };
+
   const handleSaveRegion = async (
     region: TextRegionRecord,
     srcText: string,
@@ -281,6 +296,26 @@ export function TranslateView() {
               {cost.total_cost_usd.toFixed(4)} ({cost.total_calls} lượt)
             </span>
           )}
+          <div className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-zinc-950 p-1">
+            <span className="px-2 text-xs text-emerald-200">Hiểu ảnh + Dịch cùng lúc</span>
+            <button
+              type="button"
+              onClick={() => handleRunBoth(false)}
+              disabled={busy}
+              title="Trang nào hiểu ảnh xong thì dịch ngay, các trang khác vẫn chạy"
+              className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+            >
+              Chạy phần thiếu
+            </button>
+            <button
+              type="button"
+              onClick={() => handleRunBoth(true)}
+              disabled={busy}
+              className="rounded-md bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-40"
+            >
+              Chạy lại tất cả
+            </button>
+          </div>
           <div className="flex items-center gap-1 rounded-lg bg-zinc-950 p-1">
             <span className="inline-flex items-center gap-1.5 px-2 text-xs text-zinc-300">
               {busy ? (

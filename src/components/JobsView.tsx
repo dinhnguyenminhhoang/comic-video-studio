@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { RefreshCw, RotateCcw, Square } from "lucide-react";
+import { RefreshCw, Square } from "lucide-react";
 import { isTauriRuntime, tauriApi, type JobStatus } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
 
@@ -34,12 +34,6 @@ export function JobsView() {
   const handleCancel = async (id: string) => {
     if (!isTauriRuntime()) return;
     await tauriApi.cancelJob(id);
-    await refresh();
-  };
-
-  const handleRetry = async (id: string) => {
-    if (!isTauriRuntime()) return;
-    await tauriApi.retryJob(id);
     await refresh();
   };
 
@@ -103,18 +97,6 @@ export function JobsView() {
                       >
                         <Square className="h-3 w-3" />
                         Hủy
-                      </button>
-                    )}
-                    {(job.status === "failed" ||
-                      job.status === "cancelled" ||
-                      job.status === "stale") && (
-                      <button
-                        type="button"
-                        onClick={() => handleRetry(job.id)}
-                        className="inline-flex items-center gap-1 rounded bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-indigo-500/20 hover:text-indigo-300"
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        Chạy lại
                       </button>
                     )}
                   </td>

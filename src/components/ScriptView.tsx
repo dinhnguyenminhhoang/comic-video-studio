@@ -155,10 +155,17 @@ export function ScriptView() {
     if (
       !lastJobUpdate ||
       lastJobUpdate.chapterId !== selectedChapterId ||
-      lastJobUpdate.status !== "succeeded" ||
-      lastJobUpdate.step !== "script" ||
-      !lastJobUpdate.message
+      lastJobUpdate.status !== "succeeded"
     ) {
+      return;
+    }
+    // The segment is updated just after its speech job reports success.
+    if (lastJobUpdate.step === "tts" && busy) {
+      const chapterId = lastJobUpdate.chapterId;
+      window.setTimeout(() => reloadScript(chapterId).catch(() => {}), 700);
+      return;
+    }
+    if (lastJobUpdate.step !== "script" || !lastJobUpdate.message) {
       return;
     }
     // A late progress event must not replace the final result or error.
@@ -166,7 +173,7 @@ export function ScriptView() {
     reloadScript(lastJobUpdate.chapterId).catch(() => {});
   }, [lastJobUpdate]);
 
-  const handleGenerateScript = async (redoAll: boolean) => {
+  const handleGenerateScript = async (redoAll: boolean, withSpeech = false) => {
     if (!isTauriRuntime() || !selectedChapterId) return;
     const confirm = (message: string) => confirmDialog({ title: "Tạo lại kịch bản", message, danger: true });
     if (unsaved && !await confirm("Có đoạn chưa lưu. Tiếp tục tạo kịch bản sẽ bỏ phần chưa lưu?")) return;
@@ -175,19 +182,16 @@ export function ScriptView() {
     setBusy(true);
     setNotice(null);
     try {
-      const segs = await tauriApi.runGenerateScript(
-        selectedChapterId,
-        targetMinutes,
-        redoAll,
-        mustRegenerate
-      );
+      const segs = withSpeech
+        ? await tauriApi.runScriptWithSpeech(selectedChapterId, targetMinutes, redoAll, mustRegenerate, ttsCfg)
+        : await tauriApi.runGenerateScript(selectedChapterId, targetMinutes, redoAll, mustRegenerate);
       const pendingAudio = segs.filter(s => !s.audio_file).length;
       setNotice(
         (audioMode === "dubbing" ? `Đã tạo ${segs.length} lượt thoại từ bản dịch.` : `Đã tạo kịch bản gồm ${segs.length} đoạn (mục tiêu ~${targetMinutes} phút).`)
         + (pendingAudio > 0 ? `\nCòn ${pendingAudio} đoạn chưa có giọng đọc. Bấm “Tạo TTS cả chương” ở phần Giọng đọc để tạo audio.` : "")
       );
     } catch (err) {
-      setNotice(`Lỗi tạo kịch bản: ${String(err)}`);
+      setNotice(`${withSpeech ? "Lỗi tạo kịch bản + giọng" : "Lỗi tạo kịch bản"}: ${String(err)}`);
     } finally {
       await reloadScript(selectedChapterId).catch(() => {});
       setBusy(false);
@@ -364,6 +368,26 @@ export function ScriptView() {
               {cost.total_cost_usd.toFixed(4)}
             </span>
           )}
+          <div className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-zinc-950 p-1">
+            <span className="px-2 text-xs text-emerald-200">Kịch bản + Giọng cùng lúc</span>
+            <button
+              type="button"
+              onClick={() => handleGenerateScript(false, true)}
+              disabled={busy || !!ttsBusyId || !voiceAvailable}
+              title="Đoạn nào viết xong thì tạo giọng ngay, bằng giọng đang chọn bên dưới"
+              className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+            >
+              Chạy phần thiếu
+            </button>
+            <button
+              type="button"
+              onClick={() => handleGenerateScript(true, true)}
+              disabled={busy || !!ttsBusyId || !voiceAvailable}
+              className="rounded-md bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-40"
+            >
+              Chạy lại tất cả
+            </button>
+          </div>
           <div className="flex items-center gap-1 rounded-lg bg-zinc-950 p-1">
             <span className="inline-flex items-center gap-1.5 px-2 text-xs text-zinc-300">
               {busy ? (

@@ -300,7 +300,7 @@ pub async fn invalidate_source(pool: &SqlitePool, chapter_id: &str) -> Result<()
     let chapter = db::get_chapter_by_id(pool, chapter_id)
         .await?
         .context("Không tìm thấy chương.")?;
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     invalidate_later(&mut tx, &chapter.series_id, &chapter.number).await?;
     sqlx::query("UPDATE story_memories SET stale = 1 WHERE chapter_id = ? AND stale = 0")
         .bind(chapter_id)

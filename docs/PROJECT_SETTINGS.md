@@ -184,3 +184,22 @@ Mỗi chương vẫn được dựng thành `final_1080p.mp4` riêng như bình 
 Trong `series/<bộ>/compilations/<từ>-<đến>-<mã>/`: video `.mp4`, phụ đề `.srt` đã dời mốc thời gian, và `chapters.txt` (mốc `00:00 Chương 1` để dán vào mô tả YouTube). Nếu mọi chương cùng định dạng, video được nối không mã hóa lại; nếu khác (ví dụ đổi bộ mã hóa), toàn bộ được mã hóa lại và lâu hơn. Sửa một chương: render lại chương đó rồi bấm **Ghép lại**.
 
 Thời lượng video gộp bằng tổng các chương; giảm **số phút kể chuyện mỗi chương** nếu video quá dài.
+
+## Hiểu ảnh và Dịch cùng lúc
+
+Ở **Bước 5–6**, nhóm nút **Hiểu ảnh + Dịch cùng lúc**: trang nào hiểu ảnh xong thì được dịch ngay, trong lúc các trang khác vẫn đang hiểu ảnh. Số lượt gọi cùng lúc theo **Số request API song song**.
+
+- Trang được dịch khi AI chưa đọc hết chương, nên người nói và xưng hô ở các trang đầu có thể kém nhất quán hơn chạy Bước 5 rồi Bước 6.
+- Trang hiểu ảnh lỗi thì chưa được dịch. Bấm lại **Chạy phần thiếu**.
+- **Chạy phần thiếu** không dịch lại trang đã dịch thành công và không có gì đổi.
+- Chạy tự động vẫn làm hết Bước 5 rồi mới sang Bước 6.
+
+## Kịch bản và Giọng cùng lúc
+
+Ở **Bước 7–8**, nhóm nút **Kịch bản + Giọng cùng lúc**: phần kịch bản nào viết xong thì được tạo giọng ngay, trong lúc AI viết phần tiếp theo. Dùng giọng đang chọn trên màn hình.
+
+- Kịch bản và giọng được tạo bằng đúng chức năng của hai bước riêng, nên chất lượng không đổi theo thiết kế.
+- Kịch bản vẫn viết lần lượt; giọng tạo từng đoạn một.
+- Viết xong toàn bộ, mọi đoạn còn thiếu giọng (kể cả đoạn cũ) được tạo nốt. Đoạn lỗi được thử thêm một lần; còn thiếu thì app báo lỗi.
+- Giọng được tạo trước khi bạn duyệt lời. Sửa đoạn nào thì tạo lại giọng đoạn đó.
+- Nút kịch bản cũ, **Tạo TTS cả chương** và chạy tự động không đổi.

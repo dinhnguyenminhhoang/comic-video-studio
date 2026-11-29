@@ -1337,7 +1337,7 @@ pub async fn save_generated_script(
     }
 
     let region_order = list_chapter_text_regions(pool, chapter_id).await?;
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     for id in &removed {
         sqlx::query("DELETE FROM script_segments WHERE id = ?")
             .bind(id)
@@ -1467,7 +1467,7 @@ pub async fn apply_vision_dialogues(
             .join(" ")
             .to_lowercase()
     };
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     for panel in panels {
         // A panel the model reported nothing for keeps what it already has.
         if panel.dialogues.is_empty() {
@@ -1690,7 +1690,7 @@ pub async fn apply_ai_translations(
             "AI trả loại chữ không hợp lệ."
         );
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     for item in items {
         let row = sqlx::query("SELECT c.series_id, tr.panel_id, tr.delivery_edited FROM text_regions tr JOIN pages p ON p.id = tr.page_id JOIN chapters c ON c.id = p.chapter_id WHERE tr.id = ? AND c.id = ?")
             .bind(&item.region_id).bind(chapter_id).fetch_optional(&mut *tx).await?;

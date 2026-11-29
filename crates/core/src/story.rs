@@ -38,7 +38,7 @@ pub async fn save_visual_decisions(
     chapter_id: &str,
     decisions: &[VisualDecision],
 ) -> Result<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let mut changed = false;
     for decision in decisions {
         ensure!(

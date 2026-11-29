@@ -766,6 +766,8 @@ export const tauriApi = {
     invoke<ScenePanelSummary[]>("run_vision_scene", { chapterId, redoAll }),
   runTranslate: (chapterId: string, redoAll: boolean) =>
     invoke<TextRegionRecord[]>("run_translate", { chapterId, redoAll }),
+  runVisionTranslate: (chapterId: string, redoAll: boolean) =>
+    invoke<TextRegionRecord[]>("run_vision_translate", { chapterId, redoAll }),
   listScriptSegments: (chapterId: string) =>
     invoke<ScriptSegmentRecord[]>("list_script_segments", { chapterId }),
   runGenerateScript: (
@@ -779,6 +781,20 @@ export const tauriApi = {
       targetMinutes,
       redoAll,
       confirmModeChange,
+    }),
+  runScriptWithSpeech: (
+    chapterId: string,
+    targetMinutes: number,
+    redoAll: boolean,
+    confirmModeChange: boolean,
+    tts: TtsConfig
+  ) =>
+    invoke<ScriptSegmentRecord[]>("run_script_with_speech", {
+      chapterId,
+      targetMinutes,
+      redoAll,
+      confirmModeChange,
+      tts,
     }),
   updateScriptSegment: (params: {
     chapterId: string;

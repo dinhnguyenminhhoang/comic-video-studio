@@ -27,13 +27,15 @@ use crate::settings::load_settings;
 use crate::workspace::{Workspace, sha256_hex, write_atomic};
 use anyhow::{Result, anyhow};
 use base64::Engine as _;
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+use tokio::sync::{Mutex, mpsc};
 
 fn require_profile(profiles: &HashMap<String, TaskProfile>, key: &str) -> Result<TaskProfile> {
     let p = profiles
@@ -273,6 +275,25 @@ pub async fn run_vision_scene_chapter(
     chapter_id: &str,
     mode: RunMode,
 ) -> Result<Vec<ScenePanelSummary>> {
+    vision_chapter(pool, ws, engine, chapter_id, mode, None).await
+}
+
+/// Tells a follower which pages Vision has finished saving.
+struct PageFeed<'a> {
+    /// Page ID, and whether the page was analysed just now rather than reused.
+    ready: mpsc::UnboundedSender<(String, bool)>,
+    /// Held while results are written, so the two steps never write at once.
+    apply: &'a Mutex<()>,
+}
+
+async fn vision_chapter(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    mode: RunMode,
+    feed: Option<PageFeed<'_>>,
+) -> Result<Vec<ScenePanelSummary>> {
     let settings = load_settings(pool).await?;
     engine
         .check_api_budget(chapter_id, &settings.budgets)
@@ -487,6 +508,14 @@ pub async fn run_vision_scene_chapter(
             .collect()
     };
 
+    // A page is handed on once every request that covers it has been saved.
+    let mut open_units: HashMap<String, (usize, bool)> = HashMap::new();
+    for unit in &units {
+        if let Some(item) = unit.items.first() {
+            open_units.entry(item.page_id.clone()).or_default().0 += 1;
+        }
+    }
+
     let mut jobs = Vec::with_capacity(units.len());
     for ((unit, (key, input_hash)), reused) in units.iter().zip(&keys).zip(reused) {
         let (provider, prompt, profile, series) = (&provider, &prompt, &profile, &series);
@@ -592,6 +621,18 @@ pub async fn run_vision_scene_chapter(
         });
         match parsed {
             Ok((unit_scenes, job_id)) => {
+                let _writing = match &feed {
+                    Some(feed) => Some(feed.apply.lock().await),
+                    None => None,
+                };
+                // A follower starts new work right away, so older results are marked stale
+                // before it does instead of at the end (which would mark its work too).
+                if feed.is_some() && job_id.is_some() && !produced_new {
+                    crate::story_memory::invalidate_source(pool, chapter_id).await?;
+                    let _ = engine
+                        .mark_downstream_stale(chapter_id, PipelineStep::VisionScene)
+                        .await;
+                }
                 produced_new |= job_id.is_some();
                 let decisions = unit
                     .items
@@ -663,12 +704,22 @@ pub async fn run_vision_scene_chapter(
                     done,
                     total,
                 );
+                if let (Some(feed), Some(item)) = (&feed, unit.items.first())
+                    && let Some((left, fresh)) = open_units.get_mut(&item.page_id)
+                {
+                    *left -= 1;
+                    *fresh |= job_id.is_some();
+                    if *left == 0 {
+                        // The follower only stops listening when it is cancelled with us.
+                        let _ = feed.ready.send((item.page_id.clone(), *fresh));
+                    }
+                }
             }
             Err(message) => failures.push(unit_failure(&label, &message)),
         }
     }
 
-    if produced_new {
+    if produced_new && feed.is_none() {
         crate::story_memory::invalidate_source(pool, chapter_id).await?;
         let _ = engine
             .mark_downstream_stale(chapter_id, PipelineStep::VisionScene)
@@ -688,6 +739,131 @@ pub async fn run_translate_chapter(
     engine: &JobEngine,
     chapter_id: &str,
     mode: RunMode,
+) -> Result<Vec<TextRegionRecord>> {
+    translate_chapter(pool, ws, engine, chapter_id, mode, None).await
+}
+
+/// Runs AI Vision and translation together: each page is translated as soon as Vision has
+/// saved it, while other pages are still being analysed.
+pub async fn run_vision_translate_chapter(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    mode: RunMode,
+) -> Result<Vec<TextRegionRecord>> {
+    let apply = Mutex::new(());
+    let changed = AtomicBool::new(false);
+    let earlier_jobs: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(rowid), 0) FROM jobs")
+        .fetch_one(pool)
+        .await?;
+    let (ready, mut pages) = mpsc::unbounded_channel();
+    let feed = PageFeed {
+        ready,
+        apply: &apply,
+    };
+    // The feed closes when Vision returns, which tells the translator to finish.
+    let vision = vision_chapter(pool, ws, engine, chapter_id, mode, Some(feed));
+    let translator = async {
+        let mut running = FuturesUnordered::new();
+        let mut open = true;
+        let mut errors = Vec::new();
+        while open || !running.is_empty() {
+            tokio::select! {
+                next = pages.recv(), if open => match next {
+                    Some((page_id, fresh)) => {
+                        let page = OnePage { page_id, fresh, apply: &apply, changed: &changed };
+                        running.push(translate_chapter(
+                            pool, ws, engine, chapter_id, mode, Some(page),
+                        ));
+                    }
+                    None => open = false,
+                },
+                Some(result) = running.next(), if !running.is_empty() => {
+                    if let Err(error) = result {
+                        errors.push(error.to_string());
+                    }
+                }
+            }
+        }
+        errors
+    };
+    let (analysed, errors) = tokio::join!(vision, translator);
+    // A page that Vision excludes later marks every translation stale. Those made in this run
+    // belong to pages that did not change, so they remain current.
+    sqlx::query(
+        "UPDATE jobs SET status = 'succeeded' WHERE rowid > ? AND chapter_id = ? AND step = ? AND status = 'stale'",
+    )
+    .bind(earlier_jobs)
+    .bind(chapter_id)
+    .bind(PipelineStep::Translate.as_str())
+    .execute(pool)
+    .await?;
+
+    let updated = list_chapter_text_regions(pool, chapter_id).await?;
+    save_translation_file(pool, ws, chapter_id, &updated).await?;
+    if changed.load(Ordering::Relaxed) {
+        let _ = engine
+            .mark_downstream_stale(chapter_id, PipelineStep::Translate)
+            .await;
+    }
+    analysed?;
+    if !errors.is_empty() {
+        return Err(anyhow!(
+            "Hiểu ảnh xong nhưng {} trang dịch lỗi:\n{}\nBấm “Dịch phần thiếu” để làm tiếp.",
+            errors.len(),
+            errors.join("\n")
+        ));
+    }
+    crate::story_memory::update_after_translation(pool, ws, engine, chapter_id).await;
+    Ok(updated)
+}
+
+/// A translation limited to one page, made while Vision is still running.
+struct OnePage<'a> {
+    page_id: String,
+    fresh: bool,
+    apply: &'a Mutex<()>,
+    changed: &'a AtomicBool,
+}
+
+async fn save_translation_file(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+    regions: &[TextRegionRecord],
+) -> Result<()> {
+    let chapter = get_chapter_by_id(pool, chapter_id)
+        .await?
+        .ok_or_else(|| anyhow!("Chapter not found: {chapter_id}"))?;
+    let series = get_series_by_id(pool, &chapter.series_id)
+        .await?
+        .ok_or_else(|| anyhow!("Series not found: {}", chapter.series_id))?;
+    let translated: Vec<TranslateItem> = regions
+        .iter()
+        .filter(|r| !r.translation.trim().is_empty())
+        .map(|r| TranslateItem {
+            region_id: r.id.clone(),
+            translation: r.translation.clone(),
+            speaker: r.speaker_id.clone(),
+            emotion: r.emotion.clone(),
+            text_kind: r.text_kind.clone(),
+        })
+        .collect();
+    let chapter_dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
+    write_atomic(
+        &chapter_dir.join("ai").join("translation.json"),
+        serde_json::to_string_pretty(&translated)?.as_bytes(),
+    )
+}
+
+async fn translate_chapter(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    mode: RunMode,
+    only: Option<OnePage<'_>>,
 ) -> Result<Vec<TextRegionRecord>> {
     let settings = load_settings(pool).await?;
     engine
@@ -714,10 +890,18 @@ pub async fn run_translate_chapter(
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
+    // While Vision runs, pages keep dropping out of the story, so a single page is numbered
+    // by its place in the whole chapter to keep its job key stable.
+    let all_pages = match &only {
+        Some(_) => list_pages(pool, chapter_id, ws.root()).await?,
+        None => Vec::new(),
+    };
     let page_lines: Vec<(usize, Vec<TextRegionRecord>)> = pages
         .iter()
         .enumerate()
+        .filter(|(_, page)| only.as_ref().is_none_or(|one| one.page_id == page.id))
         .map(|(pos, page)| {
+            let pos = all_pages.iter().position(|p| p.id == page.id).unwrap_or(pos);
             let lines = regions
                 .iter()
                 .filter(|r| {
@@ -730,7 +914,32 @@ pub async fn run_translate_chapter(
             (pos + 1, lines)
         })
         .collect();
-    let units = page_units(page_lines, TRANSLATE_LINES_PER_REQUEST);
+    let mut units = page_units(page_lines, TRANSLATE_LINES_PER_REQUEST);
+    if let Some(one) = &only
+        && mode == RunMode::MissingOnly
+        && !one.fresh
+    {
+        // Nothing changed on this page: keep a translation that already succeeded, although
+        // the story context has grown since.
+        let mut missing = Vec::new();
+        for unit in units {
+            let status: Option<String> = sqlx::query_scalar(
+                "SELECT status FROM jobs WHERE chapter_id = ? AND step = ? AND item_key = ? ORDER BY rowid DESC LIMIT 1",
+            )
+            .bind(chapter_id)
+            .bind(PipelineStep::Translate.as_str())
+            .bind(unit.key())
+            .fetch_optional(pool)
+            .await?;
+            if status.as_deref() != Some("succeeded") {
+                missing.push(unit);
+            }
+        }
+        units = missing;
+    }
+    if units.is_empty() && only.is_some() {
+        return Ok(Vec::new());
+    }
     if units.is_empty() {
         crate::story_memory::update_after_translation(pool, ws, engine, chapter_id).await;
         return Ok(regions);
@@ -888,42 +1097,47 @@ pub async fn run_translate_chapter(
                         continue;
                     }
                 };
-                if let Err(error) = apply_ai_translations(pool, chapter_id, &rows).await {
+                let applied = {
+                    let _writing = match &only {
+                        Some(one) => Some(one.apply.lock().await),
+                        None => None,
+                    };
+                    apply_ai_translations(pool, chapter_id, &rows).await
+                };
+                if let Err(error) = applied {
                     failures.push(unit_failure(&label, &error.to_string()));
                     continue;
                 }
                 done += 1;
-                report_progress(
-                    engine,
-                    chapter_id,
-                    PipelineStep::Translate,
-                    &key,
-                    out.job_id.as_deref(),
-                    done,
-                    total,
-                );
+                // Counts of a single page would only confuse; its job events still arrive.
+                if only.is_none() {
+                    report_progress(
+                        engine,
+                        chapter_id,
+                        PipelineStep::Translate,
+                        &key,
+                        out.job_id.as_deref(),
+                        done,
+                        total,
+                    );
+                }
             }
             Err(message) => failures.push(unit_failure(&label, &message)),
         }
     }
 
+    if let Some(one) = &only {
+        // The chapter-wide follow-up happens once, after every page.
+        if produced_new {
+            one.changed.store(true, Ordering::Relaxed);
+        }
+        failures.sort();
+        finish_units(total, &failures)?;
+        return Ok(Vec::new());
+    }
+
     let updated = list_chapter_text_regions(pool, chapter_id).await?;
-    let translated: Vec<TranslateItem> = updated
-        .iter()
-        .filter(|r| !r.translation.trim().is_empty())
-        .map(|r| TranslateItem {
-            region_id: r.id.clone(),
-            translation: r.translation.clone(),
-            speaker: r.speaker_id.clone(),
-            emotion: r.emotion.clone(),
-            text_kind: r.text_kind.clone(),
-        })
-        .collect();
-    let chapter_dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
-    write_atomic(
-        &chapter_dir.join("ai").join("translation.json"),
-        serde_json::to_string_pretty(&translated)?.as_bytes(),
-    )?;
+    save_translation_file(pool, ws, chapter_id, &updated).await?;
     if produced_new {
         let _ = engine
             .mark_downstream_stale(chapter_id, PipelineStep::Translate)

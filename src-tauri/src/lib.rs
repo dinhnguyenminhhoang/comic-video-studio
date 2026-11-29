@@ -5,7 +5,7 @@ use pipeline_core::ai::pipeline::{
     RunMode, filter_non_story_panels_chapter,
     generate_chapter_metadata as core_generate_chapter_metadata,
     rewrite_script_segment as core_rewrite_script_segment, run_generate_script_confirmed,
-    run_translate_chapter, run_vision_scene_chapter,
+    run_translate_chapter, run_vision_scene_chapter, run_vision_translate_chapter,
 };
 use pipeline_core::ai::verify::verify_provider_key_and_list_models;
 use pipeline_core::db::{
@@ -860,6 +860,24 @@ async fn run_translate(
 }
 
 #[tauri::command]
+async fn run_vision_translate(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    redo_all: bool,
+) -> Result<Vec<TextRegionRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    run_vision_translate_chapter(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &chapter_id,
+        run_mode(redo_all),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn list_script_segments(
     state: State<'_, AppState>,
     chapter_id: String,
@@ -887,6 +905,30 @@ async fn run_generate_script(
         target_minutes,
         run_mode(redo_all),
         confirm_mode_change.unwrap_or(false),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_script_with_speech(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    target_minutes: f32,
+    redo_all: bool,
+    confirm_mode_change: Option<bool>,
+    tts: TtsConfig,
+) -> Result<Vec<ScriptSegmentRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::flow::generate_script_with_speech(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &chapter_id,
+        target_minutes,
+        run_mode(redo_all),
+        confirm_mode_change.unwrap_or(false),
+        &tts,
     )
     .await
     .map_err(|e| e.to_string())
@@ -1716,8 +1758,10 @@ pub fn run() {
             list_chapter_panels,
             run_vision_scene,
             run_translate,
+            run_vision_translate,
             list_script_segments,
             run_generate_script,
+            run_script_with_speech,
             update_script_segment,
             rewrite_script_segment,
             delete_script_segment,

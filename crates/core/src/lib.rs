@@ -2,6 +2,7 @@ pub mod ai;
 pub mod automation;
 pub mod compilation;
 pub mod db;
+pub mod flow;
 pub mod gdrive;
 pub mod image_ops;
 pub mod importer;
