@@ -1,5 +1,5 @@
 //! Joins finished chapter videos into one, with matching subtitles and YouTube time markers.
-use crate::process_group::ProcessGroup;
+use crate::process_group::{HideWindow, ProcessGroup};
 use crate::render::{detect_ffmpeg_capabilities, resolve_ffmpeg_binaries, video_codec_args};
 use crate::workspace::write_atomic;
 use anyhow::{Context, Result, anyhow, ensure};
@@ -28,6 +28,7 @@ struct Probe {
 /// Runs a tool, killing it (and its children) if the caller is cancelled.
 async fn run(program: &Path, args: &[String]) -> Result<Vec<u8>> {
     let child = Command::new(program)
+        .hide_window()
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

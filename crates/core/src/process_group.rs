@@ -1,5 +1,30 @@
 use anyhow::Result;
 
+/// Starts a console program without opening a window. The released app has no console of its
+/// own, so Windows would otherwise flash a new one for every helper it runs.
+pub trait HideWindow {
+    fn hide_window(&mut self) -> &mut Self;
+}
+
+impl HideWindow for std::process::Command {
+    fn hide_window(&mut self) -> &mut Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            self.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        self
+    }
+}
+
+impl HideWindow for tokio::process::Command {
+    fn hide_window(&mut self) -> &mut Self {
+        #[cfg(windows)]
+        self.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        self
+    }
+}
+
 /// Wraps a Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 /// All spawned sidecars (Python worker, FFmpeg) assigned to this group are automatically
 /// terminated by the OS if the parent app crashes or closes the job handle.

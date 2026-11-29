@@ -9,7 +9,7 @@ use crate::models::{
     AudioMode, CharacterRecord, PipelineStep, Pronunciation, ProviderId, ScriptSegmentRecord,
     TtsBackend, TtsConfig, WorkerEvent, WorkerRequest,
 };
-use crate::process_group::ProcessGroup;
+use crate::process_group::{HideWindow, ProcessGroup};
 use crate::render::resolve_ffmpeg_binaries;
 use crate::secrets::{get_provider_api_key, redact_secrets};
 use crate::settings::load_settings;
@@ -545,6 +545,7 @@ async fn postprocess_wav_with_ffmpeg(
     // Keep relative delivery volume after loudness normalization, including Edge output.
     filter.push_str(&format!(",volume={}", cfg.volume));
     let mut cmd = Command::new(&ffmpeg);
+    cmd.hide_window();
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(raw_wav)
         .args([
@@ -590,6 +591,7 @@ pub async fn probe_audio_duration_ms(audio_path: &Path) -> Result<u64> {
     let (_, ffprobe_opt) = resolve_ffmpeg_binaries();
     if let Some(ffprobe) = ffprobe_opt {
         if let Ok(output) = Command::new(&ffprobe)
+            .hide_window()
             .args([
                 "-v",
                 "error",

@@ -1,5 +1,5 @@
 use crate::models::{WorkerEvent, WorkerRequest};
-use crate::process_group::ProcessGroup;
+use crate::process_group::{HideWindow, ProcessGroup};
 use anyhow::{Context, Result, anyhow};
 use std::path::Path;
 use std::process::Stdio;
@@ -20,6 +20,7 @@ pub struct WorkerClient {
 impl WorkerClient {
     pub async fn spawn(program: &Path, args: &[&str]) -> Result<Self> {
         let mut cmd = Command::new(program);
+        cmd.hide_window();
         cmd.args(args)
             .env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")

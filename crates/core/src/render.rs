@@ -3,7 +3,7 @@ use crate::models::{
     FfmpegCapabilities, JobStatus, LogoPosition, MotionPreset, PanelBbox, PipelineStep,
     RenderResult, TimelineClip, TimelineDocument,
 };
-use crate::process_group::ProcessGroup;
+use crate::process_group::{HideWindow, ProcessGroup};
 use crate::timeline::{chapter_render_dir, load_chapter_timeline, write_chapter_srt, validate_timeline_sources};
 use crate::workspace::{sha256_hex, Workspace};
 use anyhow::{anyhow, Context, Result};
@@ -36,7 +36,7 @@ pub fn resolve_ffmpeg_binaries() -> (Option<PathBuf>, Option<PathBuf>) {
         }
         // Check PATH via `where` on Windows or `which` on Unix
         let finder = if cfg!(windows) { "where" } else { "which" };
-        if let Ok(out) = std::process::Command::new(finder).arg(exe_name).output() {
+        if let Ok(out) = std::process::Command::new(finder).hide_window().arg(exe_name).output() {
             if out.status.success() {
                 let first = String::from_utf8_lossy(&out.stdout)
                     .lines()
@@ -72,6 +72,7 @@ pub async fn detect_ffmpeg_capabilities() -> FfmpegCapabilities {
         // Actually probe opening h264_nvenc on a 1-frame dummy input so incompatible
         // NVIDIA driver / NVENC API versions automatically fall back to libx264.
         if let Ok(out) = Command::new(ff)
+            .hide_window()
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -265,6 +266,7 @@ async fn run_ffmpeg_with_progress(
     item_key: &str,
 ) -> Result<()> {
     let mut cmd = Command::new(ffmpeg);
+    cmd.hide_window();
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1"])
         .args(args)
         .stdout(Stdio::piped())
