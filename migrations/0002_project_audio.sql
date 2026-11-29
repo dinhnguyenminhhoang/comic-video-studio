@@ -1,0 +1,11 @@
+ALTER TABLE series ADD COLUMN audio_mode TEXT NOT NULL DEFAULT 'narration' CHECK (audio_mode IN ('narration', 'dubbing'));
+ALTER TABLE series ADD COLUMN project_settings_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE chapters ADD COLUMN audio_mode TEXT CHECK (audio_mode IN ('narration', 'dubbing'));
+ALTER TABLE chapters ADD COLUMN script_audio_mode TEXT NOT NULL DEFAULT 'narration' CHECK (script_audio_mode IN ('narration', 'dubbing'));
+ALTER TABLE characters ADD COLUMN profile_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE text_regions ADD COLUMN emotion TEXT NOT NULL DEFAULT '';
+ALTER TABLE text_regions ADD COLUMN text_kind TEXT NOT NULL DEFAULT 'dialogue' CHECK (text_kind IN ('dialogue', 'narration', 'sfx'));
+ALTER TABLE text_regions ADD COLUMN reading_order INTEGER;
+ALTER TABLE script_segments ADD COLUMN speaker_id TEXT REFERENCES characters(id) ON DELETE SET NULL;
+ALTER TABLE script_segments ADD COLUMN emotion TEXT NOT NULL DEFAULT '';
+ALTER TABLE script_segments ADD COLUMN source_region_id TEXT REFERENCES text_regions(id) ON DELETE SET NULL;

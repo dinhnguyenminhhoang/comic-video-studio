@@ -4,7 +4,7 @@ use crate::models::{
     RenderResult, TimelineClip, TimelineDocument,
 };
 use crate::process_group::ProcessGroup;
-use crate::timeline::{chapter_render_dir, load_chapter_timeline, write_chapter_srt};
+use crate::timeline::{chapter_render_dir, load_chapter_timeline, write_chapter_srt, validate_timeline_sources};
 use crate::workspace::{sha256_hex, Workspace};
 use anyhow::{anyhow, Context, Result};
 use image::imageops::{self, FilterType};
@@ -351,6 +351,7 @@ pub async fn render_chapter_video(
     let timeline: TimelineDocument = load_chapter_timeline(pool, ws, chapter_id)
         .await?
         .ok_or_else(|| anyhow!("Chưa có timeline.json. Hãy bấm 'Tạo Timeline' trước."))?;
+    validate_timeline_sources(pool, ws, &timeline).await?;
 
     let render_dir = chapter_render_dir(pool, ws, chapter_id).await?;
     let parts_dir = render_dir.join("parts");

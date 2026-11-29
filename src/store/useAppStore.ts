@@ -14,6 +14,7 @@ import type {
 export type JobUpdate = Extract<JobProgressEvent, { event: "updated" }>["data"];
 
 export type WorkspaceTab =
+  | "project"
   | "import"
   | "panels"
   | "clean"
@@ -81,7 +82,7 @@ export const useAppStore = create<AppState>((set) => ({
       providerModels: { ...state.providerModels, [provider]: models },
     })),
   setSeriesList: (seriesList) => set({ seriesList }),
-  setSelectedSeriesId: (selectedSeriesId) => set({ selectedSeriesId }),
+  setSelectedSeriesId: (selectedSeriesId) => set(state => state.selectedSeriesId === selectedSeriesId ? {} : { selectedSeriesId, selectedChapterId: null, chapters: [], pages: [] }),
   setChapters: (chapters) => set({ chapters }),
   setSelectedChapterId: (selectedChapterId) => set({ selectedChapterId }),
   setPages: (pages) => set({ pages }),

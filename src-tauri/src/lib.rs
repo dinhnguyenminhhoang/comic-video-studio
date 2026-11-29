@@ -1,11 +1,13 @@
+use pipeline_core::Workspace;
 use pipeline_core::ai::pipeline::{
-    filter_non_story_panels_chapter, generate_chapter_metadata as core_generate_chapter_metadata,
-    rewrite_script_segment as core_rewrite_script_segment, run_generate_script_chapter,
-    run_translate_chapter, run_vision_scene_chapter, RunMode,
+    RunMode, filter_non_story_panels_chapter,
+    generate_chapter_metadata as core_generate_chapter_metadata,
+    rewrite_script_segment as core_rewrite_script_segment, run_generate_script_confirmed,
+    run_translate_chapter, run_vision_scene_chapter,
 };
 use pipeline_core::ai::verify::verify_provider_key_and_list_models;
 use pipeline_core::db::{
-    connect_and_migrate, create_series as db_create_series,
+    SqlitePool, connect_and_migrate, create_series as db_create_series,
     delete_character as db_delete_character, delete_page as db_delete_page,
     delete_script_segment as db_delete_script_segment, delete_text_region as db_delete_text_region,
     get_chapter_cost_summary, list_chapter_panels as db_list_chapter_panels,
@@ -17,8 +19,9 @@ use pipeline_core::db::{
     reorder_pages as db_reorder_pages, reorder_script_segments as db_reorder_script_segments,
     save_page_panels as db_save_page_panels, update_script_segment as db_update_script_segment,
     update_series_config as db_update_series_config,
-    update_series_glossary as db_update_series_glossary, update_text_region as db_update_text_region,
-    upsert_character as db_upsert_character, SqlitePool,
+    update_series_glossary as db_update_series_glossary,
+    update_text_region as db_update_text_region,
+    upsert_character_with_profile as db_upsert_character,
 };
 use pipeline_core::gdrive::{
     clear_google_drive_secrets, get_google_drive_status as core_get_gdrive_status,
@@ -32,16 +35,18 @@ use pipeline_core::image_ops::{
 use pipeline_core::importer::import_chapter;
 use pipeline_core::job::{JobEngine, ResourceLimits};
 use pipeline_core::models::{
-    AppSettings, Chapter, ChapterCostSummary, ChapterMetadataSuggestion, CharacterRecord,
-    FfmpegCapabilities, FilterPanelsResult, GoogleDriveCheckResult, GoogleDriveStatus,
-    GoogleDriveUploadResult, ImportChapterResult, JobProgressEvent, JobRecord,
-    Page, PageCleanInfo, PanelRecord, PipelineStep, ProviderCheckResult, ProviderId,
-    ReadingDirection, RenderResult, ScenePanelSummary, ScriptSegmentRecord, Series,
-    TextRegionRecord, TimelineDocument, TtsConfig,
+    AppSettings, AudioMode, Chapter, ChapterCostSummary, ChapterMetadataSuggestion,
+    CharacterProfile, CharacterRecord, FfmpegCapabilities, FilterPanelsResult,
+    GoogleDriveCheckResult, GoogleDriveStatus, GoogleDriveUploadResult, ImportChapterResult,
+    JobProgressEvent, JobRecord, Page, PageCleanInfo, PanelRecord, PipelineStep, ProjectSettings,
+    ProviderCheckResult, ProviderId, ReadingDirection, RenderResult, ScenePanelSummary,
+    ScriptSegmentRecord, Series, TextRegionRecord, TimelineDocument, TtsConfig,
 };
-use pipeline_core::render::{detect_ffmpeg_capabilities, render_chapter_video as core_render_video};
+use pipeline_core::render::{
+    detect_ffmpeg_capabilities, render_chapter_video as core_render_video,
+};
 use pipeline_core::secrets::{
-    delete_provider_api_key, get_provider_key_status, set_provider_api_key, KeyStatus,
+    KeyStatus, delete_provider_api_key, get_provider_key_status, set_provider_api_key,
 };
 use pipeline_core::settings::{load_settings, save_settings};
 use pipeline_core::timeline::{
@@ -55,12 +60,11 @@ use pipeline_core::tts::{
 };
 use pipeline_core::web_import::import_chapter_from_url as core_import_chapter_from_url;
 use pipeline_core::workspace::sha256_hex;
-use pipeline_core::Workspace;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::ipc::Channel;
 use tauri::State;
+use tauri::ipc::Channel;
 use tokio::sync::OnceCell;
 
 #[derive(Clone)]
@@ -228,7 +232,107 @@ async fn update_series_config(
     style_prompt: String,
 ) -> Result<Series, String> {
     let ctx = state.get_or_init().await?;
-    db_update_series_config(&ctx.pool, &series_id, &source_lang, reading_dir, &style_prompt)
+    db_update_series_config(
+        &ctx.pool,
+        &series_id,
+        &source_lang,
+        reading_dir,
+        &style_prompt,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_project_settings(
+    state: State<'_, AppState>,
+    series_id: String,
+    name: String,
+    source_lang: String,
+    reading_dir: ReadingDirection,
+    style_prompt: String,
+    audio_mode: AudioMode,
+    settings: ProjectSettings,
+) -> Result<Series, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::project::save_project(
+        &ctx.pool,
+        &series_id,
+        &name,
+        &source_lang,
+        reading_dir,
+        &style_prompt,
+        audio_mode,
+        &settings,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_chapter_audio_mode(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    audio_mode: Option<AudioMode>,
+) -> Result<Chapter, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::project::set_chapter_audio_mode(&ctx.pool, &chapter_id, audio_mode)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_dialogue_delivery(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    region_id: String,
+    speaker_id: Option<String>,
+    emotion: String,
+    text_kind: String,
+) -> Result<Vec<TextRegionRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::project::update_dialogue_delivery(
+        &ctx.pool,
+        &chapter_id,
+        &region_id,
+        speaker_id.as_deref(),
+        &emotion,
+        &text_kind,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    ctx.job_engine
+        .mark_downstream_stale(&chapter_id, PipelineStep::Translate)
+        .await
+        .map_err(|e| e.to_string())?;
+    db_list_chapter_text_regions(&ctx.pool, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_segment_delivery(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    segment_id: String,
+    speaker_id: Option<String>,
+    emotion: String,
+) -> Result<Vec<ScriptSegmentRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::project::update_segment_delivery(
+        &ctx.pool,
+        &chapter_id,
+        &segment_id,
+        speaker_id.as_deref(),
+        &emotion,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    ctx.job_engine
+        .mark_downstream_stale(&chapter_id, PipelineStep::Script)
+        .await
+        .map_err(|e| e.to_string())?;
+    db_list_script_segments(&ctx.pool, &chapter_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -352,9 +456,15 @@ async fn detect_page_panels(
     reading_dir: ReadingDirection,
 ) -> Result<Vec<PanelRecord>, String> {
     let ctx = state.get_or_init().await?;
-    split_page_panels(&ctx.pool, &ctx.workspace, &ctx.job_engine, &page_id, reading_dir)
-        .await
-        .map_err(|e| e.to_string())
+    split_page_panels(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &page_id,
+        reading_dir,
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -473,9 +583,15 @@ async fn save_page_mask(
     base64_png: String,
 ) -> Result<PageCleanInfo, String> {
     let ctx = state.get_or_init().await?;
-    save_user_mask_png(&ctx.pool, &ctx.workspace, &ctx.job_engine, &page_id, &base64_png)
-        .await
-        .map_err(|e| e.to_string())
+    save_user_mask_png(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &page_id,
+        &base64_png,
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -520,6 +636,7 @@ async fn upsert_character(
     aliases: Vec<String>,
     description: String,
     ref_panel_ids: Vec<String>,
+    profile: Option<CharacterProfile>,
 ) -> Result<CharacterRecord, String> {
     let ctx = state.get_or_init().await?;
     db_upsert_character(
@@ -530,16 +647,14 @@ async fn upsert_character(
         &aliases,
         &description,
         &ref_panel_ids,
+        profile.as_ref(),
     )
     .await
     .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-async fn delete_character(
-    state: State<'_, AppState>,
-    character_id: String,
-) -> Result<(), String> {
+async fn delete_character(state: State<'_, AppState>, character_id: String) -> Result<(), String> {
     let ctx = state.get_or_init().await?;
     db_delete_character(&ctx.pool, &character_id)
         .await
@@ -641,15 +756,17 @@ async fn run_generate_script(
     chapter_id: String,
     target_minutes: f32,
     redo_all: bool,
+    confirm_mode_change: Option<bool>,
 ) -> Result<Vec<ScriptSegmentRecord>, String> {
     let ctx = state.get_or_init().await?;
-    run_generate_script_chapter(
+    run_generate_script_confirmed(
         &ctx.pool,
         &ctx.workspace,
         &ctx.job_engine,
         &chapter_id,
         target_minutes,
         run_mode(redo_all),
+        confirm_mode_change.unwrap_or(false),
     )
     .await
     .map_err(|e| e.to_string())
@@ -684,9 +801,15 @@ async fn rewrite_script_segment(
     instruction: String,
 ) -> Result<ScriptSegmentRecord, String> {
     let ctx = state.get_or_init().await?;
-    core_rewrite_script_segment(&ctx.pool, &ctx.job_engine, &chapter_id, &segment_id, &instruction)
-        .await
-        .map_err(|e| e.to_string())
+    core_rewrite_script_segment(
+        &ctx.pool,
+        &ctx.job_engine,
+        &chapter_id,
+        &segment_id,
+        &instruction,
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1010,6 +1133,10 @@ pub fn run() {
             list_series,
             create_series,
             update_series_config,
+            save_project_settings,
+            set_chapter_audio_mode,
+            update_dialogue_delivery,
+            update_segment_delivery,
             list_chapters,
             import_chapter_from_path,
             import_chapter_from_url,

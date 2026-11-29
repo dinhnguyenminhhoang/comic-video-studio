@@ -6,6 +6,7 @@ pub mod importer;
 pub mod job;
 pub mod models;
 pub mod process_group;
+pub mod project;
 pub mod render;
 pub mod secrets;
 pub mod settings;

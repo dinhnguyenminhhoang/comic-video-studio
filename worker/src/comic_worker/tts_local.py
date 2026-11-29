@@ -65,7 +65,7 @@ def _resolve_ffmpeg() -> str | None:
     return shutil.which("ffmpeg")
 
 
-def _try_edge_tts(text: str, out_path: Path, voice: str, speed: float) -> int | None:
+def _try_edge_tts(text: str, out_path: Path, voice: str, speed: float, pitch: float = 0.0, volume: float = 1.0) -> int | None:
     """Synthesizes natural Vietnamese speech via Microsoft Edge Neural TTS (`edge-tts`)."""
     try:
         import edge_tts  # type: ignore[import-not-found]
@@ -88,7 +88,11 @@ def _try_edge_tts(text: str, out_path: Path, voice: str, speed: float) -> int | 
     tmp_mp3 = out_path.with_suffix(".edge.mp3")
 
     async def _run() -> None:
-        comm = edge_tts.Communicate(text=text, voice=voice_id, rate=rate_str)
+        # Edge exposes prosody controls, not natural-language acting instructions.
+        pitch_hz = int(round(max(-12.0, min(12.0, pitch)) * 5.0))
+        volume_pct = int(round((max(0.0, min(2.0, volume)) - 1.0) * 100))
+        comm = edge_tts.Communicate(text=text, voice=voice_id, rate=rate_str,
+                                    pitch=f"{pitch_hz:+d}Hz", volume=f"{volume_pct:+d}%")
         await comm.save(str(tmp_mp3))
 
     try:
@@ -194,6 +198,8 @@ def synthesize_local_tts(
     voice: str = "vi-VN-NamMinhNeural",
     speed: float = 1.15,
     allow_system_sapi: bool = True,
+    pitch: float = 0.0,
+    volume: float = 1.0,
 ) -> dict[str, Any]:
     """Synthesizes a WAV file for one script segment using the best available free engine."""
     clean_text = _clean_text_for_tts(text) or text
@@ -208,7 +214,7 @@ def synthesize_local_tts(
 
     # Primary free high-quality Vietnamese narrator: Microsoft Edge Neural TTS
     if duration_ms is None and allow_system_sapi:
-        duration_ms = _try_edge_tts(clean_text, out_path, voice=voice, speed=speed)
+        duration_ms = _try_edge_tts(clean_text, out_path, voice=voice, speed=speed, pitch=pitch, volume=volume)
         if duration_ms is not None:
             engine = "edge_tts"
 

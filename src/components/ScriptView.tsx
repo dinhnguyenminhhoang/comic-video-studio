@@ -17,33 +17,73 @@ import {
   toAssetUrl,
   type ChapterCostSummary,
   type ScriptSegmentRecord,
-  type TtsBackend,
   type TtsConfig,
 } from "../lib/tauriApi";
+import { TtsSettingsFields } from "./TtsSettingsFields";
+import { defaultTtsConfig, emotions, inputClass } from "../lib/projectSettings";
 import { useAppStore } from "../store/useAppStore";
 
 export function ScriptView() {
-  const { selectedChapterId, chapters } = useAppStore();
+  const { selectedChapterId, chapters, seriesList, setChapters, setSeriesList } = useAppStore();
   const lastJobUpdate = useAppStore((s) => s.lastJobUpdate);
   const [segments, setSegments] = useState<ScriptSegmentRecord[]>([]);
   const [audioUrls, setAudioUrls] = useState<Record<string, string>>({});
   const [cost, setCost] = useState<ChapterCostSummary | null>(null);
   const [targetMinutes, setTargetMinutes] = useState(5);
-  const [ttsCfg, setTtsCfg] = useState<TtsConfig>({
-    backend: "local",
-    model: "gemini-2.5-flash-preview-tts",
-    voice: "vi-VN-NamMinhNeural",
-    speed: 1.15,
-  });
+  const [ttsCfg, setTtsCfg] = useState<TtsConfig>({ ...defaultTtsConfig });
+  const [speakers, setSpeakers] = useState<import("../lib/tauriApi").CharacterRecord[]>([]);
+  const [dirtyIds, setDirtyIds] = useState<Record<string, boolean>>({});
   const [rewriteInstructions, setRewriteInstructions] = useState<
     Record<string, string>
   >({});
   const [busy, setBusy] = useState(false);
   const [ttsBusyId, setTtsBusyId] = useState<string | null>(null);
   const [rewritingId, setRewritingId] = useState<string | null>(null);
+  const [savingId, setSavingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const working = busy || !!ttsBusyId || !!rewritingId || !!savingId;
 
   const currentChapter = chapters.find((c) => c.id === selectedChapterId) ?? null;
+  const currentSeries = seriesList.find(s => s.id === currentChapter?.series_id);
+  const audioMode = currentChapter?.audio_mode ?? currentSeries?.audio_mode ?? "narration";
+  const modeChanged = !!currentChapter && currentChapter.script_audio_mode !== audioMode;
+  const unsaved = Object.values(dirtyIds).some(Boolean);
+  const missingAudioCount = segments.filter(s => !s.audio_file).length;
+  useEffect(() => {
+    setTtsCfg({ ...defaultTtsConfig, ...currentSeries?.project_settings.tts });
+  }, [selectedChapterId, currentSeries]);
+  useEffect(() => {
+    let active = true;
+    setSpeakers([]); setDirtyIds({});
+    if (currentSeries && isTauriRuntime()) tauriApi.listCharacters(currentSeries.id)
+      .then(list => { if (active) setSpeakers(list); }).catch(() => {});
+    return () => { active = false; };
+  }, [currentSeries?.id, selectedChapterId]);
+  const changeSegment = (id: string, patch: Partial<ScriptSegmentRecord>) => {
+    setSegments(prev => prev.map(s => s.id === id ? { ...s, ...patch } : s));
+    setDirtyIds(prev => ({ ...prev, [id]: true }));
+  };
+  const changeMode = async (mode: string) => {
+    if (!selectedChapterId) return;
+    setBusy(true);
+    try {
+      const updated = await tauriApi.setChapterAudioMode(selectedChapterId, mode === "" ? null : mode as "narration" | "dubbing");
+      setChapters(chapters.map(c => c.id === updated.id ? updated : c));
+      setNotice("Đã lưu chế độ của chương. Tạo lại kịch bản để áp dụng.");
+    } catch (err) { setNotice(String(err)); } finally { setBusy(false); }
+  };
+  const saveProjectVoice = async () => {
+    if (!currentSeries || !selectedChapterId) return;
+    setBusy(true);
+    try {
+      const saved = await tauriApi.saveProjectSettings({ seriesId: currentSeries.id, name: currentSeries.name,
+        sourceLang: currentSeries.source_lang, readingDir: currentSeries.reading_dir, stylePrompt: currentSeries.style_prompt,
+        audioMode: currentSeries.audio_mode, settings: { ...currentSeries.project_settings, tts: ttsCfg } });
+      setSeriesList(seriesList.map(s => s.id === saved.id ? saved : s));
+      await reloadScript(selectedChapterId);
+      setNotice("Đã lưu giọng đọc mặc định cho bộ truyện.");
+    } catch (err) { setNotice(String(err)); } finally { setBusy(false); }
+  };
 
   const hydrateAudioUrls = async (segs: ScriptSegmentRecord[]) => {
     if (!isTauriRuntime()) return;
@@ -67,16 +107,20 @@ export function ScriptView() {
       setCost(null);
       return;
     }
+    let active = true;
+    setSegments([]); setAudioUrls({}); setNotice(null);
     Promise.all([
       tauriApi.listScriptSegments(selectedChapterId),
       tauriApi.getChapterCost(selectedChapterId),
     ])
       .then(([segs, c]) => {
+        if (!active) return;
         setSegments(segs);
         setCost(c);
         hydrateAudioUrls(segs);
       })
       .catch(() => {});
+    return () => { active = false; };
   }, [selectedChapterId]);
 
   const reloadScript = async (chapterId: string) => {
@@ -87,6 +131,8 @@ export function ScriptView() {
     setSegments(segs);
     setCost(c);
     await hydrateAudioUrls(segs);
+    setDirtyIds({});
+    if (currentChapter) setChapters(await tauriApi.listChapters(currentChapter.series_id));
   };
 
   // Show each page's narration as soon as its request finishes.
@@ -110,16 +156,21 @@ export function ScriptView() {
 
   const handleGenerateScript = async (redoAll: boolean) => {
     if (!isTauriRuntime() || !selectedChapterId) return;
+    if (unsaved && !window.confirm("Có đoạn chưa lưu. Tiếp tục tạo kịch bản sẽ bỏ phần chưa lưu?")) return;
+    if (modeChanged && segments.length > 0 && !window.confirm("Đổi chế độ audio sẽ thay thế toàn bộ kịch bản và audio hiện tại, kể cả đoạn đã sửa tay. Bản dịch vẫn được giữ. Tiếp tục?")) return;
     setBusy(true);
     setNotice(null);
     try {
       const segs = await tauriApi.runGenerateScript(
         selectedChapterId,
         targetMinutes,
-        redoAll
+        redoAll,
+        modeChanged
       );
+      const pendingAudio = segs.filter(s => !s.audio_file).length;
       setNotice(
-        `Kịch bản hiện có ${segs.length} đoạn thuyết minh (mục tiêu ~${targetMinutes} phút).`
+        (audioMode === "dubbing" ? `Đã tạo ${segs.length} lượt thoại từ bản dịch.` : `Đã tạo kịch bản gồm ${segs.length} đoạn (mục tiêu ~${targetMinutes} phút).`)
+        + (pendingAudio > 0 ? `\nCòn ${pendingAudio} đoạn chưa có giọng đọc. Bấm “Tạo TTS cả chương” ở phần Giọng đọc để tạo audio.` : "")
       );
     } catch (err) {
       setNotice(`Lỗi tạo kịch bản: ${String(err)}`);
@@ -181,6 +232,7 @@ export function ScriptView() {
 
   const handleSaveSegment = async (seg: ScriptSegmentRecord) => {
     if (!isTauriRuntime() || !selectedChapterId) return;
+    setSavingId(seg.id);
     try {
       const updated = await tauriApi.updateScriptSegment({
         chapterId: selectedChapterId,
@@ -188,11 +240,15 @@ export function ScriptView() {
         text: seg.text,
         panelIds: seg.panel_ids,
       });
-      setSegments((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
-      setNotice(`Đã lưu đoạn #${seg.idx + 1} (khóa không bị ghi đè khi chạy lại).`);
+      const withDelivery = await tauriApi.updateSegmentDelivery({ chapterId: selectedChapterId,
+        segmentId: seg.id, speakerId: seg.speaker_id, emotion: seg.emotion });
+      setSegments(prev => prev.map(s => s.id === seg.id ? withDelivery.find(row => row.id === seg.id) ?? updated : s));
+      setDirtyIds(prev => ({ ...prev, [seg.id]: false }));
+      setAudioUrls(prev => { const next = { ...prev }; delete next[seg.id]; return next; });
+      setNotice(`Đã lưu đoạn #${seg.idx + 1} (giữ lại khi tạo lại cùng chế độ).`);
     } catch (err) {
       setNotice(`Lỗi lưu đoạn: ${String(err)}`);
-    }
+    } finally { setSavingId(null); }
   };
 
   const handleRewriteSegment = async (seg: ScriptSegmentRecord) => {
@@ -254,10 +310,20 @@ export function ScriptView() {
         </div>
       )}
 
+      <datalist id="script-emotions">{emotions.map(e => <option key={e} value={e} />)}</datalist>
+      <div className="flex flex-wrap items-center gap-3 rounded-xl border border-zinc-800 p-3 text-sm">
+        <label>Chế độ audio chương này <select aria-label="Chế độ audio chương" disabled={busy || !!ttsBusyId} className={inputClass} value={currentChapter?.audio_mode ?? ""} onChange={e => changeMode(e.target.value)}>
+          <option value="">Theo bộ truyện ({currentSeries?.audio_mode === "dubbing" ? "Lồng tiếng" : "Kể chuyện"})</option>
+          <option value="narration">Kể chuyện (review)</option><option value="dubbing">Lồng tiếng</option>
+        </select></label>
+        <span className="text-xs text-zinc-400">{audioMode === "dubbing" ? "Mỗi câu dịch là một đoạn; thời lượng theo thoại." : "AI viết lời dẫn, một giọng kể theo cảm xúc."}</span>
+        {modeChanged && segments.length > 0 && <p className="w-full text-xs text-amber-300">Chế độ đã đổi. Tạo lại kịch bản trước khi tạo audio.</p>}
+        {unsaved && <p className="w-full text-xs text-amber-300">Lưu các đoạn đã sửa trước khi tạo audio.</p>}
+      </div>
       {/* Script generation bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
         <div className="flex items-center gap-3 text-xs">
-          <label className="flex items-center gap-2 text-zinc-300">
+          {audioMode === "narration" && <label className="flex items-center gap-2 text-zinc-300">
             <span>Độ dài mục tiêu:</span>
             <select
               value={targetMinutes}
@@ -269,7 +335,7 @@ export function ScriptView() {
               <option value={8}>8 phút (chi tiết)</option>
               <option value={12}>12 phút (phân tích sâu)</option>
             </select>
-          </label>
+          </label>}
           <span className="font-mono text-zinc-500">{segments.length} đoạn</span>
         </div>
 
@@ -287,7 +353,7 @@ export function ScriptView() {
               ) : (
                 <Sparkles className="h-3.5 w-3.5" />
               )}
-              Kịch bản (AI)
+              {audioMode === "dubbing" ? "Kịch bản từ thoại" : "Kịch bản (AI)"}
             </span>
             <button
               type="button"
@@ -295,7 +361,7 @@ export function ScriptView() {
               disabled={busy}
               className="rounded-md bg-indigo-600 font-semibold text-white hover:bg-indigo-500 px-3 py-1.5 text-xs disabled:opacity-40"
             >
-              Tạo phần thiếu
+              Tạo kịch bản thiếu
             </button>
             <button
               type="button"
@@ -303,100 +369,20 @@ export function ScriptView() {
               disabled={busy}
               className="rounded-md bg-zinc-800 font-medium text-zinc-100 hover:bg-zinc-700 px-3 py-1.5 text-xs disabled:opacity-40"
             >
-              Tạo lại tất cả
+              Tạo lại kịch bản
             </button>
           </div>
         </div>
       </div>
 
-      {/* TTS controls bar (Step 8) */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 text-xs">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <span className="inline-flex items-center gap-1 font-semibold text-zinc-200">
-            <Volume2 className="h-4 w-4 text-indigo-400" />
-            TTS (Bước 8):
-          </span>
-          <select
-            value={ttsCfg.backend}
-            onChange={(e) => {
-              const backend = e.target.value as TtsBackend;
-              setTtsCfg((prev) => ({
-                ...prev,
-                backend,
-                voice:
-                  backend === "local"
-                    ? "vi-VN-NamMinhNeural"
-                    : backend === "gemini"
-                      ? "Kore"
-                      : "alloy",
-                model:
-                  backend === "gemini"
-                    ? "gemini-2.5-flash-preview-tts"
-                    : "gpt-4o-mini-tts",
-              }));
-            }}
-            className="rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100"
-          >
-            <option value="local">Miễn phí · Edge Neural / VieNeu-TTS</option>
-            <option value="gemini">Gemini TTS (trực tiếp / Custom Proxy)</option>
-            <option value="custom">Custom Proxy TTS (OpenAI-compatible)</option>
-            <option value="open_ai">OpenAI TTS API</option>
-          </select>
-
-          {ttsCfg.backend === "local" ? (
-            <select
-              value={ttsCfg.voice}
-              onChange={(e) =>
-                setTtsCfg((prev) => ({ ...prev, voice: e.target.value }))
-              }
-              className="rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100"
-            >
-              <option value="vi-VN-NamMinhNeural">
-                NamMinh Neural (Nam review YTB · miễn phí)
-              </option>
-              <option value="vi-VN-HoaiMyNeural">
-                Hoài My Neural (Nữ truyền cảm · miễn phí)
-              </option>
-              <option value="vieneu">
-                VieNeu-TTS Offline (cần cài `pip install vieneu`)
-              </option>
-            </select>
-          ) : (
-            <input
-              value={ttsCfg.voice}
-              onChange={(e) =>
-                setTtsCfg((prev) => ({ ...prev, voice: e.target.value }))
-              }
-              placeholder="Giọng (vd: Kore, Puck, alloy, onyx)"
-              className="w-36 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100"
-            />
-          )}
-
-          <label className="flex items-center gap-1.5 text-zinc-300">
-            <span>Tốc độ {ttsCfg.speed.toFixed(1)}×</span>
-            <input
-              type="range"
-              min={0.7}
-              max={1.5}
-              step={0.1}
-              value={ttsCfg.speed}
-              onChange={(e) =>
-                setTtsCfg((prev) => ({ ...prev, speed: Number(e.target.value) }))
-              }
-              className="w-20 accent-indigo-500"
-            />
-          </label>
+      <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
+        <h3 className="flex items-center gap-2 text-sm font-medium"><Volume2 className="h-4 w-4 text-indigo-400" />Giọng đọc (Bước 8)</h3>
+        {missingAudioCount > 0 && <p className="text-xs text-amber-300">{missingAudioCount}/{segments.length} đoạn chưa có giọng đọc. Sau khi duyệt kịch bản, bấm “Tạo TTS cả chương” để nghe và dựng video.</p>}
+        <TtsSettingsFields value={ttsCfg} onChange={setTtsCfg} disabled={busy || !!ttsBusyId} />
+        <div className="flex flex-wrap justify-end gap-2">
+          <button className="rounded-md border border-zinc-700 px-3 py-2 text-xs" disabled={busy || !!ttsBusyId || unsaved} onClick={saveProjectVoice}>Lưu giọng cho bộ truyện</button>
+          <button className="inline-flex items-center gap-2 rounded-md bg-emerald-600 px-3 py-2 text-xs font-medium disabled:opacity-40" disabled={busy || !!ttsBusyId || unsaved || modeChanged || segments.length === 0} onClick={handleSynthesizeAllTts}><Mic className="h-4 w-4" />Tạo TTS cả chương</button>
         </div>
-
-        <button
-          type="button"
-          onClick={handleSynthesizeAllTts}
-          disabled={busy || segments.length === 0}
-          className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
-        >
-          <Mic className="h-3.5 w-3.5" />
-          Tạo TTS cả chương
-        </button>
       </div>
 
       {currentChapter?.summary && (
@@ -412,7 +398,7 @@ export function ScriptView() {
       <div className="space-y-3">
         {segments.length === 0 ? (
           <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-6 text-xs text-zinc-500">
-            Chưa có đoạn kịch bản nào. Bấm <strong>Tạo phần thiếu</strong> ở trên để sinh từ kết quả Bước 5–6.
+            Chưa có đoạn kịch bản nào. Bấm <strong>Tạo kịch bản thiếu</strong> ở trên để sinh từ kết quả Bước 5–6.
           </div>
         ) : (
           segments.map((seg, idx) => (
@@ -438,13 +424,14 @@ export function ScriptView() {
                       Đã sửa tay
                     </span>
                   )}
+                  {!seg.audio_file && <span className="text-[11px] text-zinc-500">Chưa tạo giọng đọc</span>}
                 </div>
 
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
                     onClick={() => handleSynthesizeSegmentTts(seg)}
-                    disabled={ttsBusyId === seg.id}
+                    disabled={working || !!dirtyIds[seg.id] || modeChanged}
                     className="inline-flex items-center gap-1 rounded bg-emerald-600/20 px-2 py-1 text-[11px] text-emerald-300 ring-1 ring-emerald-500/30 hover:bg-emerald-600/30 disabled:opacity-40"
                   >
                     {ttsBusyId === seg.id ? (
@@ -457,7 +444,7 @@ export function ScriptView() {
                   <button
                     type="button"
                     onClick={() => handleMove(idx, -1)}
-                    disabled={idx === 0}
+                    disabled={working || unsaved || idx === 0}
                     className="rounded p-1 text-zinc-300 hover:bg-zinc-800 disabled:opacity-30"
                   >
                     <ArrowUp className="h-3.5 w-3.5" />
@@ -465,7 +452,7 @@ export function ScriptView() {
                   <button
                     type="button"
                     onClick={() => handleMove(idx, 1)}
-                    disabled={idx === segments.length - 1}
+                    disabled={working || unsaved || idx === segments.length - 1}
                     className="rounded p-1 text-zinc-300 hover:bg-zinc-800 disabled:opacity-30"
                   >
                     <ArrowDown className="h-3.5 w-3.5" />
@@ -473,6 +460,7 @@ export function ScriptView() {
                   <button
                     type="button"
                     onClick={() => handleSaveSegment(seg)}
+                    disabled={working}
                     className="inline-flex items-center gap-1 rounded bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700"
                   >
                     <Save className="h-3 w-3" />
@@ -481,6 +469,7 @@ export function ScriptView() {
                   <button
                     type="button"
                     onClick={() => handleDelete(seg.id)}
+                    disabled={working || unsaved}
                     className="rounded p-1 text-zinc-400 hover:bg-red-500/20 hover:text-red-300"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -488,20 +477,21 @@ export function ScriptView() {
                 </div>
               </div>
 
+              <div className="mt-3 flex flex-wrap gap-3">
+                {audioMode === "dubbing" && <label className="text-xs text-zinc-400">Người nói<select disabled={working} aria-label={`Người nói đoạn ${idx + 1}`} className={inputClass} value={seg.speaker_id ?? ""} onChange={e => changeSegment(seg.id, { speaker_id: e.target.value || null })}>
+                  <option value="">Người dẫn chuyện / Giọng mặc định</option>{speakers.map(c => <option key={c.id} value={c.id}>{c.profile.vietnamese_name || c.name}</option>)}
+                </select></label>}
+                <label className="text-xs text-zinc-400">Cảm xúc<input disabled={working} aria-label={`Cảm xúc đoạn ${idx + 1}`} className={inputClass} list="script-emotions" value={seg.emotion} onChange={e => changeSegment(seg.id, { emotion: e.target.value })} /></label>
+              </div>
               <textarea
                 rows={3}
+                disabled={working}
                 value={seg.text}
-                onChange={(e) =>
-                  setSegments((prev) =>
-                    prev.map((s) =>
-                      s.id === seg.id ? { ...s, text: e.target.value } : s
-                    )
-                  )
-                }
+                onChange={(e) => changeSegment(seg.id, { text: e.target.value })}
                 className="mt-3 w-full rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-sm leading-relaxed text-zinc-100 focus:border-indigo-500 focus:outline-none"
               />
 
-              {audioUrls[seg.id] && (
+              {seg.audio_file && !dirtyIds[seg.id] && audioUrls[seg.id] && (
                 <div className="mt-2.5">
                   <audio
                     controls
@@ -511,7 +501,7 @@ export function ScriptView() {
                 </div>
               )}
 
-              <div className="mt-2.5 flex gap-2">
+              {audioMode === "narration" && <div className="mt-2.5 flex gap-2">
                 <input
                   value={rewriteInstructions[seg.id] ?? ""}
                   onChange={(e) =>
@@ -526,7 +516,7 @@ export function ScriptView() {
                 <button
                   type="button"
                   onClick={() => handleRewriteSegment(seg)}
-                  disabled={rewritingId === seg.id}
+                  disabled={working || unsaved}
                   className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
                 >
                   {rewritingId === seg.id ? (
@@ -536,7 +526,7 @@ export function ScriptView() {
                   )}
                   Viết lại đoạn
                 </button>
-              </div>
+              </div>}
             </div>
           ))
         )}

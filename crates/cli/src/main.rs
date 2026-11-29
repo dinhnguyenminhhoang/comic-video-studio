@@ -12,7 +12,7 @@ use pipeline_core::db::{
 use pipeline_core::image_ops::{detect_page_text_ocr, inpaint_page_clean, split_page_panels};
 use pipeline_core::importer::import_chapter;
 use pipeline_core::job::{JobEngine, ResourceLimits};
-use pipeline_core::models::{ProviderId, ReadingDirection, TtsBackend, TtsConfig};
+use pipeline_core::models::{ProviderId, ReadingDirection};
 use pipeline_core::render::{detect_ffmpeg_capabilities, render_chapter_video};
 use pipeline_core::timeline::build_chapter_timeline;
 use pipeline_core::tts::synthesize_chapter_tts;
@@ -340,10 +340,11 @@ async fn main() -> Result<()> {
             let pool = connect_and_migrate(&ws.db_path()).await?;
             let engine = JobEngine::new(pool.clone(), ResourceLimits::default());
             if !skip_tts {
-                let cfg = TtsConfig {
-                    backend: TtsBackend::Local,
-                    ..TtsConfig::default()
-                };
+                let chapter = get_chapter_by_id(&pool, &chapter_id).await?
+                    .ok_or_else(|| anyhow!("Chapter not found: {chapter_id}"))?;
+                let series = get_series_by_id(&pool, &chapter.series_id).await?
+                    .ok_or_else(|| anyhow!("Series not found: {}", chapter.series_id))?;
+                let cfg = series.project_settings.tts;
                 let segs = synthesize_chapter_tts(&pool, &ws, &engine, &chapter_id, &cfg).await?;
                 println!("Step 8 TTS: {} audio segments ready.", segs.len());
             }

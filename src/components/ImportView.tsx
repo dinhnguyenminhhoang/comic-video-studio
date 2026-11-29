@@ -31,6 +31,7 @@ export function ImportView() {
     setSelectedChapterId,
     pages,
     setPages,
+    setActiveTab,
   } = useAppStore();
 
   const [newSeriesName, setNewSeriesName] = useState("");
@@ -65,18 +66,22 @@ export function ImportView() {
       setChapters([]);
       return;
     }
+    let active = true;
     tauriApi
       .listChapters(selectedSeriesId)
       .then((list) => {
+        if (!active) return;
         setChapters(list);
         if (list.length > 0) {
-          setSelectedChapterId(list[0].id);
+          const currentId = useAppStore.getState().selectedChapterId;
+          setSelectedChapterId(list.some(c => c.id === currentId) ? currentId : list[0].id);
         } else {
           setSelectedChapterId(null);
           setPages([]);
         }
       })
-      .catch((err) => setStatusMsg(`Lỗi tải danh sách chương: ${String(err)}`));
+      .catch((err) => { if (active) setStatusMsg(`Lỗi tải danh sách chương: ${String(err)}`); });
+    return () => { active = false; };
   }, [selectedSeriesId, setChapters, setPages, setSelectedChapterId]);
 
   useEffect(() => {
@@ -107,6 +112,7 @@ export function ImportView() {
       setSeriesList(updated);
       setSelectedSeriesId(created.id);
       setNewSeriesName("");
+      setActiveTab("project");
       setStatusMsg(`Đã tạo bộ truyện "${created.name}" (${created.slug}).`);
     } catch (err) {
       setStatusMsg(`Lỗi tạo bộ truyện: ${String(err)}`);
@@ -240,6 +246,8 @@ export function ImportView() {
                 </option>
               ))}
             </select>
+
+            {selectedSeriesId && <button className="text-xs text-indigo-300 hover:text-indigo-200" onClick={() => setActiveTab("project")}>Sửa cài đặt dự án, nhân vật & giọng đọc →</button>}
 
             <div className="border-t border-zinc-800 pt-3">
               <div className="text-xs font-medium text-zinc-300">Tạo bộ truyện mới</div>

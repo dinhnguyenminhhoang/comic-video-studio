@@ -1,6 +1,31 @@
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 
 export type ReadingDirection = "rtl" | "ltr" | "vertical";
+export type AudioMode = "narration" | "dubbing";
+
+export interface Pronunciation { written: string; spoken: string }
+export interface ProjectSettings {
+  genre: string;
+  setting: string;
+  plot_summary: string;
+  style_preset: string;
+  emotion_level: number;
+  word_choice: string;
+  allow_slang: boolean;
+  sample_lines: string;
+  tts: TtsConfig;
+  pronunciations: Pronunciation[];
+}
+export interface CharacterProfile {
+  vietnamese_name: string;
+  pronunciation: string;
+  gender: string;
+  age: string;
+  personality: string;
+  speech_style: string;
+  pronouns: Array<{ target_id: string; self_pronoun: string; other_pronoun: string }>;
+  voice: { backend?: TtsBackend; voice: string; speed: number; pitch: number } | null;
+}
 export type ProviderId = "open_ai" | "anthropic" | "gemini" | "custom";
 export type JobStatus =
   | "queued"
@@ -97,6 +122,8 @@ export interface Series {
   reading_dir: ReadingDirection;
   style_prompt: string;
   glossary_json: string;
+  audio_mode: AudioMode;
+  project_settings: ProjectSettings;
   created_at: string;
   updated_at: string;
 }
@@ -108,6 +135,8 @@ export interface Chapter {
   title: string;
   status: string;
   summary: string;
+  audio_mode: AudioMode | null;
+  script_audio_mode: AudioMode;
   page_count: number;
   created_at: string;
   updated_at: string;
@@ -148,6 +177,10 @@ export interface TextRegionRecord {
   confidence: number;
   translation: string;
   speaker_id: string | null;
+  emotion: string;
+  text_kind: "dialogue" | "narration" | "sfx";
+  reading_order: number | null;
+  delivery_edited: boolean;
   edited: boolean;
 }
 
@@ -166,6 +199,7 @@ export interface CharacterRecord {
   aliases: string[];
   description: string;
   ref_panel_ids: string[];
+  profile: CharacterProfile;
   created_at: string;
 }
 
@@ -179,6 +213,9 @@ export interface ScriptSegmentRecord {
   audio_file: string | null;
   duration_ms: number | null;
   input_hash: string;
+  speaker_id: string | null;
+  emotion: string;
+  source_region_id: string | null;
 }
 
 export interface ChapterCostSummary {
@@ -225,6 +262,9 @@ export interface TtsConfig {
   model: string;
   voice: string;
   speed: number;
+  pitch: number;
+  volume: number;
+  instructions: string;
 }
 
 export interface TimelineClip {
@@ -359,6 +399,19 @@ export const tauriApi = {
       customBaseUrl: customBaseUrl ?? null,
     }),
   listSeries: () => invoke<Series[]>("list_series"),
+  saveProjectSettings: (params: {
+    seriesId: string; name: string; sourceLang: string; readingDir: ReadingDirection;
+    stylePrompt: string; audioMode: AudioMode; settings: ProjectSettings;
+  }) => invoke<Series>("save_project_settings", params),
+  setChapterAudioMode: (chapterId: string, audioMode: AudioMode | null) =>
+    invoke<Chapter>("set_chapter_audio_mode", { chapterId, audioMode }),
+  updateDialogueDelivery: (params: {
+    chapterId: string; regionId: string; speakerId: string | null; emotion: string;
+    textKind: TextRegionRecord["text_kind"];
+  }) => invoke<TextRegionRecord[]>("update_dialogue_delivery", params),
+  updateSegmentDelivery: (params: {
+    chapterId: string; segmentId: string; speakerId: string | null; emotion: string;
+  }) => invoke<ScriptSegmentRecord[]>("update_segment_delivery", params),
   createSeries: (params: {
     name: string;
     sourceLang: string;
@@ -433,6 +486,7 @@ export const tauriApi = {
     aliases: string[];
     description: string;
     refPanelIds: string[];
+    profile?: CharacterProfile;
   }) => invoke<CharacterRecord>("upsert_character", params),
   deleteCharacter: (characterId: string) =>
     invoke<void>("delete_character", { characterId }),
@@ -451,12 +505,14 @@ export const tauriApi = {
   runGenerateScript: (
     chapterId: string,
     targetMinutes: number,
-    redoAll: boolean
+    redoAll: boolean,
+    confirmModeChange = false
   ) =>
     invoke<ScriptSegmentRecord[]>("run_generate_script", {
       chapterId,
       targetMinutes,
       redoAll,
+      confirmModeChange,
     }),
   updateScriptSegment: (params: {
     chapterId: string;

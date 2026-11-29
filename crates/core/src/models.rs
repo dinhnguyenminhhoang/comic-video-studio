@@ -64,9 +64,36 @@ impl PipelineStep {
     pub fn downstream_steps(&self) -> &'static [PipelineStep] {
         use PipelineStep::*;
         match self {
-            Import => &[PanelSplit, TextDetectOcr, Inpaint, VisionScene, Translate, Script, Tts, TimelineRender, PublishYoutube],
-            PanelSplit => &[TextDetectOcr, Inpaint, VisionScene, Translate, Script, Tts, TimelineRender, PublishYoutube],
-            TextDetectOcr => &[Inpaint, VisionScene, Translate, Script, Tts, TimelineRender, PublishYoutube],
+            Import => &[
+                PanelSplit,
+                TextDetectOcr,
+                Inpaint,
+                VisionScene,
+                Translate,
+                Script,
+                Tts,
+                TimelineRender,
+                PublishYoutube,
+            ],
+            PanelSplit => &[
+                TextDetectOcr,
+                Inpaint,
+                VisionScene,
+                Translate,
+                Script,
+                Tts,
+                TimelineRender,
+                PublishYoutube,
+            ],
+            TextDetectOcr => &[
+                Inpaint,
+                VisionScene,
+                Translate,
+                Script,
+                Tts,
+                TimelineRender,
+                PublishYoutube,
+            ],
             Inpaint => &[TimelineRender, PublishYoutube],
             VisionScene => &[Translate, Script, Tts, TimelineRender, PublishYoutube],
             Translate => &[Script, Tts, TimelineRender, PublishYoutube],
@@ -142,6 +169,8 @@ pub struct Series {
     pub reading_dir: ReadingDirection,
     pub style_prompt: String,
     pub glossary_json: String,
+    pub audio_mode: AudioMode,
+    pub project_settings: ProjectSettings,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -154,6 +183,8 @@ pub struct Chapter {
     pub title: String,
     pub status: String,
     pub summary: String,
+    pub audio_mode: Option<AudioMode>,
+    pub script_audio_mode: AudioMode,
     pub page_count: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -200,7 +231,20 @@ pub struct TextRegionRecord {
     pub confidence: f64,
     pub translation: String,
     pub speaker_id: Option<String>,
+    pub emotion: String,
+    pub text_kind: String,
+    pub reading_order: Option<i64>,
+    pub delivery_edited: bool,
     pub edited: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DialogueTranslation {
+    pub region_id: String,
+    pub translation: String,
+    pub speaker: Option<String>,
+    pub emotion: String,
+    pub text_kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,6 +270,7 @@ pub struct CharacterRecord {
     pub aliases: Vec<String>,
     pub description: String,
     pub ref_panel_ids: Vec<String>,
+    pub profile: CharacterProfile,
     pub created_at: String,
 }
 
@@ -240,6 +285,9 @@ pub struct ScriptSegmentRecord {
     pub audio_file: Option<String>,
     pub duration_ms: Option<i64>,
     pub input_hash: String,
+    pub speaker_id: Option<String>,
+    pub emotion: String,
+    pub source_region_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,6 +305,118 @@ pub struct SceneDialogue {
     pub speaker: Option<String>,
     pub text_original: String,
     pub text_vi: String,
+    #[serde(default)]
+    pub emotion: String,
+    #[serde(default = "default_text_kind")]
+    pub text_kind: String,
+}
+
+fn default_text_kind() -> String {
+    "dialogue".into()
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioMode {
+    #[default]
+    Narration,
+    Dubbing,
+}
+
+impl AudioMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Narration => "narration",
+            Self::Dubbing => "dubbing",
+        }
+    }
+    pub fn from_db(value: &str) -> Self {
+        if value == "dubbing" {
+            Self::Dubbing
+        } else {
+            Self::Narration
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectSettings {
+    pub genre: String,
+    pub setting: String,
+    pub plot_summary: String,
+    pub style_preset: String,
+    pub emotion_level: u8,
+    pub word_choice: String,
+    pub allow_slang: bool,
+    pub sample_lines: String,
+    pub tts: TtsConfig,
+    pub pronunciations: Vec<Pronunciation>,
+}
+
+impl Default for ProjectSettings {
+    fn default() -> Self {
+        Self {
+            genre: String::new(),
+            setting: String::new(),
+            plot_summary: String::new(),
+            style_preset: "dramatic".into(),
+            emotion_level: 3,
+            word_choice: "balanced".into(),
+            allow_slang: false,
+            sample_lines: String::new(),
+            tts: TtsConfig::default(),
+            pronunciations: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pronunciation {
+    pub written: String,
+    pub spoken: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CharacterProfile {
+    pub vietnamese_name: String,
+    pub pronunciation: String,
+    pub gender: String,
+    pub age: String,
+    pub personality: String,
+    pub speech_style: String,
+    pub pronouns: Vec<PronounPair>,
+    pub voice: Option<CharacterVoice>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PronounPair {
+    pub target_id: String,
+    pub self_pronoun: String,
+    pub other_pronoun: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CharacterVoice {
+    #[serde(default)]
+    pub backend: Option<TtsBackend>,
+    pub voice: String,
+    pub speed: f32,
+    pub pitch: f32,
+}
+
+/// A generated row shared by narration and dialogue-based scripts.
+#[derive(Debug, Clone)]
+pub struct NewScriptSegment {
+    pub text: String,
+    pub input_hash: String,
+    pub panel_ids: Vec<String>,
+    pub speaker_id: Option<String>,
+    pub emotion: String,
+    pub source_region_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,20 +456,28 @@ impl TtsBackend {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TtsConfig {
     pub backend: TtsBackend,
     pub model: String,
     pub voice: String,
     pub speed: f32,
+    /// Semitones; applied by Edge directly, or during audio postprocessing.
+    pub pitch: f32,
+    pub volume: f32,
+    pub instructions: String,
 }
 
 impl Default for TtsConfig {
     fn default() -> Self {
         Self {
             backend: TtsBackend::Local,
-            model: "tts-1".into(),
-            voice: "alloy".into(),
-            speed: 1.0,
+            model: "".into(),
+            voice: "vi-VN-NamMinhNeural".into(),
+            speed: 1.15,
+            pitch: 0.0,
+            volume: 1.0,
+            instructions: String::new(),
         }
     }
 }
@@ -573,7 +741,7 @@ impl Default for AppSettings {
             TaskProfile {
                 provider: ProviderId::Custom,
                 model: String::new(),
-                temperature: 0.2,
+                temperature: 0.4,
             },
         );
         profiles.insert(

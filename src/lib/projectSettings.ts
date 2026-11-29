@@ -1,0 +1,20 @@
+import type { CharacterProfile, ProjectSettings, TtsBackend, TtsConfig } from "./tauriApi";
+
+export const inputClass = "w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none";
+export const buttonClass = "rounded-md bg-indigo-600 px-3 py-2 text-sm text-white hover:bg-indigo-500 disabled:opacity-40";
+export const defaultTtsConfig: TtsConfig = {
+  backend: "local", model: "", voice: "vi-VN-NamMinhNeural", speed: 1.15,
+  pitch: 0, volume: 1, instructions: "",
+};
+export function backendDefaults(backend: TtsBackend): Pick<TtsConfig, "backend" | "model" | "voice"> {
+  return { backend, model: backend === "local" ? "" : backend === "gemini" ? "gemini-2.5-flash-preview-tts" : "gpt-4o-mini-tts",
+    voice: backend === "local" ? "vi-VN-NamMinhNeural" : backend === "gemini" ? "Kore" : "alloy" };
+}
+export function defaultProjectSettings(): ProjectSettings {
+  return { genre: "", setting: "", plot_summary: "", style_preset: "dramatic", emotion_level: 3,
+    word_choice: "balanced", allow_slang: false, sample_lines: "", tts: { ...defaultTtsConfig }, pronunciations: [] };
+}
+export function defaultCharacterProfile(): CharacterProfile {
+  return { vietnamese_name: "", pronunciation: "", gender: "", age: "", personality: "", speech_style: "", pronouns: [], voice: null };
+}
+export const emotions = ["trung tính", "hồi hộp", "giận", "buồn", "vui", "dịu dàng", "kinh ngạc"];

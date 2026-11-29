@@ -18,6 +18,7 @@ import { ScriptView } from "./components/ScriptView";
 import { SettingsView } from "./components/SettingsView";
 import { TimelineView } from "./components/TimelineView";
 import { TranslateView } from "./components/TranslateView";
+import { ProjectSettingsView } from "./components/ProjectSettingsView";
 import { isTauriRuntime, tauriApi } from "./lib/tauriApi";
 import { useAppStore, type WorkspaceTab } from "./store/useAppStore";
 
@@ -28,6 +29,7 @@ const NAV_ITEMS: Array<{
   icon: typeof FolderInput;
   reviewGate?: string;
 }> = [
+  { id: "project", label: "Cài đặt dự án", step: "Bộ truyện", icon: Settings },
   { id: "import", label: "Nhập chương", step: "Bước 1", icon: FolderInput },
   { id: "panels", label: "Khung & Bố cục", step: "Bước 2", icon: LayoutGrid },
   {
@@ -91,6 +93,7 @@ export default function App() {
     NAV_ITEMS.find((item) => item.id === activeTab) ?? NAV_ITEMS[0];
 
   const renderContent = () => {
+    if (activeTab === "project") return <ProjectSettingsView />;
     if (activeTab === "import") return <ImportView />;
     if (activeTab === "panels") return <PanelsView />;
     if (activeTab === "clean") return <CleanView />;

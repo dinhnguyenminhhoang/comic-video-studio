@@ -213,6 +213,8 @@ fn dlg(region: Option<&String>, original: &str, vi: &str) -> SceneDialogue {
         speaker: None,
         text_original: original.to_string(),
         text_vi: vi.to_string(),
+        emotion: String::new(),
+        text_kind: "dialogue".into(),
     }
 }
 

@@ -5,7 +5,6 @@ import {
   Eye,
   Languages,
   Loader2,
-  Plus,
   Save,
   Trash2,
   Users,
@@ -14,10 +13,11 @@ import {
   isTauriRuntime,
   tauriApi,
   type ChapterCostSummary,
-  type CharacterRecord,
   type ScenePanelSummary,
   type TextRegionRecord,
 } from "../lib/tauriApi";
+import { CharactersEditor } from "./CharactersEditor";
+import { emotions, inputClass } from "../lib/projectSettings";
 import { useAppStore } from "../store/useAppStore";
 
 export function TranslateView() {
@@ -30,13 +30,7 @@ export function TranslateView() {
   );
   const [regions, setRegions] = useState<TextRegionRecord[]>([]);
   const [scenes, setScenes] = useState<ScenePanelSummary[]>([]);
-  const [characters, setCharacters] = useState<CharacterRecord[]>([]);
   const [cost, setCost] = useState<ChapterCostSummary | null>(null);
-
-  // Character form
-  const [charName, setCharName] = useState("");
-  const [charAliases, setCharAliases] = useState("");
-  const [charDesc, setCharDesc] = useState("");
 
   // Glossary editor
   const [glossaryEntries, setGlossaryEntries] = useState<
@@ -70,32 +64,32 @@ export function TranslateView() {
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    if (selectedSeriesId) {
-      tauriApi
-        .listCharacters(selectedSeriesId)
-        .then(setCharacters)
-        .catch(() => {});
-    }
+    let active = true;
+    setRegions([]); setScenes([]); setCost(null);
     if (selectedChapterId) {
       Promise.all([
         tauriApi.listChapterTextRegions(selectedChapterId),
         tauriApi.getChapterCost(selectedChapterId),
       ])
         .then(([regs, c]) => {
+          if (!active) return;
           setRegions(regs);
           setCost(c);
         })
         .catch(() => {});
     }
+    return () => { active = false; };
   }, [selectedSeriesId, selectedChapterId]);
 
   const reloadResults = async (chapterId: string) => {
-    const [regs, c] = await Promise.all([
+    const [regs, c, characterList] = await Promise.all([
       tauriApi.listChapterTextRegions(chapterId),
       tauriApi.getChapterCost(chapterId),
+      selectedSeriesId ? tauriApi.listCharacters(selectedSeriesId) : Promise.resolve([]),
     ]);
     setRegions(regs);
     setCost(c);
+    setSpeakers(characterList);
   };
 
   // Show each page's dialogue as soon as its request finishes.
@@ -123,7 +117,7 @@ export function TranslateView() {
     try {
       const res = await tauriApi.runVisionScene(selectedChapterId, redoAll);
       setScenes(res);
-      setNotice(`Đã phân tích AI Vision cho ${res.length} khung và lưu scenes.json.`);
+      setNotice(`Đã hiểu ${res.length} khung; AI tự nhận diện người nói, cảm xúc và loại chữ.`);
     } catch (err) {
       setNotice(`Lỗi AI Vision: ${String(err)}`);
     } finally {
@@ -138,7 +132,7 @@ export function TranslateView() {
     setNotice(null);
     try {
       await tauriApi.runTranslate(selectedChapterId, redoAll);
-      setNotice(`Đã dịch xong thoại cho chương (bảo toàn các dòng đã sửa tay).`);
+      setNotice("Đã dịch và tự phân tích người nói, cảm xúc, loại chữ; giữ các chỉnh sửa tay.");
     } catch (err) {
       setNotice(`Lỗi dịch thoại: ${String(err)}`);
     } finally {
@@ -172,35 +166,23 @@ export function TranslateView() {
     }
   };
 
-  const handleAddCharacter = async () => {
-    if (!isTauriRuntime() || !selectedSeriesId || !charName.trim()) return;
+  const handleDelivery = async (reg: TextRegionRecord) => {
+    if (!selectedChapterId || !isTauriRuntime()) return;
     try {
-      await tauriApi.upsertCharacter({
-        id: null,
-        seriesId: selectedSeriesId,
-        name: charName.trim(),
-        aliases: charAliases
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean),
-        description: charDesc.trim(),
-        refPanelIds: [],
-      });
-      const updated = await tauriApi.listCharacters(selectedSeriesId);
-      setCharacters(updated);
-      setCharName("");
-      setCharAliases("");
-      setCharDesc("");
-    } catch (err) {
-      setNotice(`Lỗi thêm nhân vật: ${String(err)}`);
-    }
+      const saved = await tauriApi.updateDialogueDelivery({ chapterId: selectedChapterId,
+        regionId: reg.id, speakerId: reg.speaker_id, emotion: reg.emotion, textKind: reg.text_kind });
+      setRegions(prev => prev.map(r => r.id === reg.id ? saved.find(s => s.id === reg.id) ?? r : r));
+      setNotice("Đã lưu người nói, cảm xúc và loại chữ. Tạo lại kịch bản để áp dụng.");
+    } catch (err) { setNotice(String(err)); }
   };
-
-  const handleDeleteCharacter = async (id: string) => {
-    if (!isTauriRuntime() || !selectedSeriesId) return;
-    await tauriApi.deleteCharacter(id);
-    setCharacters(await tauriApi.listCharacters(selectedSeriesId));
-  };
+  const [speakers, setSpeakers] = useState<import("../lib/tauriApi").CharacterRecord[]>([]);
+  useEffect(() => {
+    let active = true;
+    setSpeakers([]);
+    if (selectedSeriesId && isTauriRuntime()) tauriApi.listCharacters(selectedSeriesId)
+      .then(list => { if (active) setSpeakers(list); }).catch(() => {});
+    return () => { active = false; };
+  }, [selectedSeriesId, subTab]);
 
   const handleSaveGlossary = async (
     entries: Array<{ term: string; value: string }>
@@ -242,6 +224,7 @@ export function TranslateView() {
 
   return (
     <div className="space-y-4">
+      <datalist id="dialogue-emotions">{emotions.map(e => <option key={e} value={e} />)}</datalist>
       {notice && (
         <div className="whitespace-pre-line rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-4 py-2 text-xs text-indigo-200">
           {notice}
@@ -273,7 +256,7 @@ export function TranslateView() {
             }`}
           >
             <Users className="h-3.5 w-3.5" />
-            Nhân vật ({characters.length})
+            Nhân vật
           </button>
           <button
             type="button"
@@ -325,7 +308,7 @@ export function TranslateView() {
           <div className="flex items-center gap-1 rounded-lg bg-zinc-950 p-1">
             <span className="inline-flex items-center gap-1.5 px-2 text-xs text-zinc-300">
               <Languages className="h-3.5 w-3.5" />
-              Dịch thoại (Bước 6)
+              Dịch & phân tích (Bước 6)
             </span>
             <button
               type="button"
@@ -382,6 +365,7 @@ export function TranslateView() {
             <h3 className="text-sm font-semibold text-white">
               Hai cột Gốc ↔ Dịch tiếng Việt
             </h3>
+            <p className="mt-1 text-xs text-zinc-400">AI tự điền người nói, cảm xúc và loại chữ khi chạy Hiểu ảnh hoặc Dịch. Bạn chỉ cần sửa nếu AI nhận diện sai.</p>
             {regions.length === 0 ? (
               <p className="mt-3 text-xs text-zinc-500">
                 Chưa có bong bóng thoại. Chạy <strong>Phát hiện chữ</strong> ở Bước 3 hoặc <strong>AI Hiểu ảnh (Bước 5)</strong> ở trên.
@@ -393,6 +377,22 @@ export function TranslateView() {
                     key={reg.id}
                     className="grid gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 md:grid-cols-12"
                   >
+                    <div className="flex flex-wrap items-end gap-2 md:col-span-12">
+                      <label className="text-xs text-zinc-500">Người nói
+                        <select disabled={busy} aria-label={`Người nói câu ${idx + 1}`} className={inputClass} value={reg.speaker_id ?? ""} onChange={e => setRegions(prev => prev.map(r => r.id === reg.id ? { ...r, speaker_id: e.target.value || null } : r))}>
+                          <option value="">{reg.text_kind === "narration" ? "Người dẫn chuyện" : reg.text_kind === "sfx" ? "Không đọc (SFX)" : "Chưa xác định được người nói"}</option>{speakers.map(c => <option key={c.id} value={c.id}>{c.profile.vietnamese_name || c.name}</option>)}
+                        </select>
+                      </label>
+                      <label className="text-xs text-zinc-500">Cảm xúc
+                        <input disabled={busy} aria-label={`Cảm xúc câu ${idx + 1}`} placeholder="AI tự phân tích khi chạy" className={inputClass} list="dialogue-emotions" value={reg.emotion} onChange={e => setRegions(prev => prev.map(r => r.id === reg.id ? { ...r, emotion: e.target.value } : r))} />
+                      </label>
+                      <label className="text-xs text-zinc-500">Loại chữ
+                        <select disabled={busy} aria-label={`Loại chữ câu ${idx + 1}`} className={inputClass} value={reg.text_kind} onChange={e => setRegions(prev => prev.map(r => r.id === reg.id ? { ...r, text_kind: e.target.value as TextRegionRecord["text_kind"] } : r))}>
+                          <option value="dialogue">Thoại</option><option value="narration">Lời dẫn</option><option value="sfx">SFX / Không đọc</option>
+                        </select>
+                      </label>
+                      <button disabled={busy} className="rounded bg-zinc-800 px-3 py-2 text-xs text-indigo-300" onClick={() => handleDelivery(reg)}>Lưu chỉnh sửa</button>
+                    </div>
                     <div className="md:col-span-5">
                       <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-500">
                         <span className="font-mono">#{idx + 1} · Chữ gốc</span>
@@ -447,79 +447,7 @@ export function TranslateView() {
         </section>
       )}
 
-      {subTab === "characters" && (
-        <section className="grid gap-4 lg:grid-cols-12">
-          <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 lg:col-span-5">
-            <h3 className="text-sm font-semibold text-white">Thêm nhân vật</h3>
-            <div className="mt-3 space-y-2.5">
-              <input
-                value={charName}
-                onChange={(e) => setCharName(e.target.value)}
-                placeholder="Tên nhân vật..."
-                className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100"
-              />
-              <input
-                value={charAliases}
-                onChange={(e) => setCharAliases(e.target.value)}
-                placeholder="Bí danh / cách gọi (ngăn bằng dấu phẩy)"
-                className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100"
-              />
-              <textarea
-                rows={3}
-                value={charDesc}
-                onChange={(e) => setCharDesc(e.target.value)}
-                placeholder="Ngoại hình, tính cách, cách xưng hô..."
-                className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100"
-              />
-              <button
-                type="button"
-                onClick={handleAddCharacter}
-                disabled={!charName.trim()}
-                className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Lưu vào hồ sơ bộ truyện
-              </button>
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 lg:col-span-7">
-            <h3 className="text-sm font-semibold text-white">
-              Hồ sơ nhân vật ({characters.length})
-            </h3>
-            <div className="mt-3 space-y-2">
-              {characters.map((ch) => (
-                <div
-                  key={ch.id}
-                  className="flex items-start justify-between rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 text-xs"
-                >
-                  <div>
-                    <div className="font-semibold text-zinc-100">
-                      {ch.name}
-                      {ch.aliases.length > 0 && (
-                        <span className="ml-2 font-normal text-zinc-400">
-                          ({ch.aliases.join(", ")})
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-1 text-zinc-400">{ch.description || "Chưa có mô tả"}</p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteCharacter(ch.id)}
-                    className="rounded p-1 text-zinc-400 hover:bg-red-500/20 hover:text-red-300"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ))}
-              {characters.length === 0 && (
-                <p className="text-xs text-zinc-500">Chưa có nhân vật nào.</p>
-              )}
-            </div>
-          </div>
-        </section>
-      )}
+      {subTab === "characters" && <CharactersEditor seriesId={currentSeries.id} tts={currentSeries.project_settings.tts} />}
 
       {subTab === "glossary" && (
         <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">

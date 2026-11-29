@@ -1,20 +1,20 @@
 use crate::db::{
-    get_chapter_by_id, get_series_by_id, list_script_segments, slugify,
-    update_script_segment_audio, SqlitePool,
+    SqlitePool, get_chapter_by_id, get_series_by_id, list_characters, list_script_segments,
+    slugify, update_script_segment_audio,
 };
 use crate::image_ops::resolve_worker_python;
 use crate::job::{JobEngine, JobError, ResourceKind};
 use crate::models::{
-    PipelineStep, ProviderId, ScriptSegmentRecord, TtsBackend, TtsConfig, WorkerEvent,
-    WorkerRequest,
+    AudioMode, CharacterRecord, PipelineStep, Pronunciation, ProviderId, ScriptSegmentRecord,
+    TtsBackend, TtsConfig, WorkerEvent, WorkerRequest,
 };
 use crate::process_group::ProcessGroup;
 use crate::render::resolve_ffmpeg_binaries;
 use crate::secrets::{get_provider_api_key, redact_secrets};
 use crate::settings::load_settings;
 use crate::worker::WorkerClient;
-use crate::workspace::{sha256_hex, write_atomic, Workspace};
-use anyhow::{anyhow, Context, Result};
+use crate::workspace::{Workspace, sha256_hex, write_atomic};
+use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use reqwest::Client;
 use serde_json::json;
@@ -26,16 +26,104 @@ use tokio::process::Command;
 /// Deterministic cache hash for a segment's TTS audio (Plan Section 2 Step 8).
 pub fn tts_cache_key(text: &str, cfg: &TtsConfig) -> String {
     sha256_hex(
-        format!(
-            "v1|{}|{}|{}|{:.2}|{}",
-            cfg.backend.as_str(),
-            cfg.model,
-            cfg.voice,
-            cfg.speed,
-            text.trim()
-        )
-        .as_bytes(),
+        serde_json::json!({"version": 2, "text": text.trim(), "config": cfg})
+            .to_string()
+            .as_bytes(),
     )
+}
+
+/// Longest literal match, once only, at word boundaries. Subtitles keep the original text.
+pub fn pronunciation_text(
+    text: &str,
+    rules: &[Pronunciation],
+    characters: &[CharacterRecord],
+) -> String {
+    let mut pairs: Vec<(String, String)> = rules
+        .iter()
+        .filter(|r| !r.written.trim().is_empty() && !r.spoken.trim().is_empty())
+        .map(|r| (r.written.clone(), r.spoken.clone()))
+        .collect();
+    for c in characters {
+        if c.profile.pronunciation.trim().is_empty() {
+            continue;
+        }
+        for name in std::iter::once(&c.name)
+            .chain(std::iter::once(&c.profile.vietnamese_name))
+            .chain(c.aliases.iter())
+        {
+            if !name.trim().is_empty() && !pairs.iter().any(|(a, _)| a == name) {
+                pairs.push((name.clone(), c.profile.pronunciation.clone()));
+            }
+        }
+    }
+    pairs.sort_by_key(|(a, _)| std::cmp::Reverse(a.len()));
+    let mut result = String::new();
+    let mut pos = 0;
+    while pos < text.len() {
+        let matched = pairs.iter().find(|(from, _)| {
+            text[pos..].starts_with(from)
+                && (!from.chars().next().is_some_and(char::is_alphanumeric)
+                    || !text[..pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphanumeric))
+                && (!from.chars().next_back().is_some_and(char::is_alphanumeric)
+                    || !text[pos + from.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_alphanumeric))
+        });
+        if let Some((from, to)) = matched {
+            result.push_str(to);
+            pos += from.len();
+        } else {
+            let c = text[pos..].chars().next().unwrap();
+            result.push(c);
+            pos += c.len_utf8();
+        }
+    }
+    result
+}
+
+pub fn delivery_config(base: &TtsConfig, emotion: &str, level: u8) -> TtsConfig {
+    let mut cfg = base.clone();
+    if !emotion.trim().is_empty() {
+        cfg.instructions = format!(
+            "{}\nĐọc tiếng Việt với cảm xúc: {}. Cường độ {}/5. Chỉ đọc lời văn, không đọc chỉ dẫn.",
+            cfg.instructions,
+            emotion.trim(),
+            level
+        );
+    }
+    if cfg.backend == TtsBackend::Local {
+        let emotion = emotion.to_lowercase();
+        let (speed, pitch, volume) = match emotion.as_str() {
+            "hồi hộp" | "suspense" | "tense" | "fear" | "sợ" => (0.92, -0.4, 0.96),
+            "giận" | "angry" | "anger" => (1.07, 0.8, 1.08),
+            "buồn" | "sad" | "sadness" => (0.87, -0.8, 0.92),
+            "vui" | "happy" | "joy" | "kinh ngạc" | "surprised" => (1.06, 1.0, 1.04),
+            "dịu dàng" | "gentle" => (0.93, -0.2, 0.94),
+            _ => (1.0, 0.0, 1.0),
+        };
+        let intensity = level.clamp(1, 5) as f32 / 5.0;
+        cfg.speed = (cfg.speed * (1.0 + (speed - 1.0) * intensity)).clamp(0.5, 2.0);
+        cfg.pitch = (cfg.pitch + pitch * intensity).clamp(-12.0, 12.0);
+        cfg.volume = (cfg.volume * (1.0 + (volume - 1.0) * intensity)).clamp(0.0, 2.0);
+    }
+    cfg
+}
+
+pub fn openai_speech_body(text: &str, cfg: &TtsConfig) -> serde_json::Value {
+    let model = if cfg.model.trim().is_empty() {
+        "gpt-4o-mini-tts"
+    } else {
+        &cfg.model
+    };
+    let mut body = json!({"model": model, "input": text, "voice": cfg.voice, "speed": cfg.speed, "response_format": "wav"});
+    if !cfg.instructions.trim().is_empty() && model != "tts-1" && model != "tts-1-hd" {
+        body["instructions"] = json!(cfg.instructions);
+    }
+    body
 }
 
 /// Pure-Rust WAV duration reader fallback when `ffprobe` is not installed.
@@ -136,28 +224,12 @@ async fn synthesize_openai_tts(
         .timeout(Duration::from_secs(90))
         .build()?;
 
-    let model = if cfg.model.trim().is_empty() {
-        "tts-1"
-    } else {
-        cfg.model.as_str()
-    };
-    let voice = if cfg.voice.trim().is_empty() {
-        "alloy"
-    } else {
-        cfg.voice.as_str()
-    };
     let url = resolve_openai_tts_url(custom_base, provider == ProviderId::Custom);
 
     let resp = client
         .post(&url)
         .bearer_auth(&api_key)
-        .json(&json!({
-            "model": model,
-            "input": text,
-            "voice": voice,
-            "speed": cfg.speed.clamp(0.25, 4.0),
-            "response_format": "wav",
-        }))
+        .json(&openai_speech_body(text, cfg))
         .send()
         .await?;
 
@@ -215,14 +287,27 @@ async fn synthesize_gemini_tts(
         format!("{base}/v1beta/models/{model}:generateContent")
     };
 
+    let mut part = json!({"text": text});
+    let modern_tts = model.starts_with("gemini-3.8");
+    if modern_tts {
+        part["speech_metadata"] = json!({"style": cfg.instructions});
+    } else if !cfg.instructions.trim().is_empty() {
+        part["text"] = json!(format!(
+            "{}\n\nHãy đọc nguyên văn phần sau:\n{}",
+            cfg.instructions, text
+        ));
+    }
+    let voice_config = if modern_tts {
+        json!({"voice": voice})
+    } else {
+        json!({"prebuiltVoiceConfig": {"voiceName": voice}})
+    };
     let body = json!({
-        "contents": [{ "parts": [{ "text": text }] }],
+        "contents": [{ "role": "user", "parts": [part] }],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
             "speechConfig": {
-                "voiceConfig": {
-                    "prebuiltVoiceConfig": { "voiceName": voice }
-                }
+                "voiceConfig": voice_config
             }
         }
     });
@@ -275,6 +360,8 @@ async fn synthesize_local_worker(text: &str, cfg: &TtsConfig, out_path: &Path) -
                 "out": out_path.display().to_string(),
                 "voice": cfg.voice,
                 "speed": cfg.speed,
+                "pitch": cfg.pitch,
+                "volume": cfg.volume,
                 "allow_system_sapi": true,
             }),
         })
@@ -289,9 +376,22 @@ async fn synthesize_local_worker(text: &str, cfg: &TtsConfig, out_path: &Path) -
 
 /// Post-processes raw WAV with FFmpeg: 48 kHz mono, silence trim, loudnorm (-16 LUFS).
 /// If FFmpeg is not yet installed on the machine, copies the raw WAV cleanly as-is.
-async fn postprocess_wav_with_ffmpeg(raw_wav: &Path, final_wav: &Path) -> Result<()> {
+async fn postprocess_wav_with_ffmpeg(
+    raw_wav: &Path,
+    final_wav: &Path,
+    cfg: &TtsConfig,
+) -> Result<()> {
     let (ffmpeg_opt, _) = resolve_ffmpeg_binaries();
     let Some(ffmpeg) = ffmpeg_opt else {
+        if cfg.backend != TtsBackend::Local
+            && (cfg.pitch != 0.0
+                || cfg.volume != 1.0
+                || (cfg.backend == TtsBackend::Gemini && cfg.speed != 1.0))
+        {
+            return Err(anyhow!(
+                "Cần FFmpeg để áp dụng tốc độ/cao độ/âm lượng đã chọn."
+            ));
+        }
         let bytes = std::fs::read(raw_wav)?;
         write_atomic(final_wav, &bytes)?;
         return Ok(());
@@ -302,30 +402,41 @@ async fn postprocess_wav_with_ffmpeg(raw_wav: &Path, final_wav: &Path) -> Result
         std::fs::create_dir_all(parent)?;
     }
 
+    let mut filter = "aresample=48000,silenceremove=start_periods=1:start_silence=0.15:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_silence=0.15:start_threshold=-45dB,areverse,loudnorm=I=-16:TP=-1.5:LRA=11".to_string();
+    if cfg.backend != TtsBackend::Local {
+        let ratio = 2.0_f32.powf(cfg.pitch / 12.0);
+        if cfg.pitch != 0.0 {
+            filter.push_str(&format!(
+                ",asetrate=48000*{ratio},aresample=48000,atempo={}",
+                1.0 / ratio
+            ));
+        }
+        if cfg.backend == TtsBackend::Gemini {
+            filter.push_str(&format!(",atempo={}", cfg.speed));
+        }
+    }
+    // Keep relative delivery volume after loudness normalization, including Edge output.
+    filter.push_str(&format!(",volume={}", cfg.volume));
     let mut cmd = Command::new(&ffmpeg);
-    cmd.args([
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-    ])
-    .arg(raw_wav)
-    .args([
-        "-af",
-        "silenceremove=start_periods=1:start_silence=0.15:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_silence=0.15:start_threshold=-45dB,areverse,loudnorm=I=-16:TP=-1.5:LRA=11",
-        "-ar",
-        "48000",
-        "-ac",
-        "1",
-        "-c:a",
-        "pcm_s16le",
-    ])
-    .arg(&tmp_out)
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(raw_wav)
+        .args([
+            "-af",
+            &filter,
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg(&tmp_out)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
 
-    let child = cmd.spawn().context("Failed to spawn FFmpeg for audio post-processing")?;
+    let child = cmd
+        .spawn()
+        .context("Failed to spawn FFmpeg for audio post-processing")?;
     let _pg = ProcessGroup::new().ok().inspect(|pg| {
         if let Some(pid) = child.id() {
             let _ = pg.assign_pid(pid);
@@ -334,10 +445,13 @@ async fn postprocess_wav_with_ffmpeg(raw_wav: &Path, final_wav: &Path) -> Result
     let output = child.wait_with_output().await?;
     if !output.status.success() {
         let _ = std::fs::remove_file(&tmp_out);
-        // Fallback to raw wav if filter fails on very short silent audio
-        let bytes = std::fs::read(raw_wav)?;
-        write_atomic(final_wav, &bytes)?;
-        return Ok(());
+        return Err(anyhow!(
+            "Xử lý audio thất bại: {}",
+            String::from_utf8_lossy(&output.stderr)
+                .chars()
+                .take(300)
+                .collect::<String>()
+        ));
     }
 
     std::fs::rename(&tmp_out, final_wav)?;
@@ -373,8 +487,12 @@ pub async fn probe_audio_duration_ms(audio_path: &Path) -> Result<u64> {
     }
 
     let bytes = std::fs::read(audio_path)?;
-    parse_wav_duration_ms(&bytes)
-        .ok_or_else(|| anyhow!("Could not determine WAV duration for {}", audio_path.display()))
+    parse_wav_duration_ms(&bytes).ok_or_else(|| {
+        anyhow!(
+            "Could not determine WAV duration for {}",
+            audio_path.display()
+        )
+    })
 }
 
 /// Synthesizes audio for a single script segment with hash-based caching + loudnorm post-processing.
@@ -398,21 +516,80 @@ pub async fn synthesize_segment_tts(
         .find(|s| s.id == segment_id)
         .ok_or_else(|| anyhow!("Script segment not found: {segment_id}"))?;
 
+    let mode = chapter.audio_mode.unwrap_or(series.audio_mode);
+    if mode != chapter.script_audio_mode {
+        return Err(anyhow!(
+            "Chế độ audio đã đổi. Hãy tạo lại kịch bản trước khi tạo TTS."
+        ));
+    }
+    crate::project::validate_tts(cfg)?;
+    let characters = list_characters(pool, &series.id).await?;
+    let mut voice_cfg = cfg.clone();
+    if mode == AudioMode::Dubbing {
+        if let Some(voice) = characters
+            .iter()
+            .find(|c| Some(&c.id) == seg.speaker_id.as_ref())
+            .and_then(|c| c.profile.voice.as_ref())
+            .filter(|v| v.backend.is_none_or(|backend| backend == cfg.backend))
+        {
+            if !voice.voice.trim().is_empty() {
+                voice_cfg.voice = voice.voice.clone();
+            }
+            voice_cfg.speed = voice.speed;
+            voice_cfg.pitch = voice.pitch;
+        }
+    }
+    if voice_cfg.voice.trim().is_empty() {
+        voice_cfg.voice = match voice_cfg.backend {
+            TtsBackend::Local => "vi-VN-NamMinhNeural",
+            TtsBackend::Gemini => "Kore",
+            _ => "alloy",
+        }
+        .into();
+    }
+    let cfg = delivery_config(
+        &voice_cfg,
+        &seg.emotion,
+        series.project_settings.emotion_level,
+    );
+    crate::project::validate_tts(&cfg)?;
+    let spoken_text = pronunciation_text(
+        &seg.text,
+        &series.project_settings.pronunciations,
+        &characters,
+    );
+
     if seg.text.trim().is_empty() {
-        return Err(anyhow!("Đoạn #{} đang trống, không thể tạo TTS.", seg.idx + 1));
+        return Err(anyhow!(
+            "Đoạn #{} đang trống, không thể tạo TTS.",
+            seg.idx + 1
+        ));
     }
 
     let chapter_dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
     let cache_dir = ws.cache_dir().join("tts");
     std::fs::create_dir_all(&cache_dir)?;
 
-    let key = tts_cache_key(&seg.text, cfg);
+    let settings = load_settings(pool).await?;
+    let gemini_direct =
+        cfg.backend == TtsBackend::Gemini && get_provider_api_key(ProviderId::Gemini)?.is_some();
+    let key = sha256_hex(
+        json!({
+            "tts": tts_cache_key(&spoken_text, &cfg), "audio_mode": mode, "speaker": seg.speaker_id,
+            "emotion": seg.emotion, "pronunciations": series.project_settings.pronunciations,
+            "provider_base_urls": settings.provider_base_urls,
+            "gemini_direct": gemini_direct,
+        })
+        .to_string()
+        .as_bytes(),
+    );
     let cached_wav = cache_dir.join(format!("{key}.wav"));
     // The segment ID keeps files distinct when segments are renumbered.
     let final_wav = chapter_dir.join("audio").join(format!(
-        "seg_{:04}_{}.wav",
+        "seg_{:04}_{}_{}.wav",
         seg.idx + 1,
-        seg.id.get(..8).unwrap_or(&seg.id)
+        seg.id.get(..8).unwrap_or(&seg.id),
+        &key[..12]
     ));
 
     let resource = match cfg.backend {
@@ -420,15 +597,23 @@ pub async fn synthesize_segment_tts(
         TtsBackend::OpenAi | TtsBackend::Gemini | TtsBackend::Custom => ResourceKind::Api,
     };
 
-    let settings = load_settings(pool).await.unwrap_or_default();
     let custom_base = match cfg.backend {
-        TtsBackend::OpenAi => settings.provider_base_urls.get(&ProviderId::OpenAi).cloned(),
+        TtsBackend::OpenAi => settings
+            .provider_base_urls
+            .get(&ProviderId::OpenAi)
+            .cloned(),
         TtsBackend::Gemini => settings
             .provider_base_urls
-            .get(&ProviderId::Gemini)
-            .or_else(|| settings.provider_base_urls.get(&ProviderId::Custom))
+            .get(&if gemini_direct {
+                ProviderId::Gemini
+            } else {
+                ProviderId::Custom
+            })
             .cloned(),
-        TtsBackend::Custom => settings.provider_base_urls.get(&ProviderId::Custom).cloned(),
+        TtsBackend::Custom => settings
+            .provider_base_urls
+            .get(&ProviderId::Custom)
+            .cloned(),
         TtsBackend::Local => None,
     };
 
@@ -436,7 +621,7 @@ pub async fn synthesize_segment_tts(
         .enqueue_job(chapter_id, PipelineStep::Tts, &seg.id, &key)
         .await?;
 
-    let text = seg.text.clone();
+    let text = spoken_text;
     let cfg_clone = cfg.clone();
     let cached_clone = cached_wav.clone();
     let final_clone = final_wav.clone();
@@ -465,24 +650,20 @@ pub async fn synthesize_segment_tts(
                                 } else {
                                     ProviderId::OpenAi
                                 };
-                                let bytes = synthesize_openai_tts(
-                                    &text,
-                                    &cfg,
-                                    pid,
-                                    custom_base.as_deref(),
-                                )
-                                .await
-                                .map_err(|e| {
-                                    let msg = e.to_string();
-                                    if msg.contains("HTTP 429") || msg.contains("HTTP 5") {
-                                        JobError::Retryable {
-                                            message: msg,
-                                            retry_after_secs: None,
-                                        }
-                                    } else {
-                                        JobError::Permanent(msg)
-                                    }
-                                })?;
+                                let bytes =
+                                    synthesize_openai_tts(&text, &cfg, pid, custom_base.as_deref())
+                                        .await
+                                        .map_err(|e| {
+                                            let msg = e.to_string();
+                                            if msg.contains("HTTP 429") || msg.contains("HTTP 5") {
+                                                JobError::Retryable {
+                                                    message: msg,
+                                                    retry_after_secs: None,
+                                                }
+                                            } else {
+                                                JobError::Permanent(msg)
+                                            }
+                                        })?;
                                 write_atomic(&raw_tmp, &bytes)
                                     .map_err(|e| JobError::Permanent(e.to_string()))?;
                             }
@@ -491,16 +672,16 @@ pub async fn synthesize_segment_tts(
                                     synthesize_gemini_tts(&text, &cfg, custom_base.as_deref())
                                         .await
                                         .map_err(|e| {
-                                    let msg = e.to_string();
-                                    if msg.contains("HTTP 429") || msg.contains("HTTP 5") {
-                                        JobError::Retryable {
-                                            message: msg,
-                                            retry_after_secs: None,
-                                        }
-                                    } else {
-                                        JobError::Permanent(msg)
-                                    }
-                                })?;
+                                            let msg = e.to_string();
+                                            if msg.contains("HTTP 429") || msg.contains("HTTP 5") {
+                                                JobError::Retryable {
+                                                    message: msg,
+                                                    retry_after_secs: None,
+                                                }
+                                            } else {
+                                                JobError::Permanent(msg)
+                                            }
+                                        })?;
                                 write_atomic(&raw_tmp, &bytes)
                                     .map_err(|e| JobError::Permanent(e.to_string()))?;
                             }
@@ -511,14 +692,14 @@ pub async fn synthesize_segment_tts(
                             }
                         }
 
-                        postprocess_wav_with_ffmpeg(&raw_tmp, &cached)
+                        postprocess_wav_with_ffmpeg(&raw_tmp, &cached, &cfg)
                             .await
                             .map_err(|e| JobError::Permanent(e.to_string()))?;
                         let _ = std::fs::remove_file(&raw_tmp);
                     }
 
-                    let bytes = std::fs::read(&cached)
-                        .map_err(|e| JobError::Permanent(e.to_string()))?;
+                    let bytes =
+                        std::fs::read(&cached).map_err(|e| JobError::Permanent(e.to_string()))?;
                     write_atomic(&final_out, &bytes)
                         .map_err(|e| JobError::Permanent(e.to_string()))?;
 
@@ -578,7 +759,13 @@ mod tests {
         let c1 = TtsConfig::default();
         let mut c2 = c1.clone();
         c2.speed = 1.2;
-        assert_ne!(tts_cache_key("Xin chào", &c1), tts_cache_key("Xin chào", &c2));
-        assert_ne!(tts_cache_key("Xin chào", &c1), tts_cache_key("Tạm biệt", &c1));
+        assert_ne!(
+            tts_cache_key("Xin chào", &c1),
+            tts_cache_key("Xin chào", &c2)
+        );
+        assert_ne!(
+            tts_cache_key("Xin chào", &c1),
+            tts_cache_key("Tạm biệt", &c1)
+        );
     }
 }

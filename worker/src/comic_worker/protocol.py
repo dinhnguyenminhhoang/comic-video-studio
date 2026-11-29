@@ -132,6 +132,8 @@ def handle_tts_synthesize(params: dict[str, Any]) -> dict[str, Any]:
         voice=voice,
         speed=speed,
         allow_system_sapi=allow_sapi,
+        pitch=float(params.get("pitch", 0.0)),
+        volume=float(params.get("volume", 1.0)),
     )
 
 

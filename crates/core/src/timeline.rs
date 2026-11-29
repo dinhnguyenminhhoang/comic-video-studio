@@ -43,6 +43,11 @@ pub async fn build_chapter_timeline(
     ws: &Workspace,
     chapter_id: &str,
 ) -> Result<TimelineDocument> {
+    let chapter = get_chapter_by_id(pool, chapter_id).await?.ok_or_else(|| anyhow!("Không tìm thấy chương."))?;
+    let series = get_series_by_id(pool, &chapter.series_id).await?.ok_or_else(|| anyhow!("Không tìm thấy bộ truyện."))?;
+    if chapter.audio_mode.unwrap_or(series.audio_mode) != chapter.script_audio_mode {
+        return Err(anyhow!("Chế độ audio đã đổi. Hãy tạo lại kịch bản và audio trước khi dựng timeline."));
+    }
     let segments = list_script_segments(pool, chapter_id).await?;
     if segments.is_empty() {
         return Err(anyhow!("Chưa có đoạn kịch bản nào để dựng timeline."));
@@ -210,6 +215,23 @@ pub async fn build_chapter_timeline(
 
     save_chapter_timeline(pool, ws, &doc).await?;
     Ok(doc)
+}
+
+/// A saved timeline must never render an obsolete script or a superseded audio file.
+pub async fn validate_timeline_sources(pool: &SqlitePool, ws: &Workspace, timeline: &TimelineDocument) -> Result<()> {
+    let chapter = get_chapter_by_id(pool, &timeline.chapter_id).await?.ok_or_else(|| anyhow!("Không tìm thấy chương."))?;
+    let series = get_series_by_id(pool, &chapter.series_id).await?.ok_or_else(|| anyhow!("Không tìm thấy bộ truyện."))?;
+    let rows = list_script_segments(pool, &timeline.chapter_id).await?;
+    let matches = chapter.audio_mode.unwrap_or(series.audio_mode) == chapter.script_audio_mode
+        && rows.len() == timeline.segments.len()
+        && rows.iter().zip(&timeline.segments).all(|(row, seg)| {
+            let audio = row.audio_file.as_ref().map(|file| ws.root().join(file).display().to_string());
+            row.id == seg.segment_id && row.text == seg.text && row.idx == seg.idx && audio == seg.audio_abs_path
+        });
+    if !matches {
+        return Err(anyhow!("Kịch bản hoặc audio đã thay đổi. Hãy tạo audio cần thiết và dựng lại Timeline trước khi render."));
+    }
+    Ok(())
 }
 
 pub async fn load_chapter_timeline(

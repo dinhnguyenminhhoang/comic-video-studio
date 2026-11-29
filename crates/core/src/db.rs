@@ -1,12 +1,12 @@
 use crate::models::{
-    Chapter, ChapterCostSummary, CharacterRecord, JobRecord, JobStatus, Page, PanelBbox,
-    PanelRecord, ProviderId, ReadingDirection, SceneDialogue, ScriptSegmentRecord, Series,
-    TextRegionRecord,
+    AudioMode, Chapter, ChapterCostSummary, CharacterProfile, CharacterRecord, JobRecord,
+    JobStatus, NewScriptSegment, Page, PanelBbox, PanelRecord, ProviderId, ReadingDirection,
+    SceneDialogue, ScriptSegmentRecord, Series, TextRegionRecord,
 };
 use anyhow::{Context, Result};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-pub use sqlx::SqlitePool;
 use sqlx::Row;
+pub use sqlx::SqlitePool;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use std::path::Path;
 
 pub async fn connect_and_migrate(db_path: &Path) -> Result<SqlitePool> {
@@ -70,11 +70,10 @@ pub async fn create_series(
 ) -> Result<Series> {
     let id = uuid::Uuid::new_v4().to_string();
     let base_slug = slugify(name);
-    let existing: Option<(String,)> =
-        sqlx::query_as("SELECT id FROM series WHERE slug = ?")
-            .bind(&base_slug)
-            .fetch_optional(pool)
-            .await?;
+    let existing: Option<(String,)> = sqlx::query_as("SELECT id FROM series WHERE slug = ?")
+        .bind(&base_slug)
+        .fetch_optional(pool)
+        .await?;
     let slug = if existing.is_some() {
         format!("{base_slug}-{}", &id[..6])
     } else {
@@ -104,7 +103,7 @@ pub async fn create_series(
 pub async fn list_series(pool: &SqlitePool) -> Result<Vec<Series>> {
     let rows = sqlx::query(
         r#"
-        SELECT id, slug, name, source_lang, reading_dir, style_prompt, glossary_json, created_at, updated_at
+        SELECT id, slug, name, source_lang, reading_dir, style_prompt, glossary_json, audio_mode, project_settings_json, created_at, updated_at
         FROM series
         ORDER BY updated_at DESC, name ASC
         "#,
@@ -122,6 +121,9 @@ pub async fn list_series(pool: &SqlitePool) -> Result<Vec<Series>> {
             reading_dir: ReadingDirection::from_db(r.get::<String, _>("reading_dir").as_str()),
             style_prompt: r.get("style_prompt"),
             glossary_json: r.get("glossary_json"),
+            audio_mode: AudioMode::from_db(&r.get::<String, _>("audio_mode")),
+            project_settings: serde_json::from_str(&r.get::<String, _>("project_settings_json"))
+                .unwrap_or_default(),
             created_at: r.get("created_at"),
             updated_at: r.get("updated_at"),
         })
@@ -131,7 +133,7 @@ pub async fn list_series(pool: &SqlitePool) -> Result<Vec<Series>> {
 pub async fn get_series_by_id(pool: &SqlitePool, id: &str) -> Result<Option<Series>> {
     let row = sqlx::query(
         r#"
-        SELECT id, slug, name, source_lang, reading_dir, style_prompt, glossary_json, created_at, updated_at
+        SELECT id, slug, name, source_lang, reading_dir, style_prompt, glossary_json, audio_mode, project_settings_json, created_at, updated_at
         FROM series WHERE id = ?
         "#,
     )
@@ -147,6 +149,9 @@ pub async fn get_series_by_id(pool: &SqlitePool, id: &str) -> Result<Option<Seri
         reading_dir: ReadingDirection::from_db(r.get::<String, _>("reading_dir").as_str()),
         style_prompt: r.get("style_prompt"),
         glossary_json: r.get("glossary_json"),
+        audio_mode: AudioMode::from_db(&r.get::<String, _>("audio_mode")),
+        project_settings: serde_json::from_str(&r.get::<String, _>("project_settings_json"))
+            .unwrap_or_default(),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     }))
@@ -155,7 +160,7 @@ pub async fn get_series_by_id(pool: &SqlitePool, id: &str) -> Result<Option<Seri
 pub async fn get_series_by_slug(pool: &SqlitePool, slug: &str) -> Result<Option<Series>> {
     let row = sqlx::query(
         r#"
-        SELECT id, slug, name, source_lang, reading_dir, style_prompt, glossary_json, created_at, updated_at
+        SELECT id, slug, name, source_lang, reading_dir, style_prompt, glossary_json, audio_mode, project_settings_json, created_at, updated_at
         FROM series WHERE slug = ?
         "#,
     )
@@ -171,6 +176,9 @@ pub async fn get_series_by_slug(pool: &SqlitePool, slug: &str) -> Result<Option<
         reading_dir: ReadingDirection::from_db(r.get::<String, _>("reading_dir").as_str()),
         style_prompt: r.get("style_prompt"),
         glossary_json: r.get("glossary_json"),
+        audio_mode: AudioMode::from_db(&r.get::<String, _>("audio_mode")),
+        project_settings: serde_json::from_str(&r.get::<String, _>("project_settings_json"))
+            .unwrap_or_default(),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     }))
@@ -217,13 +225,11 @@ pub async fn upsert_chapter(
 
     let chapter_id = if let Some((id,)) = existing {
         if !title.trim().is_empty() {
-            sqlx::query(
-                "UPDATE chapters SET title = ?, updated_at = datetime('now') WHERE id = ?",
-            )
-            .bind(title.trim())
-            .bind(&id)
-            .execute(pool)
-            .await?;
+            sqlx::query("UPDATE chapters SET title = ?, updated_at = datetime('now') WHERE id = ?")
+                .bind(title.trim())
+                .bind(&id)
+                .execute(pool)
+                .await?;
         }
         id
     } else {
@@ -251,7 +257,7 @@ pub async fn upsert_chapter(
 pub async fn get_chapter_by_id(pool: &SqlitePool, chapter_id: &str) -> Result<Option<Chapter>> {
     let row = sqlx::query(
         r#"
-        SELECT c.id, c.series_id, c.number, c.title, c.status, c.summary,
+        SELECT c.id, c.series_id, c.number, c.title, c.status, c.summary, c.audio_mode, c.script_audio_mode,
                c.created_at, c.updated_at,
                (SELECT COUNT(*) FROM pages p WHERE p.chapter_id = c.id) AS page_count
         FROM chapters c
@@ -269,6 +275,10 @@ pub async fn get_chapter_by_id(pool: &SqlitePool, chapter_id: &str) -> Result<Op
         title: r.get("title"),
         status: r.get("status"),
         summary: r.get("summary"),
+        audio_mode: r
+            .get::<Option<String>, _>("audio_mode")
+            .map(|m| AudioMode::from_db(&m)),
+        script_audio_mode: AudioMode::from_db(&r.get::<String, _>("script_audio_mode")),
         page_count: r.get("page_count"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
@@ -278,7 +288,7 @@ pub async fn get_chapter_by_id(pool: &SqlitePool, chapter_id: &str) -> Result<Op
 pub async fn list_chapters_by_series(pool: &SqlitePool, series_id: &str) -> Result<Vec<Chapter>> {
     let rows = sqlx::query(
         r#"
-        SELECT c.id, c.series_id, c.number, c.title, c.status, c.summary,
+        SELECT c.id, c.series_id, c.number, c.title, c.status, c.summary, c.audio_mode, c.script_audio_mode,
                c.created_at, c.updated_at,
                (SELECT COUNT(*) FROM pages p WHERE p.chapter_id = c.id) AS page_count
         FROM chapters c
@@ -299,6 +309,10 @@ pub async fn list_chapters_by_series(pool: &SqlitePool, series_id: &str) -> Resu
             title: r.get("title"),
             status: r.get("status"),
             summary: r.get("summary"),
+            audio_mode: r
+                .get::<Option<String>, _>("audio_mode")
+                .map(|m| AudioMode::from_db(&m)),
+            script_audio_mode: AudioMode::from_db(&r.get::<String, _>("script_audio_mode")),
             page_count: r.get("page_count"),
             created_at: r.get("created_at"),
             updated_at: r.get("updated_at"),
@@ -641,7 +655,7 @@ pub async fn save_page_panels(
 pub async fn list_text_regions(pool: &SqlitePool, page_id: &str) -> Result<Vec<TextRegionRecord>> {
     let rows = sqlx::query(
         r#"
-        SELECT id, page_id, panel_id, polygon_json, src_text, confidence, translation, speaker_id, edited
+        SELECT id, page_id, panel_id, polygon_json, src_text, confidence, translation, speaker_id, emotion, text_kind, reading_order, delivery_edited, edited
         FROM text_regions
         WHERE page_id = ?
         ORDER BY rowid ASC
@@ -666,6 +680,10 @@ pub async fn list_text_regions(pool: &SqlitePool, page_id: &str) -> Result<Vec<T
                 confidence: r.get("confidence"),
                 translation: r.get("translation"),
                 speaker_id: r.get("speaker_id"),
+                emotion: r.get("emotion"),
+                text_kind: r.get("text_kind"),
+                reading_order: r.get("reading_order"),
+                delivery_edited: r.get::<i64, _>("delivery_edited") != 0,
                 edited: edited_int != 0,
             }
         })
@@ -678,10 +696,12 @@ pub async fn replace_unedited_text_regions(
     regions: &[(Option<String>, Vec<[i32; 2]>, String, f64)],
 ) -> Result<Vec<TextRegionRecord>> {
     let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM text_regions WHERE page_id = ? AND edited = 0")
-        .bind(page_id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "DELETE FROM text_regions WHERE page_id = ? AND edited = 0 AND delivery_edited = 0",
+    )
+    .bind(page_id)
+    .execute(&mut *tx)
+    .await?;
 
     for (panel_id, polygon, src_text, confidence) in regions {
         let id = uuid::Uuid::new_v4().to_string();
@@ -730,7 +750,7 @@ pub async fn update_text_region(
 
     let r = sqlx::query(
         r#"
-        SELECT id, page_id, panel_id, polygon_json, src_text, confidence, translation, speaker_id, edited
+        SELECT id, page_id, panel_id, polygon_json, src_text, confidence, translation, speaker_id, emotion, text_kind, reading_order, delivery_edited, edited
         FROM text_regions WHERE id = ?
         "#,
     )
@@ -748,6 +768,10 @@ pub async fn update_text_region(
         confidence: r.get("confidence"),
         translation: r.get("translation"),
         speaker_id: r.get("speaker_id"),
+        emotion: r.get("emotion"),
+        text_kind: r.get("text_kind"),
+        reading_order: r.get("reading_order"),
+        delivery_edited: r.get::<i64, _>("delivery_edited") != 0,
         edited: r.get::<i64, _>("edited") != 0,
     })
 }
@@ -799,7 +823,12 @@ pub async fn merge_text_regions(
     }
 
     let merged_poly = if min_x <= max_x && min_y <= max_y {
-        vec![[min_x, min_y], [max_x, min_y], [max_x, max_y], [min_x, max_y]]
+        vec![
+            [min_x, min_y],
+            [max_x, min_y],
+            [max_x, max_y],
+            [min_x, max_y],
+        ]
     } else {
         vec![]
     };
@@ -833,7 +862,7 @@ pub async fn merge_text_regions(
 pub async fn list_characters(pool: &SqlitePool, series_id: &str) -> Result<Vec<CharacterRecord>> {
     let rows = sqlx::query(
         r#"
-        SELECT id, series_id, name, aliases_json, description, ref_panel_ids_json, created_at
+        SELECT id, series_id, name, aliases_json, description, ref_panel_ids_json, profile_json, created_at
         FROM characters
         WHERE series_id = ?
         ORDER BY name ASC
@@ -854,6 +883,8 @@ pub async fn list_characters(pool: &SqlitePool, series_id: &str) -> Result<Vec<C
                 name: r.get("name"),
                 aliases: serde_json::from_str(&aliases_raw).unwrap_or_default(),
                 description: r.get("description"),
+                profile: serde_json::from_str(&r.get::<String, _>("profile_json"))
+                    .unwrap_or_default(),
                 ref_panel_ids: serde_json::from_str(&ref_raw).unwrap_or_default(),
                 created_at: r.get("created_at"),
             }
@@ -870,14 +901,43 @@ pub async fn upsert_character(
     description: &str,
     ref_panel_ids: &[String],
 ) -> Result<CharacterRecord> {
+    upsert_character_with_profile(
+        pool,
+        id,
+        series_id,
+        name,
+        aliases,
+        description,
+        ref_panel_ids,
+        None,
+    )
+    .await
+}
+
+pub async fn upsert_character_with_profile(
+    pool: &SqlitePool,
+    id: Option<&str>,
+    series_id: &str,
+    name: &str,
+    aliases: &[String],
+    description: &str,
+    ref_panel_ids: &[String],
+    profile: Option<&CharacterProfile>,
+) -> Result<CharacterRecord> {
+    anyhow::ensure!(!name.trim().is_empty(), "Tên nhân vật không được để trống.");
+    if let Some(profile) = profile {
+        crate::project::validate_character_profile(pool, series_id, id, profile).await?;
+    }
     let aliases_json = serde_json::to_string(aliases)?;
     let refs_json = serde_json::to_string(ref_panel_ids)?;
+    let profile_json = profile.map(serde_json::to_string).transpose()?;
+    let mut tx = pool.begin().await?;
     let char_id = match id {
         Some(existing) if !existing.trim().is_empty() => {
-            sqlx::query(
+            let changed = sqlx::query(
                 r#"
                 UPDATE characters
-                SET name = ?, aliases_json = ?, description = ?, ref_panel_ids_json = ?
+                SET name = ?, aliases_json = ?, description = ?, ref_panel_ids_json = ?, profile_json = COALESCE(?, profile_json)
                 WHERE id = ? AND series_id = ?
                 "#,
             )
@@ -885,18 +945,23 @@ pub async fn upsert_character(
             .bind(&aliases_json)
             .bind(description.trim())
             .bind(&refs_json)
+            .bind(&profile_json)
             .bind(existing)
             .bind(series_id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
+            anyhow::ensure!(
+                changed.rows_affected() == 1,
+                "Không tìm thấy nhân vật trong bộ truyện."
+            );
             existing.to_string()
         }
         _ => {
             let new_id = uuid::Uuid::new_v4().to_string();
             sqlx::query(
                 r#"
-                INSERT INTO characters (id, series_id, name, aliases_json, description, ref_panel_ids_json)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO characters (id, series_id, name, aliases_json, description, ref_panel_ids_json, profile_json)
+                VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, '{}'))
                 "#,
             )
             .bind(&new_id)
@@ -905,14 +970,20 @@ pub async fn upsert_character(
             .bind(&aliases_json)
             .bind(description.trim())
             .bind(&refs_json)
-            .execute(pool)
+            .bind(&profile_json)
+            .execute(&mut *tx)
             .await?;
             new_id
         }
     };
 
+    sqlx::query("UPDATE script_segments SET audio_file = NULL, duration_ms = NULL WHERE chapter_id IN (SELECT id FROM chapters WHERE series_id = ?)")
+        .bind(series_id).execute(&mut *tx).await?;
+    sqlx::query("UPDATE jobs SET status = 'stale' WHERE chapter_id IN (SELECT id FROM chapters WHERE series_id = ?) AND status = 'succeeded' AND step IN ('tts', 'timeline_render', 'publish_youtube')")
+        .bind(series_id).execute(&mut *tx).await?;
+    tx.commit().await?;
     let r = sqlx::query(
-        "SELECT id, series_id, name, aliases_json, description, ref_panel_ids_json, created_at FROM characters WHERE id = ?",
+        "SELECT id, series_id, name, aliases_json, description, ref_panel_ids_json, profile_json, created_at FROM characters WHERE id = ?",
     )
     .bind(&char_id)
     .fetch_one(pool)
@@ -924,6 +995,7 @@ pub async fn upsert_character(
         name: r.get("name"),
         aliases: serde_json::from_str(&r.get::<String, _>("aliases_json")).unwrap_or_default(),
         description: r.get("description"),
+        profile: serde_json::from_str(&r.get::<String, _>("profile_json")).unwrap_or_default(),
         ref_panel_ids: serde_json::from_str(&r.get::<String, _>("ref_panel_ids_json"))
             .unwrap_or_default(),
         created_at: r.get("created_at"),
@@ -931,10 +1003,16 @@ pub async fn upsert_character(
 }
 
 pub async fn delete_character(pool: &SqlitePool, character_id: &str) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE script_segments SET audio_file = NULL, duration_ms = NULL WHERE chapter_id IN (SELECT c.id FROM chapters c JOIN characters ch ON ch.series_id = c.series_id WHERE ch.id = ?)")
+        .bind(character_id).execute(&mut *tx).await?;
+    sqlx::query("UPDATE jobs SET status = 'stale' WHERE chapter_id IN (SELECT c.id FROM chapters c JOIN characters ch ON ch.series_id = c.series_id WHERE ch.id = ?) AND status = 'succeeded' AND step IN ('tts', 'timeline_render', 'publish_youtube')")
+        .bind(character_id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM characters WHERE id = ?")
         .bind(character_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -945,13 +1023,11 @@ pub async fn update_series_glossary(
 ) -> Result<Series> {
     // Validate JSON object before saving
     let _: serde_json::Value = serde_json::from_str(glossary_json)?;
-    sqlx::query(
-        "UPDATE series SET glossary_json = ?, updated_at = datetime('now') WHERE id = ?",
-    )
-    .bind(glossary_json)
-    .bind(series_id)
-    .execute(pool)
-    .await?;
+    sqlx::query("UPDATE series SET glossary_json = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(glossary_json)
+        .bind(series_id)
+        .execute(pool)
+        .await?;
     get_series_by_id(pool, series_id)
         .await?
         .context("Series not found")
@@ -991,13 +1067,11 @@ pub async fn update_chapter_summary(
     chapter_id: &str,
     summary: &str,
 ) -> Result<()> {
-    sqlx::query(
-        "UPDATE chapters SET summary = ?, updated_at = datetime('now') WHERE id = ?",
-    )
-    .bind(summary.trim())
-    .bind(chapter_id)
-    .execute(pool)
-    .await?;
+    sqlx::query("UPDATE chapters SET summary = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(summary.trim())
+        .bind(chapter_id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -1043,12 +1117,12 @@ pub async fn list_chapter_text_regions(
     let rows = sqlx::query(
         r#"
         SELECT tr.id, tr.page_id, tr.panel_id, tr.polygon_json, tr.src_text, tr.confidence,
-               tr.translation, tr.speaker_id, tr.edited
+               tr.translation, tr.speaker_id, tr.emotion, tr.text_kind, tr.reading_order, tr.delivery_edited, tr.edited
         FROM text_regions tr
         INNER JOIN pages pg ON pg.id = tr.page_id
         LEFT JOIN panels pa ON pa.id = tr.panel_id
         WHERE pg.chapter_id = ?
-        ORDER BY pg.idx ASC, pa.idx ASC, tr.rowid ASC
+        ORDER BY pg.idx ASC, pa.idx ASC, COALESCE(tr.reading_order, tr.rowid) ASC, tr.rowid ASC
         "#,
     )
     .bind(chapter_id)
@@ -1068,6 +1142,10 @@ pub async fn list_chapter_text_regions(
                 confidence: r.get("confidence"),
                 translation: r.get("translation"),
                 speaker_id: r.get("speaker_id"),
+                emotion: r.get("emotion"),
+                text_kind: r.get("text_kind"),
+                reading_order: r.get("reading_order"),
+                delivery_edited: r.get::<i64, _>("delivery_edited") != 0,
                 edited: r.get::<i64, _>("edited") != 0,
             }
         })
@@ -1080,7 +1158,7 @@ pub async fn list_script_segments(
 ) -> Result<Vec<ScriptSegmentRecord>> {
     let rows = sqlx::query(
         r#"
-        SELECT id, chapter_id, idx, text, panel_ids_json, edited, audio_file, duration_ms, input_hash
+        SELECT id, chapter_id, idx, text, panel_ids_json, edited, audio_file, duration_ms, input_hash, speaker_id, emotion, source_region_id
         FROM script_segments
         WHERE chapter_id = ?
         ORDER BY idx ASC
@@ -1104,6 +1182,9 @@ pub async fn list_script_segments(
                 audio_file: r.get("audio_file"),
                 duration_ms: r.get("duration_ms"),
                 input_hash: r.get("input_hash"),
+                speaker_id: r.get("speaker_id"),
+                emotion: r.get("emotion"),
+                source_region_id: r.get("source_region_id"),
             }
         })
         .collect())
@@ -1124,6 +1205,38 @@ pub async fn replace_script_segments_for_panels(
     chapter_panel_ids: &[String],
     rows: &[(String, Vec<String>, String)],
 ) -> Result<Vec<ScriptSegmentRecord>> {
+    let rows = rows
+        .iter()
+        .map(|(text, panel_ids, input_hash)| NewScriptSegment {
+            text: text.clone(),
+            input_hash: input_hash.clone(),
+            panel_ids: panel_ids.clone(),
+            speaker_id: None,
+            emotion: String::new(),
+            source_region_id: None,
+        })
+        .collect::<Vec<_>>();
+    save_generated_script(
+        pool,
+        chapter_id,
+        unit_panel_ids,
+        chapter_panel_ids,
+        &rows,
+        false,
+    )
+    .await
+}
+
+/// Atomically replaces generated rows. Explicit mode switches may discard edited rows only
+/// after the caller has received confirmation; normal regeneration always preserves them.
+pub async fn save_generated_script(
+    pool: &SqlitePool,
+    chapter_id: &str,
+    unit_panel_ids: &[String],
+    chapter_panel_ids: &[String],
+    rows: &[NewScriptSegment],
+    replace_all: bool,
+) -> Result<Vec<ScriptSegmentRecord>> {
     let position = |ids: &[String]| -> Option<usize> {
         ids.iter()
             .filter_map(|id| chapter_panel_ids.iter().position(|c| c == id))
@@ -1134,6 +1247,8 @@ pub async fn replace_script_segments_for_panels(
     // (reading position, tie breaker, segment id)
     let mut ordered: Vec<(usize, usize, String)> = Vec::new();
     let mut edited_panels: Vec<String> = Vec::new();
+    let mut edited_regions: Vec<String> = Vec::new();
+    let mut unchanged_regions: Vec<String> = Vec::new();
 
     for (n, seg) in list_script_segments(pool, chapter_id)
         .await?
@@ -1141,8 +1256,28 @@ pub async fn replace_script_segments_for_panels(
         .enumerate()
     {
         let anchor = position(&seg.panel_ids);
-        if seg.edited {
-            edited_panels.extend(seg.panel_ids.iter().cloned());
+        if replace_all {
+            removed.push(seg.id);
+            continue;
+        }
+        if !seg.edited
+            && seg.source_region_id.as_ref().is_some_and(|region| {
+                rows.iter().any(|r| {
+                    r.source_region_id.as_ref() == Some(region)
+                        && r.text == seg.text
+                        && r.panel_ids == seg.panel_ids
+                        && r.speaker_id == seg.speaker_id
+                        && r.emotion == seg.emotion
+                })
+            })
+        {
+            unchanged_regions.push(seg.source_region_id.clone().unwrap());
+        } else if seg.edited {
+            if let Some(region) = seg.source_region_id {
+                edited_regions.push(region);
+            } else {
+                edited_panels.extend(seg.panel_ids.iter().cloned());
+            }
         } else if anchor
             .map(|a| unit_panel_ids.contains(&chapter_panel_ids[a]))
             .unwrap_or(true)
@@ -1153,6 +1288,7 @@ pub async fn replace_script_segments_for_panels(
         ordered.push((anchor.unwrap_or(usize::MAX), n, seg.id));
     }
 
+    let region_order = list_chapter_text_regions(pool, chapter_id).await?;
     let mut tx = pool.begin().await?;
     for id in &removed {
         sqlx::query("DELETE FROM script_segments WHERE id = ?")
@@ -1170,8 +1306,16 @@ pub async fn replace_script_segments_for_panels(
     }
 
     let parked = ordered.len();
-    for (n, (text, panel_ids, input_hash)) in rows.iter().enumerate() {
-        let panel_ids: Vec<String> = panel_ids
+    for (n, row) in rows.iter().enumerate() {
+        if row
+            .source_region_id
+            .as_ref()
+            .is_some_and(|id| edited_regions.contains(id) || unchanged_regions.contains(id))
+        {
+            continue;
+        }
+        let panel_ids: Vec<String> = row
+            .panel_ids
             .iter()
             .filter(|id| !edited_panels.contains(id))
             .cloned()
@@ -1182,21 +1326,37 @@ pub async fn replace_script_segments_for_panels(
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
             r#"
-            INSERT INTO script_segments (id, chapter_id, idx, text, panel_ids_json, edited, input_hash)
-            VALUES (?, ?, ?, ?, ?, 0, ?)
+            INSERT INTO script_segments (id, chapter_id, idx, text, panel_ids_json, edited, input_hash, speaker_id, emotion, source_region_id)
+            VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
         .bind(chapter_id)
         .bind(-((parked + n) as i64) - 1)
-        .bind(text.trim())
+        .bind(row.text.trim())
         .bind(serde_json::to_string(&panel_ids)?)
-        .bind(input_hash)
+        .bind(&row.input_hash)
+        .bind(&row.speaker_id)
+        .bind(&row.emotion)
+        .bind(&row.source_region_id)
         .execute(&mut *tx)
         .await?;
         ordered.push((position(&panel_ids).unwrap_or(usize::MAX), parked + n, id));
     }
 
+    // For dubbing, use source dialogue order even when an edited line was kept.
+    let stored: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT id, source_region_id FROM script_segments WHERE chapter_id = ?")
+            .bind(chapter_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    for (_, tie, id) in &mut ordered {
+        if let Some((_, Some(region))) = stored.iter().find(|(sid, _)| sid == id) {
+            if let Some(pos) = region_order.iter().position(|r| &r.id == region) {
+                *tie = pos;
+            }
+        }
+    }
     ordered.sort();
     for (idx, (_, _, id)) in ordered.iter().enumerate() {
         sqlx::query("UPDATE script_segments SET idx = ? WHERE id = ?")
@@ -1226,7 +1386,7 @@ pub async fn assign_text_region_panels(
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "DELETE FROM text_regions WHERE page_id = ? AND panel_id IS NULL AND edited = 0 AND polygon_json = '[]'",
+        "DELETE FROM text_regions WHERE page_id = ? AND panel_id IS NULL AND edited = 0 AND delivery_edited = 0 AND polygon_json = '[]'",
     )
     .bind(page_id)
     .execute(&mut *tx)
@@ -1245,9 +1405,10 @@ pub async fn assign_text_region_panels(
 
 /// Writes Vision dialogue into the translation table.
 ///
-/// Detected regions are filled only where still empty and never when edited. Lines that match no
-/// region are added with an empty polygon, which marks them as AI-read; unedited AI-read lines of
-/// the same panel are replaced on every run.
+/// Source/translation are filled only where still empty and never when content was edited.
+/// Delivery is inferred independently unless the user explicitly corrected it. Lines that match no
+/// region are added with an empty polygon, which marks them as AI-read. Existing lines keep their
+/// IDs; obsolete AI-read lines are removed unless the user corrected their content or delivery.
 pub async fn apply_vision_dialogues(
     pool: &SqlitePool,
     panels: &[VisionPanelDialogues],
@@ -1264,16 +1425,8 @@ pub async fn apply_vision_dialogues(
         if panel.dialogues.is_empty() {
             continue;
         }
-        sqlx::query(
-            "DELETE FROM text_regions WHERE page_id = ? AND panel_id IS ? AND edited = 0 AND polygon_json = '[]'",
-        )
-        .bind(&panel.page_id)
-        .bind(&panel.panel_id)
-        .execute(&mut *tx)
-        .await?;
-
-        let existing: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id, src_text FROM text_regions WHERE page_id = ? AND panel_id IS ?",
+        let existing: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT id, src_text, delivery_edited FROM text_regions WHERE page_id = ? AND panel_id IS ?",
         )
         .bind(&panel.page_id)
         .bind(&panel.panel_id)
@@ -1281,49 +1434,232 @@ pub async fn apply_vision_dialogues(
         .await?;
 
         // One region takes one line, so a second bubble given the same ID is not lost.
-        let mut used: Vec<&str> = Vec::new();
-        for dlg in &panel.dialogues {
+        let mut used: Vec<String> = Vec::new();
+        let series_id: String = sqlx::query_scalar(
+            "SELECT c.series_id FROM chapters c JOIN pages p ON p.chapter_id = c.id WHERE p.id = ?",
+        )
+        .bind(&panel.page_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        for (order, dlg) in panel.dialogues.iter().enumerate() {
+            let kind = if ["dialogue", "narration", "sfx"].contains(&dlg.text_kind.as_str()) {
+                dlg.text_kind.as_str()
+            } else {
+                "dialogue"
+            };
             let src = normalize(&dlg.text_original);
-            let free = |id: &String| !used.contains(&id.as_str());
+            let free = |id: &String| !used.contains(id);
             let matched = existing
                 .iter()
-                .find(|(id, _)| free(id) && dlg.region_id.as_deref() == Some(id.as_str()))
+                .find(|(id, _, _)| free(id) && dlg.region_id.as_deref() == Some(id.as_str()))
                 .or_else(|| {
                     existing
                         .iter()
-                        .find(|(id, text)| free(id) && !src.is_empty() && normalize(text) == src)
+                        .find(|(id, text, _)| free(id) && !src.is_empty() && normalize(text) == src)
                 });
-            if let Some((id, _)) = matched {
-                used.push(id.as_str());
+            if matched.is_none() && src.is_empty() {
+                continue;
+            }
+            let speaker = if matched.is_some_and(|(_, _, manual)| *manual != 0) {
+                None
+            } else {
+                ensure_ai_speaker(
+                    &mut tx,
+                    &series_id,
+                    dlg.speaker.as_deref(),
+                    kind,
+                    panel.panel_id.as_deref(),
+                )
+                .await?
+            };
+            if let Some((id, _, _)) = matched {
+                used.push(id.clone());
                 sqlx::query(
                     r#"
                     UPDATE text_regions
-                    SET src_text = CASE WHEN TRIM(src_text) = '' THEN ? ELSE src_text END,
-                        translation = CASE WHEN TRIM(translation) = '' THEN ? ELSE translation END
-                    WHERE id = ? AND edited = 0
+                    SET src_text = CASE WHEN edited = 0 AND TRIM(src_text) = '' THEN ? ELSE src_text END,
+                        translation = CASE WHEN edited = 0 AND TRIM(translation) = '' THEN ? ELSE translation END,
+                        speaker_id = CASE WHEN delivery_edited = 0 THEN ? ELSE speaker_id END,
+                        emotion = CASE WHEN delivery_edited = 0 THEN ? ELSE emotion END,
+                        text_kind = CASE WHEN delivery_edited = 0 THEN ? ELSE text_kind END, reading_order = ?
+                    WHERE id = ?
                     "#,
                 )
                 .bind(&dlg.text_original)
                 .bind(&dlg.text_vi)
+                .bind(&speaker)
+                .bind(&dlg.emotion)
+                .bind(kind)
+                .bind(order as i64)
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
             } else if !src.is_empty() {
+                let id = uuid::Uuid::new_v4().to_string();
                 sqlx::query(
                     r#"
-                    INSERT INTO text_regions (id, page_id, panel_id, polygon_json, src_text, confidence, translation, edited)
-                    VALUES (?, ?, ?, '[]', ?, 0.0, ?, 0)
+                    INSERT INTO text_regions (id, page_id, panel_id, polygon_json, src_text, confidence, translation, speaker_id, emotion, text_kind, reading_order, edited)
+                    VALUES (?, ?, ?, '[]', ?, 0.0, ?, ?, ?, ?, ?, 0)
                     "#,
                 )
-                .bind(uuid::Uuid::new_v4().to_string())
+                .bind(&id)
                 .bind(&panel.page_id)
                 .bind(&panel.panel_id)
                 .bind(dlg.text_original.trim())
                 .bind(dlg.text_vi.trim())
+                .bind(&speaker)
+                .bind(&dlg.emotion)
+                .bind(kind)
+                .bind(order as i64)
+                .execute(&mut *tx)
+                .await?;
+                used.push(id);
+            }
+        }
+        // Remove obsolete AI-read lines while keeping IDs of lines that still exist. Script
+        // source references and manual corrections remain attached across Vision reruns.
+        for (id, _, _) in &existing {
+            if !used.contains(id) {
+                sqlx::query(
+                    "DELETE FROM text_regions WHERE id = ? AND edited = 0 AND delivery_edited = 0 AND polygon_json = '[]'",
+                )
+                .bind(id)
                 .execute(&mut *tx)
                 .await?;
             }
         }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Match the existing sheet first. A genuinely new, identifiable speaker gets a stable entry,
+/// even if the user has not created character profiles yet. Never invent identity for unknowns.
+async fn ensure_ai_speaker(
+    conn: &mut sqlx::SqliteConnection,
+    series_id: &str,
+    speaker: Option<&str>,
+    kind: &str,
+    panel_id: Option<&str>,
+) -> Result<Option<String>> {
+    if kind != "dialogue" {
+        return Ok(None);
+    }
+    let Some(name) = speaker
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let normalized = name.to_lowercase();
+    if [
+        "unknown",
+        "unknown speaker",
+        "unidentified",
+        "none",
+        "null",
+        "n/a",
+        "chưa rõ",
+        "không rõ",
+        "không xác định",
+        "narrator",
+        "người dẫn chuyện",
+        "người kể chuyện",
+        "sfx",
+    ]
+    .contains(&normalized.as_str())
+    {
+        return Ok(None);
+    }
+    let rows = sqlx::query(
+        "SELECT id, name, aliases_json, profile_json FROM characters WHERE series_id = ?",
+    )
+    .bind(series_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    // A supplied real ID is authoritative, even when another character happens to alias it.
+    if let Some(row) = rows.iter().find(|row| row.get::<String, _>("id") == name) {
+        return Ok(Some(row.get("id")));
+    }
+    let matches = rows
+        .iter()
+        .filter(|row| {
+            let aliases: Vec<String> =
+                serde_json::from_str(&row.get::<String, _>("aliases_json")).unwrap_or_default();
+            let profile: crate::models::CharacterProfile =
+                serde_json::from_str(&row.get::<String, _>("profile_json")).unwrap_or_default();
+            row.get::<String, _>("name").to_lowercase() == normalized
+                || profile.vietnamese_name.to_lowercase() == normalized
+                || aliases
+                    .iter()
+                    .any(|a| a.trim().to_lowercase() == normalized)
+        })
+        .collect::<Vec<_>>();
+    if matches.len() == 1 {
+        return Ok(Some(matches[0].get("id")));
+    }
+    // Ambiguous aliases and fabricated IDs must not create a duplicate character.
+    if !matches.is_empty()
+        || uuid::Uuid::parse_str(&name).is_ok()
+        || name.starts_with("ai-")
+        || name.chars().count() > 120
+    {
+        return Ok(None);
+    }
+    let id = format!(
+        "ai-{}",
+        crate::workspace::sha256_hex(
+            serde_json::json!([series_id, normalized])
+                .to_string()
+                .as_bytes()
+        )
+    );
+    sqlx::query("INSERT INTO characters (id, series_id, name, description, ref_panel_ids_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING")
+        .bind(&id).bind(series_id).bind(&name).bind("Nhân vật do AI nhận diện từ nội dung truyện.")
+        .bind(serde_json::to_string(&panel_id.into_iter().collect::<Vec<_>>())?).execute(&mut *conn).await?;
+    Ok(Some(id))
+}
+
+/// Save translation and inferred delivery independently of the two manual-edit locks.
+pub async fn apply_ai_translations(
+    pool: &SqlitePool,
+    chapter_id: &str,
+    items: &[crate::models::DialogueTranslation],
+) -> Result<()> {
+    for item in items {
+        anyhow::ensure!(
+            !item.emotion.trim().is_empty(),
+            "AI chưa phân tích cảm xúc cho câu {}.",
+            item.region_id
+        );
+        anyhow::ensure!(
+            ["dialogue", "narration", "sfx"].contains(&item.text_kind.as_str()),
+            "AI trả loại chữ không hợp lệ."
+        );
+    }
+    let mut tx = pool.begin().await?;
+    for item in items {
+        let row = sqlx::query("SELECT c.series_id, tr.panel_id, tr.delivery_edited FROM text_regions tr JOIN pages p ON p.id = tr.page_id JOIN chapters c ON c.id = p.chapter_id WHERE tr.id = ? AND c.id = ?")
+            .bind(&item.region_id).bind(chapter_id).fetch_optional(&mut *tx).await?;
+        let Some(row) = row else {
+            continue;
+        };
+        let series_id: String = row.get("series_id");
+        let panel_id: Option<String> = row.get("panel_id");
+        let speaker = if row.get::<i64, _>("delivery_edited") == 0 {
+            ensure_ai_speaker(
+                &mut tx,
+                &series_id,
+                item.speaker.as_deref(),
+                &item.text_kind,
+                panel_id.as_deref(),
+            )
+            .await?
+        } else {
+            None
+        };
+        sqlx::query("UPDATE text_regions SET translation = CASE WHEN edited = 0 THEN ? ELSE translation END, speaker_id = CASE WHEN delivery_edited = 0 THEN ? ELSE speaker_id END, emotion = CASE WHEN delivery_edited = 0 THEN ? ELSE emotion END, text_kind = CASE WHEN delivery_edited = 0 THEN ? ELSE text_kind END WHERE id = ?")
+            .bind(&item.translation).bind(speaker).bind(item.emotion.trim()).bind(&item.text_kind).bind(&item.region_id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(())
@@ -1339,7 +1675,7 @@ pub async fn update_script_segment(
     if let Some(pids) = panel_ids {
         let pids_json = serde_json::to_string(pids)?;
         sqlx::query(
-            "UPDATE script_segments SET text = ?, panel_ids_json = ?, edited = 1, input_hash = ? WHERE id = ?",
+            "UPDATE script_segments SET text = ?, panel_ids_json = ?, edited = 1, input_hash = ?, audio_file = NULL, duration_ms = NULL WHERE id = ?",
         )
         .bind(text.trim())
         .bind(&pids_json)
@@ -1349,7 +1685,7 @@ pub async fn update_script_segment(
         .await?;
     } else {
         sqlx::query(
-            "UPDATE script_segments SET text = ?, edited = 1, input_hash = ? WHERE id = ?",
+            "UPDATE script_segments SET text = ?, edited = 1, input_hash = ?, audio_file = NULL, duration_ms = NULL WHERE id = ?",
         )
         .bind(text.trim())
         .bind(input_hash)
@@ -1360,7 +1696,7 @@ pub async fn update_script_segment(
 
     let r = sqlx::query(
         r#"
-        SELECT id, chapter_id, idx, text, panel_ids_json, edited, audio_file, duration_ms, input_hash
+        SELECT id, chapter_id, idx, text, panel_ids_json, edited, audio_file, duration_ms, input_hash, speaker_id, emotion, source_region_id
         FROM script_segments WHERE id = ?
         "#,
     )
@@ -1378,6 +1714,9 @@ pub async fn update_script_segment(
         audio_file: r.get("audio_file"),
         duration_ms: r.get("duration_ms"),
         input_hash: r.get("input_hash"),
+        speaker_id: r.get("speaker_id"),
+        emotion: r.get("emotion"),
+        source_region_id: r.get("source_region_id"),
     })
 }
 
@@ -1387,18 +1726,16 @@ pub async fn update_script_segment_audio(
     audio_rel_path: &str,
     duration_ms: i64,
 ) -> Result<ScriptSegmentRecord> {
-    sqlx::query(
-        "UPDATE script_segments SET audio_file = ?, duration_ms = ? WHERE id = ?",
-    )
-    .bind(audio_rel_path)
-    .bind(duration_ms)
-    .bind(segment_id)
-    .execute(pool)
-    .await?;
+    sqlx::query("UPDATE script_segments SET audio_file = ?, duration_ms = ? WHERE id = ?")
+        .bind(audio_rel_path)
+        .bind(duration_ms)
+        .bind(segment_id)
+        .execute(pool)
+        .await?;
 
     let r = sqlx::query(
         r#"
-        SELECT id, chapter_id, idx, text, panel_ids_json, edited, audio_file, duration_ms, input_hash
+        SELECT id, chapter_id, idx, text, panel_ids_json, edited, audio_file, duration_ms, input_hash, speaker_id, emotion, source_region_id
         FROM script_segments WHERE id = ?
         "#,
     )
@@ -1416,6 +1753,9 @@ pub async fn update_script_segment_audio(
         audio_file: r.get("audio_file"),
         duration_ms: r.get("duration_ms"),
         input_hash: r.get("input_hash"),
+        speaker_id: r.get("speaker_id"),
+        emotion: r.get("emotion"),
+        source_region_id: r.get("source_region_id"),
     })
 }
 
