@@ -275,6 +275,15 @@ pub async fn save_trigger(
         .context("Không lưu được cài đặt theo dõi.")
 }
 
+/// Stops following a series. Downloaded chapters are kept.
+pub async fn delete_trigger(pool: &SqlitePool, series_id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM series_triggers WHERE series_id = ?")
+        .bind(series_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Enabled series whose next check time has passed.
 pub async fn due_series(pool: &SqlitePool) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar("SELECT series_id FROM series_triggers WHERE enabled = 1 AND COALESCE(next_check_at, 0) <= ? ORDER BY next_check_at")

@@ -43,7 +43,10 @@ use pipeline_core::models::{
     ProviderCheckResult, ProviderId, ReadingDirection, RenderResult, ScenePanelSummary,
     ScriptSegmentRecord, Series, TextRegionRecord, TimelineDocument, TtsConfig,
 };
-use pipeline_core::models::{AutoRun, SeriesTrigger, SeriesTriggerConfig, TriggerCheckResult};
+use pipeline_core::library;
+use pipeline_core::models::{
+    AutoRun, ChapterOverview, SeriesTrigger, SeriesTriggerConfig, TriggerCheckResult,
+};
 use pipeline_core::render::{
     detect_ffmpeg_capabilities, render_chapter_video as core_render_video,
 };
@@ -1163,6 +1166,102 @@ async fn cancel_auto_run(state: State<'_, AppState>, run_id: String) -> Result<b
         .map_err(|e| e.to_string())
 }
 
+// --- Library: overview, rename and delete ---
+
+#[tauri::command]
+async fn get_series_overview(
+    state: State<'_, AppState>,
+    series_id: String,
+) -> Result<Vec<ChapterOverview>, String> {
+    let ctx = state.get_or_init().await?;
+    library::series_overview(&ctx.pool, &ctx.workspace, &series_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_chapter_folder(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<String, String> {
+    let ctx = state.get_or_init().await?;
+    library::chapter_folder(&ctx.pool, &ctx.workspace, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_chapter(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    number: String,
+    title: String,
+) -> Result<Chapter, String> {
+    let ctx = state.get_or_init().await?;
+    ctx.automation
+        .update_chapter(&chapter_id, &number, &title)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_chapter(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<Vec<String>, String> {
+    let ctx = state.get_or_init().await?;
+    ctx.automation
+        .delete_chapter(&chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_series(
+    state: State<'_, AppState>,
+    series_id: String,
+) -> Result<Vec<String>, String> {
+    let ctx = state.get_or_init().await?;
+    ctx.automation
+        .delete_series(&series_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_chapter_video(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    preview_540p: bool,
+) -> Result<(), String> {
+    let ctx = state.get_or_init().await?;
+    library::delete_chapter_video(&ctx.pool, &ctx.workspace, &chapter_id, preview_540p)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_auto_runs(
+    state: State<'_, AppState>,
+    run_id: Option<String>,
+) -> Result<u64, String> {
+    let ctx = state.get_or_init().await?;
+    library::delete_finished_runs(&ctx.pool, run_id.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_series_trigger(
+    state: State<'_, AppState>,
+    series_id: String,
+) -> Result<(), String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::trigger::delete_trigger(&ctx.pool, &series_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // --- Jobs ---
 
 #[tauri::command]
@@ -1317,6 +1416,14 @@ pub fn run() {
             start_auto_run,
             list_auto_runs,
             cancel_auto_run,
+            get_series_overview,
+            get_chapter_folder,
+            update_chapter,
+            delete_chapter,
+            delete_series,
+            delete_chapter_video,
+            delete_auto_runs,
+            delete_series_trigger,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

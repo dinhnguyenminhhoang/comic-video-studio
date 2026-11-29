@@ -192,6 +192,20 @@ pub struct Chapter {
     pub updated_at: String,
 }
 
+/// A chapter with how far its production has got.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChapterOverview {
+    pub chapter: Chapter,
+    /// Spoken lines that have source text.
+    pub lines_total: i64,
+    pub lines_translated: i64,
+    pub segments: i64,
+    pub segments_with_audio: i64,
+    /// Absolute paths of the rendered videos that exist.
+    pub video_1080p: Option<String>,
+    pub video_540p: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Page {
     pub id: String,

@@ -617,6 +617,33 @@ impl Automation {
         }
     }
 
+    /// Held while library data is renamed or deleted, so that no download writes to it.
+    fn pause_downloads(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        self.check_lock
+            .try_lock()
+            .map_err(|_| anyhow!("Ứng dụng đang tải chương mới. Chờ tải xong rồi thử lại."))
+    }
+
+    pub async fn delete_series(&self, series_id: &str) -> Result<Vec<String>> {
+        let _guard = self.pause_downloads()?;
+        crate::library::delete_series(&self.pool, &self.ws, series_id).await
+    }
+
+    pub async fn delete_chapter(&self, chapter_id: &str) -> Result<Vec<String>> {
+        let _guard = self.pause_downloads()?;
+        crate::library::delete_chapter(&self.pool, &self.ws, chapter_id).await
+    }
+
+    pub async fn update_chapter(
+        &self,
+        chapter_id: &str,
+        number: &str,
+        title: &str,
+    ) -> Result<Chapter> {
+        let _guard = self.pause_downloads()?;
+        crate::library::update_chapter(&self.pool, &self.ws, chapter_id, number, title).await
+    }
+
     /// Checks one series for new chapters, whether or not its schedule is enabled.
     pub async fn check_series(&self, series_id: &str) -> Result<TriggerCheckResult> {
         let _guard = self.check_lock.lock().await;

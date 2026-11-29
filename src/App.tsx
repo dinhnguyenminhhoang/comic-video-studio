@@ -1,66 +1,93 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   Activity,
+  ArrowLeft,
+  ArrowRight,
   Eraser,
   Film,
   FolderInput,
+  FolderOpen,
   Languages,
   LayoutGrid,
+  Library,
   ScrollText,
   Settings,
-  Upload,
+  SlidersHorizontal,
   Zap,
 } from "lucide-react";
 import { AutomationView } from "./components/AutomationView";
 import { CleanView } from "./components/CleanView";
 import { ImportView } from "./components/ImportView";
 import { JobsView } from "./components/JobsView";
+import { LibraryView } from "./components/LibraryView";
+import { ConfirmHost } from "./components/Modal";
 import { PanelsView } from "./components/PanelsView";
 import { ScriptView } from "./components/ScriptView";
 import { SettingsView } from "./components/SettingsView";
 import { TimelineView } from "./components/TimelineView";
 import { TranslateView } from "./components/TranslateView";
 import { ProjectSettingsView } from "./components/ProjectSettingsView";
+import { secondaryButtonClass } from "./lib/projectSettings";
 import { isTauriRuntime, tauriApi } from "./lib/tauriApi";
+import { useWorkspaceSync } from "./lib/useWorkspaceSync";
 import { useAppStore, type WorkspaceTab } from "./store/useAppStore";
 
-const NAV_ITEMS: Array<{
+interface NavItem {
   id: WorkspaceTab;
   label: string;
-  step: string;
+  /** One sentence on what to do on this screen. */
+  help: string;
   icon: typeof FolderInput;
-  reviewGate?: string;
-}> = [
-  { id: "project", label: "Cài đặt dự án", step: "Bộ truyện", icon: Settings },
-  { id: "import", label: "Nhập chương", step: "Bước 1", icon: FolderInput },
-  { id: "panels", label: "Khung & Bố cục", step: "Bước 2", icon: LayoutGrid },
-  {
-    id: "clean",
-    label: "OCR & Xóa chữ",
-    step: "Bước 3–4",
-    icon: Eraser,
-    reviewGate: "Điểm duyệt 1",
-  },
-  { id: "translate", label: "Hiểu ảnh & Dịch", step: "Bước 5–6", icon: Languages },
-  {
-    id: "script",
-    label: "Kịch bản & TTS",
-    step: "Bước 7–8",
-    icon: ScrollText,
-    reviewGate: "Điểm duyệt 2",
-  },
-  {
-    id: "timeline",
-    label: "Timeline & Render",
-    step: "Bước 9",
-    icon: Film,
-    reviewGate: "Điểm duyệt 3",
-  },
-  { id: "publish", label: "Đăng YouTube", step: "Bước 10", icon: Upload },
-  { id: "automation", label: "Tự động hóa", step: "Nhanh", icon: Zap },
-  { id: "jobs", label: "Hàng đợi Job", step: "Engine", icon: Activity },
-  { id: "settings", label: "Cài đặt", step: "Hệ thống", icon: Settings },
+  step?: string;
+}
+
+const MANAGE: NavItem[] = [
+  { id: "library", label: "Thư viện", icon: Library, help: "Xem, sửa, xóa bộ truyện và chương; xem video đã xuất." },
+  { id: "project", label: "Cài đặt bộ truyện", icon: SlidersHorizontal, help: "Nhân vật, giọng đọc, phong cách nói và tự động lấy chương mới." },
+  { id: "automation", label: "Tiến trình tự động", icon: Zap, help: "Theo dõi các lượt tạo video: hủy, chạy tiếp hoặc xem kết quả." },
 ];
+
+const STEPS: NavItem[] = [
+  { id: "import", label: "Nhập chương", step: "1", icon: FolderInput, help: "Dán link chương hoặc chọn thư mục ảnh, rồi kiểm tra thứ tự trang." },
+  { id: "panels", label: "Tách khung", step: "2", icon: LayoutGrid, help: "Tách trang thành từng khung hình; kéo chuột để sửa khung bị sai." },
+  { id: "clean", label: "Xóa chữ", step: "3–4", icon: Eraser, help: "Tìm chữ trên ảnh, tô cọ phần còn sót rồi xóa. Phát hiện lại chữ sẽ bỏ bản dịch chưa sửa tay." },
+  { id: "translate", label: "Hiểu ảnh & Dịch", step: "5–6", icon: Languages, help: "Cho AI đọc ảnh và dịch, sau đó sửa câu hoặc người nói nếu sai." },
+  { id: "script", label: "Kịch bản & Giọng", step: "7–8", icon: ScrollText, help: "Tạo kịch bản, kiểm tra từng đoạn rồi tạo giọng đọc." },
+  { id: "timeline", label: "Xuất video", step: "9", icon: Film, help: "Đồng bộ timeline, xem trước 540p rồi xuất bản 1080p." },
+];
+
+const SYSTEM: NavItem[] = [
+  { id: "settings", label: "Cài đặt AI & API", icon: Settings, help: "Khóa API, model, giới hạn chi phí và Google Drive." },
+  { id: "jobs", label: "Nhật ký tác vụ", icon: Activity, help: "Chi tiết từng tác vụ nhỏ và lỗi kỹ thuật." },
+];
+
+const NAV_GROUPS = [
+  { title: "Quản lý", items: MANAGE },
+  { title: "Làm từng bước", items: STEPS },
+  { title: "Hệ thống", items: SYSTEM },
+];
+
+const selectClass = "max-w-64 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-100";
+
+/** Which series and chapter the current screen is working on. */
+function ContextBar({ showChapter }: { showChapter: boolean }) {
+  const { seriesList, selectedSeriesId, setSelectedSeriesId, chapters, selectedChapterId, setSelectedChapterId } = useAppStore();
+  return <div className="flex flex-wrap items-center gap-3">
+    <label className="flex items-center gap-2 text-xs text-zinc-400">Bộ truyện
+      <select className={selectClass} value={selectedSeriesId ?? ""} onChange={(e) => setSelectedSeriesId(e.target.value || null)}>
+        {seriesList.length === 0 && <option value="">Chưa có bộ truyện</option>}
+        {seriesList.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+      </select>
+    </label>
+    {showChapter && <label className="flex items-center gap-2 text-xs text-zinc-400">Chương
+      <select className={selectClass} value={selectedChapterId ?? ""} onChange={(e) => setSelectedChapterId(e.target.value || null)}>
+        {chapters.length === 0 && <option value="">Chưa có chương</option>}
+        {chapters.map((c) => <option key={c.id} value={c.id}>Chương {c.number}{c.title ? ` — ${c.title}` : ""}</option>)}
+      </select>
+    </label>}
+  </div>;
+}
 
 export default function App() {
   const {
@@ -72,18 +99,20 @@ export default function App() {
     setLastJobUpdate,
     setAutoRuns,
   } = useAppStore();
-  const [runtimeMode, setRuntimeMode] = useState<"tauri" | "browser">("browser");
+  const activeRuns = useAppStore((s) => s.autoRuns.filter((r) => r.status === "queued" || r.status === "running").length);
   const [error, setError] = useState<string | null>(null);
+  const reportError = useCallback((message: string) => setError(message), []);
+  // Declared before the loaders so that it cannot clear an error they report on mount.
+  useEffect(() => { setError(null); }, [activeTab]);
+  useWorkspaceSync(reportError);
 
   useEffect(() => {
-    const tauri = isTauriRuntime();
-    setRuntimeMode(tauri ? "tauri" : "browser");
-    if (!tauri) return;
+    if (!isTauriRuntime()) return;
 
     tauriApi
       .getBootstrapInfo()
       .then((info) => setBootstrap(info))
-      .catch((err: unknown) => setError(String(err)));
+      .catch((err: unknown) => setError(`Lỗi khởi tạo: ${String(err)}`));
 
     tauriApi
       .subscribeJobs((evt) => {
@@ -107,8 +136,11 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [setAutoRuns]);
 
-  const currentItem =
-    NAV_ITEMS.find((item) => item.id === activeTab) ?? NAV_ITEMS[0];
+  const allItems = NAV_GROUPS.flatMap((group) => group.items);
+  const currentItem = allItems.find((item) => item.id === activeTab) ?? allItems[0];
+  const stepIndex = STEPS.findIndex((item) => item.id === activeTab);
+  const previous = stepIndex > 0 ? STEPS[stepIndex - 1] : null;
+  const next = stepIndex >= 0 && stepIndex < STEPS.length - 1 ? STEPS[stepIndex + 1] : null;
 
   const renderContent = () => {
     if (activeTab === "project") return <ProjectSettingsView />;
@@ -121,104 +153,86 @@ export default function App() {
     if (activeTab === "settings") return <SettingsView />;
     if (activeTab === "jobs") return <JobsView />;
     if (activeTab === "automation") return <AutomationView />;
-
-    return (
-      <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-6 text-sm text-zinc-300">
-        <h3 className="font-semibold text-white">{currentItem.label}</h3>
-        <p className="mt-2 text-xs text-zinc-400">
-          Màn hình Đăng YouTube sẽ được triển khai ở Giai đoạn 5 (OAuth Desktop loopback + PKCE, upload resumable, thumbnail, metadata).
-        </p>
-      </div>
-    );
+    return <LibraryView />;
   };
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
-      <aside className="flex w-64 shrink-0 flex-col border-r border-zinc-800 bg-zinc-900/60">
-        <div className="border-b border-zinc-800 px-4 py-4">
-          <h1 className="text-base font-semibold tracking-tight text-white">
-            Comic Video Studio
-          </h1>
-          <p className="mt-1 text-xs text-zinc-400">
-            Tauri 2 · Rust Core · Local GPU
-          </p>
-        </div>
+      <aside className="flex w-60 shrink-0 flex-col border-r border-zinc-800 bg-zinc-900/60">
+        <h1 className="border-b border-zinc-800 px-4 py-4 text-base font-semibold tracking-tight text-white">
+          Comic Video Studio
+        </h1>
 
-        <nav className="flex-1 space-y-1 overflow-y-auto p-2">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm transition-colors ${
-                  active
-                    ? "bg-indigo-600/20 text-indigo-300 ring-1 ring-indigo-500/40"
-                    : "text-zinc-300 hover:bg-zinc-800/70 hover:text-white"
-                }`}
-              >
-                <span className="flex items-center gap-2.5">
-                  <Icon className="h-4 w-4 shrink-0" />
-                  <span>{item.label}</span>
-                </span>
-                <span className="text-[11px] text-zinc-500">{item.step}</span>
-              </button>
-            );
-          })}
+        <nav className="flex-1 space-y-4 overflow-y-auto p-2">
+          {NAV_GROUPS.map((group) => (
+            <div key={group.title} className="space-y-0.5">
+              <h2 className="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">{group.title}</h2>
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                const active = currentItem.id === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-current={active ? "page" : undefined}
+                    onClick={() => setActiveTab(item.id)}
+                    className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                      active
+                        ? "bg-indigo-600 font-medium text-white"
+                        : "text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                    }`}
+                  >
+                    <Icon className="h-4 w-4 shrink-0" />
+                    <span className="flex-1">{item.label}</span>
+                    {item.step && <span className={`text-[11px] ${active ? "text-indigo-100" : "text-zinc-500"}`}>{item.step}</span>}
+                    {item.id === "automation" && activeRuns > 0 && <span className="rounded-full bg-amber-500 px-1.5 text-[11px] font-semibold text-black">{activeRuns}</span>}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
         </nav>
 
-        <div className="border-t border-zinc-800 px-4 py-3 text-xs text-zinc-400">
-          <div className="flex items-center justify-between">
-            <span>Runtime</span>
-            <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-200">
-              {runtimeMode}
-            </span>
-          </div>
-          {bootstrap && (
-            <div
-              className="mt-1.5 truncate font-mono text-[11px] text-zinc-500"
-              title={bootstrap.workspace_root}
-            >
-              v{bootstrap.app_version} · DB {bootstrap.db_initialized ? "OK" : "Pending"}
-              {bootstrap.recovered_jobs > 0 ? ` · +${bootstrap.recovered_jobs} resumed` : ""}
-            </div>
-          )}
-        </div>
+        {bootstrap && (
+          <button
+            type="button"
+            title={bootstrap.workspace_root}
+            onClick={() => revealItemInDir(bootstrap.workspace_root).catch((err) => setError(String(err)))}
+            className="flex items-center gap-2 border-t border-zinc-800 px-4 py-3 text-left text-xs text-zinc-400 hover:text-white"
+          >
+            <FolderOpen className="h-4 w-4 shrink-0" />
+            Mở thư mục dữ liệu · v{bootstrap.app_version}
+          </button>
+        )}
       </aside>
 
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="flex items-center justify-between border-b border-zinc-800 px-6 py-4">
-          <div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-lg font-semibold text-white">{currentItem.label}</h2>
-              <span className="rounded-full bg-zinc-800 px-2.5 py-0.5 text-xs text-zinc-300">
-                {currentItem.step}
-              </span>
-              {currentItem.reviewGate && (
-                <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-300 ring-1 ring-amber-500/30">
-                  {currentItem.reviewGate}
-                </span>
-              )}
+        <header className="space-y-3 border-b border-zinc-800 px-6 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-xl font-semibold text-white">
+                {currentItem.step ? `Bước ${currentItem.step} · ` : ""}{currentItem.label}
+              </h2>
+              <p className="mt-0.5 text-sm text-zinc-400">{currentItem.help}</p>
             </div>
-            <p className="mt-0.5 text-xs text-zinc-400">
-              {bootstrap
-                ? `Workspace: ${bootstrap.workspace_root}`
-                : "GĐ 1 · Nền tảng: SQLite WAL, Job Engine, Settings, Nhập chương"}
-            </p>
+            {stepIndex >= 0 && <div className="flex gap-2">
+              {previous && <button type="button" className={`inline-flex items-center gap-1.5 ${secondaryButtonClass}`} onClick={() => setActiveTab(previous.id)}><ArrowLeft className="h-4 w-4" />{previous.label}</button>}
+              {next && <button type="button" className={`inline-flex items-center gap-1.5 ${secondaryButtonClass}`} onClick={() => setActiveTab(next.id)}>{next.label}<ArrowRight className="h-4 w-4" /></button>}
+            </div>}
           </div>
+          {(stepIndex >= 0 || currentItem.id === "project") && <ContextBar showChapter={stepIndex >= 0} />}
         </header>
 
         <section className="flex-1 overflow-y-auto p-6">
           {error && (
-            <div className="mb-4 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">
-              Lỗi khởi tạo Rust core: {error}
+            <div role="alert" className="mb-4 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">
+              {error}
             </div>
           )}
           {renderContent()}
         </section>
       </main>
+      <ConfirmHost />
     </div>
   );
 }

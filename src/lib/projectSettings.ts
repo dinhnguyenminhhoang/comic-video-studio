@@ -3,6 +3,7 @@ import type { CharacterProfile, LanguageStyle, ProjectSettings, TtsBackend, TtsC
 
 export const inputClass = "w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none";
 export const buttonClass = "rounded-md bg-indigo-600 px-3 py-2 text-sm text-white hover:bg-indigo-500 disabled:opacity-40";
+export const secondaryButtonClass = "rounded-md border border-zinc-700 px-3 py-2 text-sm text-zinc-200 hover:bg-zinc-800 disabled:opacity-40";
 export const defaultTtsConfig: TtsConfig = {
   backend: "local", model: "", voice: "vi-VN-NamMinhNeural", speed: 1.15,
   pitch: 0, volume: 1, instructions: "",

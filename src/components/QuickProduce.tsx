@@ -2,11 +2,12 @@ import { useState } from "react";
 import { Loader2, Zap } from "lucide-react";
 import { isTauriRuntime, tauriApi, type Chapter } from "../lib/tauriApi";
 import { autoStepLabel } from "../lib/automation";
-import { buttonClass } from "../lib/projectSettings";
+import { confirmDialog } from "../lib/dialog";
+import { buttonClass, secondaryButtonClass } from "../lib/projectSettings";
 import { useAppStore } from "../store/useAppStore";
 
 /** One click: produce the chapter's video from the series' saved settings. */
-export function QuickProduceButton({ chapter }: { chapter: Chapter }) {
+export function QuickProduceButton({ chapter, secondary = false }: { chapter: Chapter; secondary?: boolean }) {
   const series = useAppStore((s) => s.seriesList.find((item) => item.id === chapter.series_id));
   const run = useAppStore((s) => s.autoRuns.find((item) => item.chapter_id === chapter.id));
   const [starting, setStarting] = useState(false);
@@ -27,7 +28,7 @@ export function QuickProduceButton({ chapter }: { chapter: Chapter }) {
       const mode = latest.audio_mode ?? series?.audio_mode ?? "narration";
       const outdated = segments.length > 0
         && (latest.script_audio_mode !== mode || latest.story_revision !== latest.script_story_revision);
-      if (outdated && !window.confirm("Chế độ audio hoặc phần nội dung giữ/bỏ đã thay đổi. Chạy tiếp sẽ thay kịch bản và audio cũ, kể cả đoạn đã sửa tay. Tiếp tục?")) return;
+      if (outdated && !await confirmDialog({ title: "Thay kịch bản cũ", message: "Chế độ audio hoặc phần nội dung giữ/bỏ đã thay đổi. Chạy tiếp sẽ thay kịch bản và audio cũ, kể cả đoạn đã sửa tay. Tiếp tục?", danger: true })) return;
       const queued = await tauriApi.startAutoRun(chapter.id, outdated);
       const store = useAppStore.getState();
       store.setAutoRuns([queued, ...store.autoRuns.filter((item) => item.id !== queued.id)]);
@@ -42,7 +43,7 @@ export function QuickProduceButton({ chapter }: { chapter: Chapter }) {
     <div className="flex flex-wrap items-center gap-2">
       <button
         type="button"
-        className={`inline-flex items-center gap-1.5 ${buttonClass}`}
+        className={`inline-flex items-center gap-1.5 ${secondary ? secondaryButtonClass : buttonClass}`}
         disabled={starting || active || chapter.page_count === 0}
         onClick={start}
         title="Chạy mọi bước còn thiếu đến video 1080p theo cài đặt đã lưu của bộ truyện"

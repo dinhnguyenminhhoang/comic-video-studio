@@ -11,3 +11,34 @@ body {
   color: #f4f4f5;
   -webkit-font-smoothing: antialiased;
 }
+
+/* Lighter secondary text, visible borders and larger small print than the Tailwind defaults. */
+@theme {
+  --color-zinc-400: #bdbdc6;
+  --color-zinc-500: #9d9da8;
+  --color-zinc-700: #4b4b54;
+  --color-zinc-800: #33333a;
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: 1.25rem;
+}
+
+.text-\[11px\] {
+  font-size: 0.75rem;
+}
+
+button:not(:disabled),
+select:not(:disabled),
+input[type="checkbox"],
+input[type="radio"],
+input[type="range"] {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+:focus-visible {
+  outline: 2px solid #818cf8;
+  outline-offset: 2px;
+}

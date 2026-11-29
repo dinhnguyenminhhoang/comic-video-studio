@@ -213,6 +213,16 @@ export interface Chapter {
   updated_at: string;
 }
 
+export interface ChapterOverview {
+  chapter: Chapter;
+  lines_total: number;
+  lines_translated: number;
+  segments: number;
+  segments_with_audio: number;
+  video_1080p: string | null;
+  video_540p: string | null;
+}
+
 export interface PageItem {
   id: string;
   chapter_id: string;
@@ -688,6 +698,19 @@ export const tauriApi = {
     invoke<AutoRun>("start_auto_run", { chapterId, confirmOverwrite }),
   listAutoRuns: () => invoke<AutoRun[]>("list_auto_runs"),
   cancelAutoRun: (runId: string) => invoke<boolean>("cancel_auto_run", { runId }),
+  getSeriesOverview: (seriesId: string) =>
+    invoke<ChapterOverview[]>("get_series_overview", { seriesId }),
+  getChapterFolder: (chapterId: string) =>
+    invoke<string>("get_chapter_folder", { chapterId }),
+  updateChapter: (chapterId: string, number: string, title: string) =>
+    invoke<Chapter>("update_chapter", { chapterId, number, title }),
+  deleteChapter: (chapterId: string) => invoke<string[]>("delete_chapter", { chapterId }),
+  deleteSeries: (seriesId: string) => invoke<string[]>("delete_series", { seriesId }),
+  deleteChapterVideo: (chapterId: string, preview540p: boolean) =>
+    invoke<void>("delete_chapter_video", { chapterId, preview540p }),
+  deleteAutoRuns: (runId: string | null) => invoke<number>("delete_auto_runs", { runId }),
+  deleteSeriesTrigger: (seriesId: string) =>
+    invoke<void>("delete_series_trigger", { seriesId }),
   listJobs: (chapterId?: string) =>
     invoke<JobRecord[]>("list_jobs", { chapterId: chapterId ?? null }),
   cancelJob: (jobId: string) => invoke<boolean>("cancel_job", { jobId }),

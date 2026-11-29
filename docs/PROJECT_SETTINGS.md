@@ -1,6 +1,15 @@
 # Cài đặt dự án và hai chế độ audio
 
-Sau khi tạo bộ truyện, ứng dụng mở **Cài đặt dự án**. Bộ truyện cũ có thể vào màn này từ thanh bên hoặc nút **Sửa cài đặt dự án** ở màn Nhập chương.
+Tạo bộ truyện ở **Thư viện**, rồi mở **Cài đặt bộ truyện** từ thanh bên hoặc nút **Cài đặt & tự động lấy chương**.
+
+## Thư viện: quản lý bộ truyện và chương
+
+App mở ở **Thư viện**. Tại đây tạo, đổi tên, xóa bộ truyện; với từng chương thì xem tiến độ (ảnh, dịch, kịch bản, giọng đọc, video), làm tiếp bước còn thiếu, tạo toàn bộ video, xem video, mở thư mục, sửa số/tiêu đề hoặc xóa. Màn các bước và **Cài đặt bộ truyện** (trước là Cài đặt dự án) chọn bộ truyện, chương ở đầu trang.
+
+- Mọi thao tác xóa đều hỏi xác nhận trong app. Xóa bộ truyện phải gõ đúng tên. Xóa là vĩnh viễn, gồm cả file.
+- Không xóa hoặc đổi số được khi chương đang chạy, đang chờ trong hàng đợi tự động hoặc app đang tải chương mới.
+- Đổi số chương sẽ đổi tên thư mục chương; bản dịch, giọng đọc, timeline và video được giữ. Đóng video đang phát trước khi đổi hoặc xóa.
+- **Tiến trình tự động** xóa được từng lượt đã kết thúc hoặc dọn cả lịch sử; không đụng tới video. **Xóa theo dõi** ngừng tự động lấy chương, giữ các chương đã tải.
 
 ## Cài đặt dùng chung cho bộ truyện
 

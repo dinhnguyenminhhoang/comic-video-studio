@@ -19,6 +19,7 @@ import {
   type TextRegionRecord,
 } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
+import { confirmDialog } from "../lib/dialog";
 
 export function CleanView() {
   const { seriesList, selectedSeriesId, selectedChapterId, pages } =
@@ -197,9 +198,14 @@ export function CleanView() {
 
   const handleDeleteRegion = async (id: string) => {
     if (!isTauriRuntime() || !currentPage) return;
-    const updated = await tauriApi.deleteTextRegion(currentPage.id, id);
-    setRegions(updated);
-    setSelectedIds((prev) => prev.filter((x) => x !== id));
+    const pageId = currentPage.id;
+    if (!await confirmDialog({ title: "Xóa vùng chữ", message: "Vùng chữ này và bản dịch của nó sẽ bị xóa.", confirmLabel: "Xóa vùng chữ", danger: true })) return;
+    try {
+      setRegions(await tauriApi.deleteTextRegion(pageId, id));
+      setSelectedIds((prev) => prev.filter((x) => x !== id));
+    } catch (err) {
+      setNotice(`Lỗi xóa vùng chữ: ${String(err)}`);
+    }
   };
 
   if (!currentPage) {

@@ -3,6 +3,7 @@ import { Loader2 } from "lucide-react";
 import { isTauriRuntime, tauriApi, type SeriesTrigger, type SeriesTriggerConfig, type TriggerMode } from "../lib/tauriApi";
 import { defaultTrigger } from "../lib/automation";
 import { buttonClass, inputClass } from "../lib/projectSettings";
+import { confirmDialog } from "../lib/dialog";
 
 const time = (seconds: number | null) => seconds ? new Date(seconds * 1000).toLocaleString("vi-VN") : "—";
 
@@ -65,6 +66,21 @@ export function TriggerSettings({ seriesId }: { seriesId: string }) {
     }
   };
 
+  const remove = async () => {
+    if (!await confirmDialog({ title: "Xóa theo dõi", message: "Ngừng tự động lấy chương và xóa cài đặt theo dõi của bộ truyện này. Các chương đã tải vẫn còn.", confirmLabel: "Xóa theo dõi", danger: true })) return;
+    setBusy("save");
+    try {
+      await tauriApi.deleteSeriesTrigger(seriesId);
+      setStatus(null);
+      setDraft(defaultTrigger(seriesId));
+      setNotice("Đã xóa cài đặt theo dõi.");
+    } catch (err) {
+      setNotice(`Lỗi: ${String(err)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const numberField = (key: "interval_minutes" | "max_per_check" | "min_dimension" | "min_pages", label: string, min: number, max: number) =>
     <label className="space-y-1 text-xs text-zinc-400">{label}<input type="number" min={min} max={max} className={inputClass} value={draft[key]} onChange={e => update({ [key]: Math.trunc(Number(e.target.value)) })} /></label>;
 
@@ -101,6 +117,7 @@ export function TriggerSettings({ seriesId }: { seriesId: string }) {
       <button type="button" className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 px-3 py-2 text-sm disabled:opacity-40" disabled={!draft.source_url.trim()} onClick={() => save(true)}>
         {busy === "check" && <Loader2 className="h-4 w-4 animate-spin" />}{busy === "check" ? "Đang kiểm tra…" : "Lưu & kiểm tra ngay"}
       </button>
+      {status && <button type="button" className="ml-auto rounded-md border border-zinc-700 px-3 py-2 text-sm text-red-300 hover:bg-red-500/10" onClick={remove}>Xóa theo dõi</button>}
     </div>
   </fieldset>;
 }

@@ -20,6 +20,7 @@ import {
   type TtsConfig,
 } from "../lib/tauriApi";
 import { TtsSettingsFields } from "./TtsSettingsFields";
+import { confirmDialog } from "../lib/dialog";
 import { defaultTtsConfig, emotions, inputClass, sameTtsConfig, voiceLabel } from "../lib/projectSettings";
 import { useAppStore } from "../store/useAppStore";
 
@@ -163,9 +164,10 @@ export function ScriptView() {
 
   const handleGenerateScript = async (redoAll: boolean) => {
     if (!isTauriRuntime() || !selectedChapterId) return;
-    if (unsaved && !window.confirm("Có đoạn chưa lưu. Tiếp tục tạo kịch bản sẽ bỏ phần chưa lưu?")) return;
-    if (modeChanged && segments.length > 0 && !window.confirm("Đổi chế độ audio sẽ thay thế toàn bộ kịch bản và audio hiện tại, kể cả đoạn đã sửa tay. Bản dịch vẫn được giữ. Tiếp tục?")) return;
-    if (selectionChanged && !modeChanged && segments.length > 0 && !window.confirm("Phần nội dung giữ/bỏ đã thay đổi. Tạo lại kịch bản sẽ thay lời kể và audio cũ, kể cả đoạn sửa tay, để không đọc phần đã cắt. Tiếp tục?")) return;
+    const confirm = (message: string) => confirmDialog({ title: "Tạo lại kịch bản", message, danger: true });
+    if (unsaved && !await confirm("Có đoạn chưa lưu. Tiếp tục tạo kịch bản sẽ bỏ phần chưa lưu?")) return;
+    if (modeChanged && segments.length > 0 && !await confirm("Đổi chế độ audio sẽ thay thế toàn bộ kịch bản và audio hiện tại, kể cả đoạn đã sửa tay. Bản dịch vẫn được giữ. Tiếp tục?")) return;
+    if (selectionChanged && !modeChanged && segments.length > 0 && !await confirm("Phần nội dung giữ/bỏ đã thay đổi. Tạo lại kịch bản sẽ thay lời kể và audio cũ, kể cả đoạn sửa tay, để không đọc phần đã cắt. Tiếp tục?")) return;
     setBusy(true);
     setNotice(null);
     try {
@@ -298,8 +300,13 @@ export function ScriptView() {
 
   const handleDelete = async (segId: string) => {
     if (!isTauriRuntime() || !selectedChapterId) return;
-    const saved = await tauriApi.deleteScriptSegment(selectedChapterId, segId);
-    setSegments(saved);
+    const chapterId = selectedChapterId;
+    if (!await confirmDialog({ title: "Xóa đoạn kịch bản", message: "Đoạn này và giọng đọc của nó sẽ bị xóa.", confirmLabel: "Xóa đoạn", danger: true })) return;
+    try {
+      setSegments(await tauriApi.deleteScriptSegment(chapterId, segId));
+    } catch (err) {
+      setNotice(`Lỗi xóa đoạn: ${String(err)}`);
+    }
   };
 
   if (!selectedChapterId) {

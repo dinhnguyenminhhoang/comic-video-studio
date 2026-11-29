@@ -12,7 +12,7 @@ const tabs = [{ id: "context", label: "Ngữ cảnh" }, { id: "characters", labe
   { id: "style", label: "Phong cách AI" }, { id: "voice", label: "Giọng đọc" }, { id: "automation", label: "Tự động" }] as const;
 
 export function ProjectSettingsView() {
-  const { seriesList, selectedSeriesId, setSeriesList, setSelectedSeriesId, setActiveTab } = useAppStore();
+  const { seriesList, selectedSeriesId, setSeriesList, setActiveTab } = useAppStore();
   const current = seriesList.find(s => s.id === selectedSeriesId);
   const [draft, setDraft] = useState<Series | null>(null);
   const [tab, setTab] = useState<(typeof tabs)[number]["id"]>("context");
@@ -41,15 +41,7 @@ export function ProjectSettingsView() {
     finally { setSaving(false); }
   };
   return <div className="mx-auto max-w-5xl space-y-4">
-    <div className="flex flex-wrap items-center justify-between gap-3">
-      <label className="flex items-center gap-3 text-sm text-zinc-400">Bộ truyện
-        <select className={inputClass} disabled={saving} value={selectedSeriesId ?? ""} onChange={e => setSelectedSeriesId(e.target.value || null)}>
-          <option value="">Chọn bộ truyện…</option>{seriesList.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-        </select>
-      </label>
-      <button className="text-sm text-indigo-300" onClick={() => setActiveTab("import")}>← Nhập chương</button>
-    </div>
-    {!draft || !settings ? <p className="rounded-xl border border-zinc-800 p-6 text-sm text-zinc-400">Tạo hoặc chọn bộ truyện ở màn Nhập chương để cài đặt.</p> : <>
+    {!draft || !settings ? <p className="rounded-xl border border-zinc-800 p-6 text-sm text-zinc-400">Tạo hoặc chọn bộ truyện ở Thư viện để cài đặt.</p> : <>
       {notice && <p role="status" className="rounded-lg bg-indigo-500/10 p-3 text-sm text-indigo-200">{notice}</p>}
       <fieldset disabled={saving} className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-5 disabled:opacity-50">
         <div className="grid gap-4 sm:grid-cols-3">

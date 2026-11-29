@@ -16,6 +16,7 @@ import type {
 export type JobUpdate = Extract<JobProgressEvent, { event: "updated" }>["data"];
 
 export type WorkspaceTab =
+  | "library"
   | "project"
   | "import"
   | "panels"
@@ -62,7 +63,7 @@ interface AppState {
 }
 
 export const useAppStore = create<AppState>((set) => ({
-  activeTab: "import",
+  activeTab: "library",
   bootstrap: null,
   settings: null,
   keyStatuses: [],

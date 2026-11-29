@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { isTauriRuntime, tauriApi, type CharacterProfile, type CharacterRecord, type TtsConfig } from "../lib/tauriApi";
+import { confirmDialog } from "../lib/dialog";
 import { buttonClass, defaultCharacterProfile, defaultTtsConfig, inputClass } from "../lib/projectSettings";
 
 export function CharactersEditor({ seriesId, tts = defaultTtsConfig }: { seriesId: string; tts?: TtsConfig }) {
@@ -35,7 +36,7 @@ export function CharactersEditor({ seriesId, tts = defaultTtsConfig }: { seriesI
     finally { setBusy(false); }
   };
   const remove = async (c: CharacterRecord) => {
-    if (!window.confirm(`Xóa nhân vật “${c.name}”? Các câu đã gán sẽ dùng giọng mặc định.`)) return;
+    if (!await confirmDialog({ title: "Xóa nhân vật", message: `Xóa nhân vật “${c.name}”? Các câu đã gán sẽ dùng giọng mặc định.`, confirmLabel: "Xóa nhân vật", danger: true })) return;
     setBusy(true);
     try { await tauriApi.deleteCharacter(c.id); setCharacters(await tauriApi.listCharacters(seriesId)); if (editing?.id === c.id) reset(); }
     catch (err) { setNotice(String(err)); } finally { setBusy(false); }

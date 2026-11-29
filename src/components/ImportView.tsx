@@ -8,25 +8,23 @@ import {
   Globe,
   HardDrive,
   Loader2,
-  Plus,
   Trash2,
 } from "lucide-react";
 import {
   isTauriRuntime,
   tauriApi,
   toAssetUrl,
-  type ReadingDirection,
 } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
 import { ImagePreview } from "./ImagePreview";
 import { QuickProduceButton } from "./QuickProduce";
+import { confirmDialog } from "../lib/dialog";
+import { reloadChapters } from "../lib/useWorkspaceSync";
 
 export function ImportView() {
   const {
     seriesList,
-    setSeriesList,
     selectedSeriesId,
-    setSelectedSeriesId,
     chapters,
     setChapters,
     selectedChapterId,
@@ -35,10 +33,6 @@ export function ImportView() {
     setPages,
     setActiveTab,
   } = useAppStore();
-
-  const [newSeriesName, setNewSeriesName] = useState("");
-  const [newReadingDir, setNewReadingDir] = useState<ReadingDirection>("rtl");
-  const [newSourceLang, setNewSourceLang] = useState("auto");
 
   const [importMode, setImportMode] = useState<"local" | "url">("url");
   const [chapterNumber, setChapterNumber] = useState("1");
@@ -52,78 +46,8 @@ export function ImportView() {
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   useEffect(() => { setPreviewIndex(null); }, [selectedChapterId]);
 
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    tauriApi
-      .listSeries()
-      .then((list) => {
-        setSeriesList(list);
-        if (!selectedSeriesId && list.length > 0) {
-          setSelectedSeriesId(list[0].id);
-        }
-      })
-      .catch((err) => setStatusMsg(`Lỗi tải danh sách bộ truyện: ${String(err)}`));
-  }, [selectedSeriesId, setSelectedSeriesId, setSeriesList]);
-
-  useEffect(() => {
-    if (!isTauriRuntime() || !selectedSeriesId) {
-      setChapters([]);
-      return;
-    }
-    let active = true;
-    tauriApi
-      .listChapters(selectedSeriesId)
-      .then((list) => {
-        if (!active) return;
-        setChapters(list);
-        if (list.length > 0) {
-          const currentId = useAppStore.getState().selectedChapterId;
-          setSelectedChapterId(list.some(c => c.id === currentId) ? currentId : list[0].id);
-        } else {
-          setSelectedChapterId(null);
-          setPages([]);
-        }
-      })
-      .catch((err) => { if (active) setStatusMsg(`Lỗi tải danh sách chương: ${String(err)}`); });
-    return () => { active = false; };
-  }, [selectedSeriesId, setChapters, setPages, setSelectedChapterId]);
-
-  useEffect(() => {
-    if (!isTauriRuntime() || !selectedChapterId) {
-      setPages([]);
-      return;
-    }
-    tauriApi
-      .listChapterPages(selectedChapterId)
-      .then(setPages)
-      .catch((err) => setStatusMsg(`Lỗi tải danh sách trang: ${String(err)}`));
-  }, [selectedChapterId, setPages]);
-
   const selectedChapter = chapters.find((c) => c.id === selectedChapterId);
-
-  const handleCreateSeries = async () => {
-    if (!newSeriesName.trim()) return;
-    if (!isTauriRuntime()) {
-      setStatusMsg("Chạy qua `pnpm tauri dev` để tạo bộ truyện trong SQLite.");
-      return;
-    }
-    try {
-      const created = await tauriApi.createSeries({
-        name: newSeriesName.trim(),
-        sourceLang: newSourceLang,
-        readingDir: newReadingDir,
-        stylePrompt: "",
-      });
-      const updated = await tauriApi.listSeries();
-      setSeriesList(updated);
-      setSelectedSeriesId(created.id);
-      setNewSeriesName("");
-      setActiveTab("project");
-      setStatusMsg(`Đã tạo bộ truyện "${created.name}" (${created.slug}).`);
-    } catch (err) {
-      setStatusMsg(`Lỗi tạo bộ truyện: ${String(err)}`);
-    }
-  };
+  const series = seriesList.find((s) => s.id === selectedSeriesId);
 
   const handlePickSource = async (directory: boolean) => {
     if (!isTauriRuntime()) {
@@ -213,17 +137,27 @@ export function ImportView() {
     if (target < 0 || target >= pages.length) return;
     const next = [...pages];
     [next[index], next[target]] = [next[target], next[index]];
-    const updated = await tauriApi.reorderChapterPages(
-      selectedChapterId,
-      next.map((p) => p.id)
-    );
-    setPages(updated);
+    try {
+      setPages(await tauriApi.reorderChapterPages(selectedChapterId, next.map((p) => p.id)));
+    } catch (err) {
+      setStatusMsg(`Lỗi đổi thứ tự trang: ${String(err)}`);
+    }
   };
 
-  const handleDeletePage = async (pageId: string) => {
+  const handleDeletePage = async (pageId: string, position: number) => {
     if (!selectedChapterId) return;
-    const updated = await tauriApi.deleteChapterPage(selectedChapterId, pageId);
-    setPages(updated);
+    const chapterId = selectedChapterId;
+    if (!await confirmDialog({
+      title: `Xóa trang ${position}`,
+      message: "Ảnh trang này cùng khung, chữ và bản dịch của nó sẽ bị xóa vĩnh viễn.",
+      confirmLabel: "Xóa trang", danger: true,
+    })) return;
+    try {
+      setPages(await tauriApi.deleteChapterPage(chapterId, pageId));
+      await reloadChapters();
+    } catch (err) {
+      setStatusMsg(`Lỗi xóa trang: ${String(err)}`);
+    }
   };
 
   return (
@@ -235,73 +169,14 @@ export function ImportView() {
         </div>
       )}
 
-      {/* Row 1: Series management + Chapter import */}
-      <div className="grid gap-4 lg:grid-cols-2">
-        <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
-          <h3 className="text-sm font-semibold text-white">1. Bộ truyện (Series)</h3>
-
-          <div className="mt-3 space-y-3">
-            <select
-              value={selectedSeriesId ?? ""}
-              onChange={(e) => setSelectedSeriesId(e.target.value || null)}
-              className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
-            >
-              <option value="">-- Chọn bộ truyện --</option>
-              {seriesList.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name} ({s.reading_dir.toUpperCase()} · {s.source_lang})
-                </option>
-              ))}
-            </select>
-
-            {selectedSeriesId && <button className="text-xs text-indigo-300 hover:text-indigo-200" onClick={() => setActiveTab("project")}>Sửa cài đặt dự án, nhân vật & giọng đọc →</button>}
-
-            <div className="border-t border-zinc-800 pt-3">
-              <div className="text-xs font-medium text-zinc-300">Tạo bộ truyện mới</div>
-              <div className="mt-2 grid gap-2 sm:grid-cols-2">
-                <input
-                  value={newSeriesName}
-                  onChange={(e) => setNewSeriesName(e.target.value)}
-                  placeholder="Tên bộ truyện..."
-                  className="rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 sm:col-span-2"
-                />
-                <select
-                  value={newReadingDir}
-                  onChange={(e) => setNewReadingDir(e.target.value as ReadingDirection)}
-                  className="rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
-                >
-                  <option value="rtl">Manga (phải → trái)</option>
-                  <option value="ltr">Comic / Manhua (trái → phải)</option>
-                  <option value="vertical">Webtoon (cuộn dọc)</option>
-                </select>
-                <select
-                  value={newSourceLang}
-                  onChange={(e) => setNewSourceLang(e.target.value)}
-                  className="rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
-                >
-                  <option value="auto">Tự động (AI đa ngôn ngữ)</option>
-                  <option value="ja">Tiếng Nhật</option>
-                  <option value="zh">Tiếng Trung</option>
-                  <option value="ko">Tiếng Hàn</option>
-                  <option value="en">Tiếng Anh</option>
-                </select>
-              </div>
-              <button
-                type="button"
-                onClick={handleCreateSeries}
-                disabled={!newSeriesName.trim()}
-                className="mt-2.5 inline-flex items-center gap-1.5 rounded-md bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-40"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Tạo bộ truyện
-              </button>
-            </div>
-          </div>
-        </section>
-
+      {!series ? (
+        <div className="rounded-xl border border-dashed border-zinc-700 p-6 text-center text-sm text-zinc-400">
+          Chưa có bộ truyện. <button type="button" className="text-indigo-300 underline" onClick={() => setActiveTab("library")}>Tạo ở Thư viện</button> rồi quay lại.
+        </div>
+      ) : null}
         <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-white">2. Nhập chương</h3>
+            <h3 className="text-sm font-semibold text-white">Thêm chương vào “{series?.name ?? "…"}”</h3>
             <div className="flex rounded-lg bg-zinc-950 p-0.5 text-xs">
               <button
                 type="button"
@@ -430,29 +305,12 @@ export function ImportView() {
             )}
           </div>
         </section>
-      </div>
 
-      {/* Row 2: Chapters + Pages grid */}
+      {/* Pages of the chapter chosen in the header */}
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-sm font-semibold text-white">
-            Danh sách trang ({pages.length})
-          </h3>
-          {chapters.length > 0 && (
-            <select
-              value={selectedChapterId ?? ""}
-              onChange={(e) => setSelectedChapterId(e.target.value || null)}
-              className="rounded-md border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100"
-            >
-              {chapters.map((ch) => (
-                <option key={ch.id} value={ch.id}>
-                  Chương {ch.number}
-                  {ch.title ? ` — ${ch.title}` : ""} ({ch.page_count} trang)
-                </option>
-              ))}
-            </select>
-          )}
-        </div>
+        <h3 className="text-sm font-semibold text-white">
+          {selectedChapter ? `Chương ${selectedChapter.number} · ` : ""}Danh sách trang ({pages.length})
+        </h3>
 
         {selectedChapter && (
           <div className="mt-3 rounded-lg border border-indigo-500/30 bg-indigo-500/5 p-3">
@@ -465,7 +323,7 @@ export function ImportView() {
 
         {pages.length === 0 ? (
           <p className="mt-4 text-xs text-zinc-500">
-            Chưa có trang nào. Hãy chọn bộ truyện rồi dán link web hoặc chọn thư mục / .zip / .cbz ở trên.
+            Chưa có trang nào. Dán link web hoặc chọn thư mục / .zip / .cbz ở trên.
           </p>
         ) : (
           <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6">
@@ -507,8 +365,8 @@ export function ImportView() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleDeletePage(page.id)}
-                      title="Xóa trang quảng cáo"
+                      onClick={() => handleDeletePage(page.id, index + 1)}
+                      title="Xóa trang"
                       className="rounded p-1 text-zinc-400 hover:bg-red-500/20 hover:text-red-300"
                     >
                       <Trash2 className="h-3 w-3" />
