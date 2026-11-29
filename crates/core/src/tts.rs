@@ -664,7 +664,11 @@ pub async fn synthesize_segment_tts(
     crate::project::validate_tts(&cfg)?;
     let spoken_text = pronunciation_text(
         &seg.text,
-        &series.project_settings.pronunciations,
+        &crate::language::spoken_rules(
+            &series.project_settings.language,
+            &series.project_settings.pronunciations,
+            &characters,
+        ),
         &characters,
     );
 

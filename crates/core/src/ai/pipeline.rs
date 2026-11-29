@@ -15,6 +15,7 @@ use crate::db::{
     update_script_segment,
 };
 use crate::job::{JobEngine, JobError, ResourceKind};
+use crate::language::{WritingTask, system_prompt};
 use crate::models::{
     AudioMode, BudgetConfig, ChapterMetadataSuggestion, FilterPanelsResult, FilteredPanelReason,
     JobStatus, NewScriptSegment, PanelBbox, PanelRecord, PipelineStep, ScenePanelSummary,
@@ -737,6 +738,11 @@ pub async fn run_translate_chapter(
     }
 
     let prompt = load_prompt("translate");
+    let system = system_prompt(
+        &prompt.text,
+        &series.project_settings.language,
+        WritingTask::Translation,
+    );
     let schema = json!({
         "type": "object",
         "properties": {
@@ -789,7 +795,7 @@ pub async fn run_translate_chapter(
                     profile.provider.as_str(),
                     profile.model,
                     profile.temperature,
-                    prompt.text,
+                    system,
                     series.glossary_json,
                     payload(&u.items)
                 )
@@ -804,6 +810,7 @@ pub async fn run_translate_chapter(
     for ((unit, (key, input_hash)), reused) in units.iter().zip(&keys).zip(reused) {
         let (provider, prompt, profile, series) = (&provider, &prompt, &profile, &series);
         let (schema, payload, budgets) = (&schema, &payload, &settings.budgets);
+        let system = &system;
         jobs.push(async move {
             let task = move |job_id: String| async move {
                 let recorder = RecordingProvider {
@@ -817,7 +824,7 @@ pub async fn run_translate_chapter(
                     unit.items.clone(),
                     |chunk, _done| UnifiedRequest {
                         model: profile.model.clone(),
-                        system: prompt.text.clone(),
+                        system: system.clone(),
                         messages: vec![ChatMessage {
                             role: "user".into(),
                             parts: vec![ContentPart {
@@ -1081,6 +1088,11 @@ pub async fn run_generate_script_confirmed(
     let total_words = (target_minutes * 155.0).round().max(1.0) as usize;
 
     let prompt = load_prompt("script");
+    let system = system_prompt(
+        &prompt.text,
+        &series.project_settings.language,
+        WritingTask::Narration,
+    );
     let schema = json!({
         "type": "object",
         "properties": {
@@ -1158,7 +1170,7 @@ pub async fn run_generate_script_confirmed(
             let identity = json!({
                 "provider": profile.provider.as_str(),
                 "model": profile.model,
-                "prompt": prompt.text,
+                "prompt": system,
                 "audio_mode": "narration",
                 "direct_opening": direct_opening,
                 "temperature": profile.temperature,
@@ -1222,6 +1234,7 @@ pub async fn run_generate_script_confirmed(
                 (&schema, &chapter, &pages, &chapter_panel_ids);
             let (characters_json, prev_text, tail) = (&characters_json, &prev_text, &tail);
             let (material, words_for) = (&material, &words_for);
+            let system = &system;
             async move {
                 let recorder = RecordingProvider {
                     inner: provider,
@@ -1269,7 +1282,7 @@ pub async fn run_generate_script_confirmed(
                         );
                         UnifiedRequest {
                             model: profile.model.clone(),
-                            system: prompt.text.clone(),
+                            system: system.clone(),
                             messages: vec![ChatMessage {
                                 role: "user".into(),
                                 parts: vec![ContentPart {
@@ -1456,6 +1469,12 @@ pub async fn rewrite_script_segment(
         .iter()
         .find(|s| s.id == segment_id)
         .ok_or_else(|| anyhow!("Script segment not found: {segment_id}"))?;
+    let chapter = get_chapter_by_id(pool, chapter_id)
+        .await?
+        .ok_or_else(|| anyhow!("Chapter not found: {chapter_id}"))?;
+    let series = get_series_by_id(pool, &chapter.series_id)
+        .await?
+        .ok_or_else(|| anyhow!("Series not found: {}", chapter.series_id))?;
 
     let job_id = engine
         .enqueue_job(
@@ -1474,7 +1493,11 @@ pub async fn rewrite_script_segment(
 
     let req = UnifiedRequest {
         model: profile.model.clone(),
-        system: "You are a Vietnamese YouTube comic narration editor. Rewrite only the provided segment according to the user's instruction. Return JSON `{ \"text\": \"...\" }`.".into(),
+        system: system_prompt(
+            "You are a Vietnamese YouTube comic narration editor. Rewrite only the provided segment according to the user's instruction. Return JSON `{ \"text\": \"...\" }`.",
+            &series.project_settings.language,
+            WritingTask::Narration,
+        ),
         messages: vec![ChatMessage {
             role: "user".into(),
             parts: vec![ContentPart {

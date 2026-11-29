@@ -62,6 +62,16 @@ Cache local mới có chính sách `strict-v1` và xác nhận engine/giọng t�
 
 Khi chỉnh cao độ sau chuẩn hóa loudness, app đưa âm thanh về 48 kHz ngay sau `loudnorm` rồi mới dùng `asetrate`: `loudnorm` có thể nâng nội bộ lên 192 kHz, nên bỏ bước này sẽ khiến audio chậm/trầm khoảng 4 lần. Cache VieNeu trước bản sửa và cache API có chỉnh cao độ trước bản sửa được tách phiên bản để tránh dùng lại audio sai. Bài test FFmpeg kiểm tra cả thời lượng lẫn tần số thật; bài test VieNeu offline dùng đoạn khoảng 50 tiếng có nhãn hồi hộp và kiểm tra giới hạn thời lượng.
 
+## Ngôn ngữ và giọng điệu
+
+**Cài đặt dự án → Phong cách AI → Ngôn ngữ & giọng điệu** chỉnh cách AI nói trong bản dịch, kịch bản kể chuyện và nút viết lại đoạn: phương ngữ (Bắc, Trung, Nam, Tây), từ lóng/trend, giọng láo cá, teencode, mức chửi thề 0–3, danh sách từ trend tự thêm và từ cấm. Có ba nút chọn nhanh. Khi bật, phần này được ưu tiên hơn ô từ lóng và cách dùng từ.
+
+- Lời dịch lồng tiếng chỉ đổi cách nói, giữ nghĩa và theo tính cách người nói. Tóm tắt chương và tiêu đề/mô tả YouTube không dùng từ tục.
+- Luôn cấm miệt thị vùng miền, dân tộc, giới tính, tôn giáo, khuyết tật; tả tình dục; xúc phạm người thật.
+- Chữ viết tắt quen thuộc (ko, đc, vk, vl…) được đổi sang chữ đầy đủ khi tạo giọng; phụ đề giữ nguyên. Từ điển phát âm và tên nhân vật được ưu tiên.
+- Đổi cài đặt không tự sửa chương cũ. Chạy lại Dịch rồi Tạo kịch bản và giọng đọc; câu và đoạn sửa tay được giữ. Ở chế độ kể chuyện, **Tạo toàn bộ video** giữ kịch bản đã đủ, nên cần tạo lại kịch bản ở Bước 7. Bước Hiểu ảnh không phải chạy lại.
+- Đây là chỉ dẫn cho model: model hoặc proxy có thể nói giảm từ nặng. YouTube có thể giới hạn video chửi thề. Phương ngữ chỉ đổi từ ngữ, không đổi chất giọng TTS.
+
 ## Tạo toàn bộ video và tự động lấy chương mới
 
 **Cài đặt dự án → Tự động** lưu lựa chọn dựng video của bộ truyện: tách khung, xóa chữ, OCR local hay AI Vision, thời lượng mục tiêu, chuyển động khung, phụ đề, nhạc nền, logo và đẩy Google Drive. Giọng đọc, chế độ audio và phong cách lấy từ các mục còn lại. Phải nhấn **Lưu cài đặt dự án**; thay đổi chưa lưu không được dùng.

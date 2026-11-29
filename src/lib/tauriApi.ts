@@ -16,6 +16,17 @@ export interface ProjectSettings {
   tts: TtsConfig;
   pronunciations: Pronunciation[];
   automation: AutomationSettings;
+  language: LanguageStyle;
+}
+export type Region = "standard" | "northern" | "central" | "southern" | "mekong";
+export interface LanguageStyle {
+  region: Region;
+  trend_slang: boolean;
+  teencode: boolean;
+  cheeky: boolean;
+  profanity: number;
+  phrases: Array<{ phrase: string; meaning: string }>;
+  avoid: string;
 }
 export interface AutomationSettings {
   split_panels: boolean;

@@ -358,6 +358,7 @@ pub struct ProjectSettings {
     pub tts: TtsConfig,
     pub pronunciations: Vec<Pronunciation>,
     pub automation: AutomationSettings,
+    pub language: LanguageStyle,
 }
 
 impl Default for ProjectSettings {
@@ -374,8 +375,45 @@ impl Default for ProjectSettings {
             tts: TtsConfig::default(),
             pronunciations: Vec::new(),
             automation: AutomationSettings::default(),
+            language: LanguageStyle::default(),
         }
     }
+}
+
+/// How the AI talks in translations and narration. The default adds nothing to the prompts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LanguageStyle {
+    pub region: Region,
+    /// Slang and catchphrases popular with young people.
+    pub trend_slang: bool,
+    /// Chat abbreviations in the text; speech still says the full words.
+    pub teencode: bool,
+    pub cheeky: bool,
+    /// 0 (none) to 3 (strong, adult audience).
+    pub profanity: u8,
+    /// The user's own trend words.
+    pub phrases: Vec<TrendPhrase>,
+    /// Words the AI must not use.
+    pub avoid: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrendPhrase {
+    pub phrase: String,
+    pub meaning: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Region {
+    #[default]
+    Standard,
+    Northern,
+    Central,
+    Southern,
+    Mekong,
 }
 
 /// Saved choices that take a chapter from imported pages to a finished video in one go.

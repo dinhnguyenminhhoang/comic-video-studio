@@ -59,6 +59,7 @@ pub async fn save_project(
     );
     validate_tts(&settings.tts)?;
     validate_automation(&settings.automation)?;
+    crate::language::validate(&settings.language)?;
     let previous = db::get_series_by_id(pool, series_id)
         .await?
         .context("Không tìm thấy bộ truyện.")?;
@@ -75,6 +76,9 @@ pub async fn save_project(
             != serde_json::to_value(&settings.tts)?
         || serde_json::to_value(&previous.project_settings.pronunciations)?
             != serde_json::to_value(&settings.pronunciations)?
+        // Turning a style on or off changes how abbreviations are spoken.
+        || crate::language::is_active(&previous.project_settings.language)
+            != crate::language::is_active(&settings.language)
     {
         sqlx::query("UPDATE script_segments SET audio_file = NULL, duration_ms = NULL, audio_engine = NULL, audio_voice = NULL, audio_config_json = NULL WHERE chapter_id IN (SELECT id FROM chapters WHERE series_id = ?)")
             .bind(series_id).execute(&mut *tx).await?;

@@ -5,6 +5,7 @@ import { useAppStore } from "../store/useAppStore";
 import { CharactersEditor } from "./CharactersEditor";
 import { TtsSettingsFields } from "./TtsSettingsFields";
 import { AutomationSettingsFields } from "./AutomationSettingsFields";
+import { LanguageStyleFields } from "./LanguageStyleFields";
 import { TriggerSettings } from "./TriggerSettings";
 
 const tabs = [{ id: "context", label: "Ngữ cảnh" }, { id: "characters", label: "Nhân vật" },
@@ -95,6 +96,7 @@ export function ProjectSettingsView() {
             <label className="flex items-center gap-2 text-sm text-zinc-300"><input type="checkbox" checked={settings.allow_slang} onChange={e => updateSettings({ allow_slang: e.target.checked })} />Cho phép từ lóng khi phù hợp</label>
             <label className="block space-y-1 text-xs text-zinc-400">Ghi chú phong cách (style_prompt)<textarea className={inputClass} rows={4} value={draft.style_prompt} onChange={e => update({ style_prompt: e.target.value })} placeholder="Quy tắc riêng về giọng văn, thái độ, nhịp kể…" /></label>
             <label className="block space-y-1 text-xs text-zinc-400">Vài câu mẫu bạn thích<textarea className={inputClass} rows={4} value={settings.sample_lines} onChange={e => updateSettings({ sample_lines: e.target.value })} /></label>
+            <LanguageStyleFields value={settings.language} onChange={language => updateSettings({ language })} />
           </>}
           {tab === "automation" && <AutomationSettingsFields value={settings.automation} onChange={automation => updateSettings({ automation })} />}
           {tab === "voice" && <>
