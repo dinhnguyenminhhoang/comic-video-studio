@@ -14,7 +14,9 @@ use crate::db::{
     list_script_segments, record_api_call, save_generated_script, slugify, update_chapter_summary,
     update_script_segment,
 };
-use crate::job::{JobEngine, JobError, ResourceKind};
+use crate::job::{
+    JobEngine, JobError, ResourceKind, is_connection_error, is_transient_error,
+};
 use crate::language::{WritingTask, system_prompt};
 use crate::models::{
     AudioMode, BudgetConfig, ChapterMetadataSuggestion, FilterPanelsResult, FilteredPanelReason,
@@ -45,12 +47,16 @@ fn require_profile(profiles: &HashMap<String, TaskProfile>, key: &str) -> Result
     Ok(p.clone())
 }
 
+/// Pause before asking again when there was no answer; short outages need longer than a back-off.
+const RECONNECT_DELAY_SECS: u64 = 10;
+
 fn classify_llm_error(err: anyhow::Error) -> JobError {
     let msg = err.to_string();
-    if msg.contains("HTTP 429") || msg.contains("HTTP 5") || msg.contains("timeout") {
+    let chain = format!("{err:#}");
+    if is_transient_error(&chain) {
         JobError::Retryable {
             message: msg,
-            retry_after_secs: None,
+            retry_after_secs: is_connection_error(&chain).then_some(RECONNECT_DELAY_SECS),
         }
     } else {
         JobError::Permanent(msg)
@@ -1076,6 +1082,8 @@ pub async fn run_generate_script_confirmed(
     if units.is_empty() {
         return Err(anyhow!("Chương chưa có trang ảnh nào."));
     }
+
+    crate::db::set_chapter_target_minutes(pool, chapter_id, target_minutes).await?;
 
     // Context budget guard: keep glossary intact, trim older summaries first if large
     let prev_text: String = serde_json::to_string(&prev_summaries)?

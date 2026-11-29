@@ -30,7 +30,7 @@ export function ScriptView() {
   const [segments, setSegments] = useState<ScriptSegmentRecord[]>([]);
   const [audioUrls, setAudioUrls] = useState<Record<string, string>>({});
   const [cost, setCost] = useState<ChapterCostSummary | null>(null);
-  const [targetMinutes, setTargetMinutes] = useState(5);
+  const [chosenMinutes, setChosenMinutes] = useState<{ chapterId: string; value: number } | null>(null);
   const [ttsCfg, setTtsCfg] = useState<TtsConfig>({ ...defaultTtsConfig });
   const [voiceAvailable, setVoiceAvailable] = useState(true);
   const [speakers, setSpeakers] = useState<import("../lib/tauriApi").CharacterRecord[]>([]);
@@ -51,6 +51,10 @@ export function ScriptView() {
   const modeChanged = !!currentChapter && currentChapter.script_audio_mode !== audioMode;
   const selectionChanged = !!currentChapter && currentChapter.story_revision !== currentChapter.script_story_revision;
   const mustRegenerate = modeChanged || selectionChanged;
+  // This session's choice, else what the chapter was last written with, else the series default.
+  const targetMinutes = (chosenMinutes?.chapterId === selectedChapterId ? chosenMinutes?.value : null)
+    ?? currentChapter?.target_minutes ?? currentSeries?.project_settings.automation.target_minutes ?? 5;
+  const minuteChoices = [...new Set([3, 5, 8, 12, targetMinutes])].sort((a, b) => a - b);
   const unsaved = Object.values(dirtyIds).some(Boolean);
   const missingAudioCount = segments.filter(s => !s.audio_file).length;
   useEffect(() => {
@@ -205,6 +209,7 @@ export function ScriptView() {
         `Đã tạo xong audio TTS (${ttsCfg.backend}) cho ${updated.length} đoạn (có cache theo hash).`
       );
     } catch (err) {
+      await reloadScript(selectedChapterId).catch(() => {});
       setNotice(`Lỗi tạo TTS cả chương: ${String(err)}`);
     } finally {
       setBusy(false);
@@ -343,13 +348,10 @@ export function ScriptView() {
             <span>Độ dài mục tiêu:</span>
             <select
               value={targetMinutes}
-              onChange={(e) => setTargetMinutes(Number(e.target.value))}
+              onChange={(e) => selectedChapterId && setChosenMinutes({ chapterId: selectedChapterId, value: Number(e.target.value) })}
               className="rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100"
             >
-              <option value={3}>3 phút (nhanh)</option>
-              <option value={5}>5 phút (tiêu chuẩn)</option>
-              <option value={8}>8 phút (chi tiết)</option>
-              <option value={12}>12 phút (phân tích sâu)</option>
+              {minuteChoices.map((m) => <option key={m} value={m}>{m} phút{({ 3: " (nhanh)", 5: " (tiêu chuẩn)", 8: " (chi tiết)", 12: " (phân tích sâu)" } as Record<number, string>)[m] ?? ""}</option>)}
             </select>
           </label>}
           <span className="font-mono text-zinc-500">{segments.length} đoạn</span>

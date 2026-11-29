@@ -11,6 +11,13 @@ App mở ở **Thư viện**. Tại đây tạo, đổi tên, xóa bộ truyện
 - Đổi số chương sẽ đổi tên thư mục chương; bản dịch, giọng đọc, timeline và video được giữ. Đóng video đang phát trước khi đổi hoặc xóa.
 - **Tiến trình tự động** xóa được từng lượt đã kết thúc hoặc dọn cả lịch sử; không đụng tới video. **Xóa theo dõi** ngừng tự động lấy chương, giữ các chương đã tải.
 
+## Khi gọi AI hoặc giọng đọc bị lỗi
+
+- Mất kết nối, quá thời gian, HTTP 429/5xx khi gọi AI được thử lại (tối đa 3 lần; mất kết nối thì chờ 10 giây giữa hai lần).
+- Giọng local/Edge được thử tối đa 5 lần mỗi đoạn, giãn dần. **Tạo TTS cả chương** làm tiếp các đoạn sau khi một đoạn lỗi, dừng khi lỗi 3 đoạn liên tiếp, rồi báo đoạn nào còn thiếu.
+- Bước 7 nhớ thời lượng đã dùng cho từng chương; **Tạo toàn bộ video** cũng dùng giá trị này, chương chưa viết kịch bản thì theo cài đặt bộ truyện.
+- Bước 9 liệt kê trang thiếu lời kể, đoạn chưa có giọng, timeline đã cũ và các trang được bỏ có chủ ý kèm lý do.
+
 ## Cài đặt dùng chung cho bộ truyện
 
 - **Ngữ cảnh:** thể loại, bối cảnh, tóm tắt cốt truyện; sửa được tên, ngôn ngữ gốc và chiều đọc.
@@ -106,7 +113,7 @@ Bật **Tải xong thì tạo video luôn** sẽ phát sinh chi phí API mà kh�
 
 ## Nâng cấp và kiểm thử
 
-Migration `0002_project_audio.sql` bổ sung cấu hình và metadata; `0006_automation.sql` thêm cài đặt theo dõi chương mới và hàng đợi tạo video. `0003_dialogue_delivery_edits.sql` tách chỉnh sửa người nói/cảm xúc khỏi chỉnh sửa bản dịch, để câu chưa dịch vẫn được AI xử lý. Bộ truyện/chương cũ giữ chế độ Kể chuyện, phong cách, đoạn sửa tay và audio hiện tại. Prompt được nhúng vào binary, không phụ thuộc thư mục chạy của bản đóng gói.
+Migration `0002_project_audio.sql` bổ sung cấu hình và metadata; `0007_chapter_target_minutes.sql` lưu thời lượng kịch bản của chương. `0006_automation.sql` thêm cài đặt theo dõi chương mới và hàng đợi tạo video. `0003_dialogue_delivery_edits.sql` tách chỉnh sửa người nói/cảm xúc khỏi chỉnh sửa bản dịch, để câu chưa dịch vẫn được AI xử lý. Bộ truyện/chương cũ giữ chế độ Kể chuyện, phong cách, đoạn sửa tay và audio hiện tại. Prompt được nhúng vào binary, không phụ thuộc thư mục chạy của bản đóng gói.
 
 Kiểm tra: `pnpm.cmd build`, `cargo check --workspace`, `cargo test --workspace`, và `worker/.venv/Scripts/python.exe -m pytest worker/tests -q -p no:cacheprovider --basetemp=worker/.pytest_tmp/project-audio`.
 

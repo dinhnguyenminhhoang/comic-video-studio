@@ -1,3 +1,4 @@
+use crate::job::is_transient_error;
 use crate::db::{
     SqlitePool, get_chapter_by_id, get_series_by_id, list_characters, list_script_segments,
     slugify, update_script_segment_audio_metadata,
@@ -471,6 +472,36 @@ async fn synthesize_local_worker(text: &str, cfg: &TtsConfig, out_path: &Path) -
     }
 }
 
+/// Tries per segment for the local engines; the free Edge service often drops single requests.
+const LOCAL_TTS_TRIES: u64 = 5;
+const LOCAL_TTS_RETRY_STEP_SECS: u64 = 2;
+
+/// Edge answers "no audio" both when it is overloaded and for some requests that then succeed.
+fn is_transient_tts_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    is_transient_error(message)
+        || ["no audio was received", "không trả về audio hợp lệ", "429"]
+            .iter()
+            .any(|marker| lower.contains(marker))
+}
+
+async fn synthesize_local_with_retry(text: &str, cfg: &TtsConfig, out_path: &Path) -> Result<()> {
+    let mut attempt = 1;
+    loop {
+        match synthesize_local_worker(text, cfg, out_path).await {
+            Err(error)
+                if attempt < LOCAL_TTS_TRIES && is_transient_tts_error(&format!("{error:#}")) =>
+            {
+                tracing::warn!("Speech attempt {attempt} failed, retrying: {error:#}");
+                let wait = attempt * LOCAL_TTS_RETRY_STEP_SECS;
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Post-processes raw WAV with FFmpeg: 48 kHz mono, silence trim, loudnorm (-16 LUFS).
 /// If FFmpeg is not yet installed on the machine, copies the raw WAV cleanly as-is.
 async fn postprocess_wav_with_ffmpeg(
@@ -770,7 +801,7 @@ pub async fn synthesize_segment_tts(
                                         .await
                                         .map_err(|e| {
                                             let msg = e.to_string();
-                                            if msg.contains("HTTP 429") || msg.contains("HTTP 5") {
+                                            if is_transient_error(&msg) {
                                                 JobError::Retryable {
                                                     message: msg,
                                                     retry_after_secs: None,
@@ -788,7 +819,7 @@ pub async fn synthesize_segment_tts(
                                         .await
                                         .map_err(|e| {
                                             let msg = e.to_string();
-                                            if msg.contains("HTTP 429") || msg.contains("HTTP 5") {
+                                            if is_transient_error(&msg) {
                                                 JobError::Retryable {
                                                     message: msg,
                                                     retry_after_secs: None,
@@ -801,24 +832,9 @@ pub async fn synthesize_segment_tts(
                                     .map_err(|e| JobError::Permanent(e.to_string()))?;
                             }
                             TtsBackend::Local => {
-                                synthesize_local_worker(&text, &cfg, &raw_tmp)
+                                synthesize_local_with_retry(&text, &cfg, &raw_tmp)
                                     .await
-                                    .map_err(|e| {
-                                        let message = e.to_string();
-                                        let lower = message.to_lowercase();
-                                        if lower.contains("timeout")
-                                            || lower.contains("timed out")
-                                            || lower.contains("connect")
-                                            || lower.contains("429")
-                                        {
-                                            JobError::Retryable {
-                                                message,
-                                                retry_after_secs: None,
-                                            }
-                                        } else {
-                                            JobError::Permanent(message)
-                                        }
-                                    })?;
+                                    .map_err(|e| JobError::Permanent(e.to_string()))?;
                             }
                         }
 
@@ -873,6 +889,8 @@ pub async fn synthesize_segment_tts(
     Ok(updated)
 }
 
+const MAX_FAILURES_IN_A_ROW: usize = 3;
+
 pub async fn synthesize_chapter_tts(
     pool: &SqlitePool,
     ws: &Workspace,
@@ -884,10 +902,34 @@ pub async fn synthesize_chapter_tts(
     if segments.is_empty() {
         return Err(anyhow!("Chương chưa có đoạn kịch bản nào để tạo TTS."));
     }
-    let mut out = Vec::with_capacity(segments.len());
-    for seg in segments {
-        let updated = synthesize_segment_tts(pool, ws, engine, chapter_id, &seg.id, cfg).await?;
-        out.push(updated);
+    let total = segments.len();
+    let mut out = Vec::with_capacity(total);
+    let mut failed = Vec::new();
+    let mut last_error = String::new();
+    let mut in_a_row = 0;
+    for (position, seg) in segments.into_iter().enumerate() {
+        match synthesize_segment_tts(pool, ws, engine, chapter_id, &seg.id, cfg).await {
+            Ok(updated) => {
+                in_a_row = 0;
+                out.push(updated);
+            }
+            Err(error) => {
+                failed.push((position + 1).to_string());
+                last_error = error.to_string();
+                in_a_row += 1;
+                // Several in a row means the engine or its setup is broken, not one request.
+                if in_a_row >= MAX_FAILURES_IN_A_ROW {
+                    break;
+                }
+            }
+        }
+    }
+    if !failed.is_empty() {
+        return Err(anyhow!(
+            "Tạo được {}/{total} đoạn (phần xong đã lưu). Lỗi ở đoạn {}: {last_error}\nBấm “Tạo TTS cả chương” lần nữa để làm tiếp phần còn thiếu.",
+            out.len(),
+            failed.join(", ")
+        ));
     }
     Ok(out)
 }

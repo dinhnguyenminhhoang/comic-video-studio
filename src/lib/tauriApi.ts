@@ -209,8 +209,17 @@ export interface Chapter {
   story_revision: number;
   script_story_revision: number;
   page_count: number;
+  target_minutes: number | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface ChapterCoverage {
+  total_pages: number;
+  unnarrated_pages: number[];
+  skipped_pages: Array<{ page: number; reason: string }>;
+  segments_without_audio: number;
+  timeline_outdated: boolean;
 }
 
 export interface ChapterOverview {
@@ -666,6 +675,8 @@ export const tauriApi = {
     invoke<TimelineDocument>("build_chapter_timeline", { chapterId }),
   getChapterTimeline: (chapterId: string) =>
     invoke<TimelineDocument | null>("get_chapter_timeline", { chapterId }),
+  getChapterCoverage: (chapterId: string) =>
+    invoke<ChapterCoverage>("get_chapter_coverage", { chapterId }),
   saveChapterTimeline: (timeline: TimelineDocument) =>
     invoke<TimelineDocument>("save_chapter_timeline", { timeline }),
   generateChapterSrt: (chapterId: string) =>

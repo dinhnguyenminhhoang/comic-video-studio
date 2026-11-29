@@ -32,6 +32,30 @@ pub enum JobError {
     Cancelled,
 }
 
+/// Whether the request got no answer at all, for example while a proxy is unreachable.
+pub fn is_connection_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    [
+        "error sending request",
+        "error decoding response body",
+        "connection reset",
+        "connection refused",
+        "connection closed",
+        "cannot connect",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// Failures that usually pass on their own: no answer, a time-out, a rate limit or a server error.
+pub fn is_transient_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    is_connection_error(message)
+        || ["http 429", "http 5", "timeout", "timed out"]
+            .iter()
+            .any(|marker| lower.contains(marker))
+}
+
 #[derive(Debug, Clone)]
 pub struct RetryPolicy {
     pub max_attempts: u32,

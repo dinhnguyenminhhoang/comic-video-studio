@@ -418,7 +418,9 @@ async fn produce_chapter(
             ws,
             engine,
             chapter_id,
-            project.automation.target_minutes,
+            chapter
+                .target_minutes
+                .unwrap_or(project.automation.target_minutes),
             RunMode::MissingOnly,
             confirm_overwrite,
         )

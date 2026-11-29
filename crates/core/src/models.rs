@@ -188,8 +188,30 @@ pub struct Chapter {
     pub story_revision: i64,
     pub script_story_revision: i64,
     pub page_count: i64,
+    /// Narration length last used for this chapter.
+    pub target_minutes: Option<f32>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// A page that was deliberately left out of the video.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkippedPage {
+    /// 1-based position in the chapter.
+    pub page: usize,
+    pub reason: String,
+}
+
+/// What would be missing from a chapter's video.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChapterCoverage {
+    pub total_pages: usize,
+    /// Kept pages with at least one frame that no script segment covers.
+    pub unnarrated_pages: Vec<usize>,
+    pub skipped_pages: Vec<SkippedPage>,
+    pub segments_without_audio: usize,
+    /// The saved timeline no longer matches the script and audio.
+    pub timeline_outdated: bool,
 }
 
 /// A chapter with how far its production has got.

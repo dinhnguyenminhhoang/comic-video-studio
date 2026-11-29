@@ -27,6 +27,7 @@ import {
   type TimelineDocument,
 } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
+import { CoverageNotice } from "./CoverageNotice";
 
 const MOTION_OPTIONS: Array<{ value: MotionPreset; label: string }> = [
   { value: "static", label: "Giữ nguyên khung (Tĩnh - mặc định)" },
@@ -237,12 +238,7 @@ export function TimelineView() {
         </div>
       )}
 
-      {timeline && chapterPageCount > 1 && coveredPages < chapterPageCount && (
-        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs text-amber-200">
-          ⚠️ Timeline hiện mới dùng ảnh của <strong>{coveredPages}/{chapterPageCount} trang</strong> ({totalClips} khung).
-          Hãy bấm <strong>Đồng bộ Timeline</strong> (hoặc chạy lại <strong>Bước 5 → Bước 7</strong> nếu trước đó bạn mới tách khung 1 trang) để lấy đủ cả {chapterPageCount} trang!
-        </div>
-      )}
+      <CoverageNotice chapterId={selectedChapterId} revision={timeline} />
 
       {/* Top toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">

@@ -981,6 +981,17 @@ async fn get_chapter_timeline(
 }
 
 #[tauri::command]
+async fn get_chapter_coverage(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<pipeline_core::models::ChapterCoverage, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::timeline::chapter_coverage(&ctx.pool, &ctx.workspace, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn save_chapter_timeline(
     state: State<'_, AppState>,
     timeline: TimelineDocument,
@@ -1399,6 +1410,7 @@ pub fn run() {
             build_chapter_timeline,
             get_chapter_timeline,
             save_chapter_timeline,
+            get_chapter_coverage,
             generate_chapter_srt,
             render_chapter_video,
             get_google_drive_status,

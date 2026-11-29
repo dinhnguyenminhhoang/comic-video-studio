@@ -1,11 +1,12 @@
 use crate::db::{SqlitePool, get_chapter_by_id, get_series_by_id, list_script_segments, slugify};
 use crate::image_ops::page_artifact_paths;
 use crate::models::{
-    MotionPreset, Page, PanelBbox, TimelineClip, TimelineDocument, TimelineSegment,
+    ChapterCoverage, MotionPreset, Page, PanelBbox, SkippedPage, TimelineClip, TimelineDocument,
+    TimelineSegment,
 };
 use crate::workspace::{Workspace, write_atomic};
 use anyhow::{Result, anyhow};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const DEFAULT_PAUSE_MS: u64 = 300;
@@ -225,6 +226,72 @@ pub async fn build_chapter_timeline(
 
     save_chapter_timeline(pool, ws, &doc).await?;
     Ok(doc)
+}
+
+/// Which pages the video would be missing, and whether the timeline still matches.
+pub async fn chapter_coverage(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+) -> Result<ChapterCoverage> {
+    let pages = crate::db::list_pages(pool, chapter_id, ws.root()).await?;
+    let story = crate::story::load_story_material(pool, ws, chapter_id).await?;
+    let segments = list_script_segments(pool, chapter_id).await?;
+    let narrated: HashSet<&str> = segments
+        .iter()
+        .flat_map(|s| s.panel_ids.iter().map(String::as_str))
+        .collect();
+
+    let mut unnarrated_pages = Vec::new();
+    let mut skipped_pages = Vec::new();
+    for (position, page) in pages.iter().enumerate() {
+        if !story.pages.iter().any(|p| p.id == page.id) {
+            let reasons: BTreeSet<&str> = story
+                .decisions
+                .iter()
+                .filter(|d| d.excluded && d.page_id == page.id)
+                .map(|d| d.reason.trim())
+                .filter(|r| !r.is_empty())
+                .collect();
+            let reason = if reasons.is_empty() {
+                "Phần không thuộc diễn biến truyện".to_string()
+            } else {
+                reasons.into_iter().collect::<Vec<_>>().join("; ")
+            };
+            skipped_pages.push(SkippedPage {
+                page: position + 1,
+                reason,
+            });
+            continue;
+        }
+        let mut panels = story
+            .panels
+            .iter()
+            .filter(|p| p.page_id == page.id)
+            .peekable();
+        let covered = if panels.peek().is_none() {
+            narrated.contains(page.id.as_str())
+        } else {
+            panels.all(|p| narrated.contains(p.id.as_str()))
+        };
+        if !covered {
+            unnarrated_pages.push(position + 1);
+        }
+    }
+
+    let timeline_outdated = match load_chapter_timeline(pool, ws, chapter_id).await? {
+        Some(timeline) => validate_timeline_sources(pool, ws, &timeline)
+            .await
+            .is_err(),
+        None => false,
+    };
+    Ok(ChapterCoverage {
+        total_pages: pages.len(),
+        unnarrated_pages,
+        skipped_pages,
+        segments_without_audio: segments.iter().filter(|s| s.audio_file.is_none()).count(),
+        timeline_outdated,
+    })
 }
 
 /// A saved timeline must never render an obsolete script or a superseded audio file.

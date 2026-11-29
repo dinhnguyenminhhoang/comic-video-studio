@@ -257,7 +257,7 @@ pub async fn upsert_chapter(
 pub async fn get_chapter_by_id(pool: &SqlitePool, chapter_id: &str) -> Result<Option<Chapter>> {
     let row = sqlx::query(
         r#"
-        SELECT c.id, c.series_id, c.number, c.title, c.status, c.summary, c.audio_mode, c.script_audio_mode, c.story_revision, c.script_story_revision,
+        SELECT c.id, c.series_id, c.number, c.title, c.status, c.summary, c.audio_mode, c.script_audio_mode, c.story_revision, c.script_story_revision, c.target_minutes,
                c.created_at, c.updated_at,
                (SELECT COUNT(*) FROM pages p WHERE p.chapter_id = c.id) AS page_count
         FROM chapters c
@@ -282,6 +282,9 @@ pub async fn get_chapter_by_id(pool: &SqlitePool, chapter_id: &str) -> Result<Op
         story_revision: r.get("story_revision"),
         script_story_revision: r.get("script_story_revision"),
         page_count: r.get("page_count"),
+        target_minutes: r
+            .get::<Option<f64>, _>("target_minutes")
+            .map(|v| v as f32),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     }))
@@ -290,7 +293,7 @@ pub async fn get_chapter_by_id(pool: &SqlitePool, chapter_id: &str) -> Result<Op
 pub async fn list_chapters_by_series(pool: &SqlitePool, series_id: &str) -> Result<Vec<Chapter>> {
     let rows = sqlx::query(
         r#"
-        SELECT c.id, c.series_id, c.number, c.title, c.status, c.summary, c.audio_mode, c.script_audio_mode, c.story_revision, c.script_story_revision,
+        SELECT c.id, c.series_id, c.number, c.title, c.status, c.summary, c.audio_mode, c.script_audio_mode, c.story_revision, c.script_story_revision, c.target_minutes,
                c.created_at, c.updated_at,
                (SELECT COUNT(*) FROM pages p WHERE p.chapter_id = c.id) AS page_count
         FROM chapters c
@@ -318,6 +321,9 @@ pub async fn list_chapters_by_series(pool: &SqlitePool, series_id: &str) -> Resu
             story_revision: r.get("story_revision"),
             script_story_revision: r.get("script_story_revision"),
             page_count: r.get("page_count"),
+            target_minutes: r
+                .get::<Option<f64>, _>("target_minutes")
+                .map(|v| v as f32),
             created_at: r.get("created_at"),
             updated_at: r.get("updated_at"),
         })
@@ -1079,6 +1085,19 @@ pub async fn list_previous_chapter_summaries(
         .collect();
     out.reverse();
     Ok(out)
+}
+
+pub async fn set_chapter_target_minutes(
+    pool: &SqlitePool,
+    chapter_id: &str,
+    minutes: f32,
+) -> Result<()> {
+    sqlx::query("UPDATE chapters SET target_minutes = ? WHERE id = ?")
+        .bind(minutes)
+        .bind(chapter_id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn update_chapter_summary(
