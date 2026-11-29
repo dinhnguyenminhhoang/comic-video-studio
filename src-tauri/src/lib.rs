@@ -1,5 +1,6 @@
 use pipeline_core::Workspace;
 use pipeline_core::automation::{Automation, list_runs as core_list_auto_runs};
+use pipeline_core::compilation::{Compilation, SeriesGrouping};
 use pipeline_core::ai::pipeline::{
     RunMode, filter_non_story_panels_chapter,
     generate_chapter_metadata as core_generate_chapter_metadata,
@@ -1380,9 +1381,73 @@ async fn get_series_trigger(
 async fn save_series_trigger(
     state: State<'_, AppState>,
     config: SeriesTriggerConfig,
+    grouping: SeriesGrouping,
 ) -> Result<SeriesTrigger, String> {
     let ctx = state.get_or_init().await?;
-    pipeline_core::trigger::save_trigger(&ctx.pool, &config)
+    pipeline_core::compilation::save_follow_settings(&ctx.pool, &config, &grouping)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_series_grouping(
+    state: State<'_, AppState>,
+    series_id: String,
+) -> Result<SeriesGrouping, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::compilation::get_grouping(&ctx.pool, &series_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_compilations(state: State<'_, AppState>) -> Result<Vec<Compilation>, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::compilation::list_compilations(&ctx.pool, &ctx.workspace)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn create_compilations(
+    state: State<'_, AppState>,
+    series_id: String,
+    from: f64,
+    to: f64,
+    step: Option<u32>,
+) -> Result<Vec<Compilation>, String> {
+    let ctx = state.get_or_init().await?;
+    ctx.automation
+        .create_compilations(&series_id, from, to, step)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn retry_compilation(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let ctx = state.get_or_init().await?;
+    ctx.automation
+        .retry_compilation(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cancel_compilation(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let ctx = state.get_or_init().await?;
+    ctx.automation
+        .cancel_compilation(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_compilation(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<String>, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::compilation::delete(&ctx.pool, &ctx.workspace, &id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -1705,6 +1770,12 @@ pub fn run() {
             delete_chapter_video,
             delete_auto_runs,
             delete_series_trigger,
+            get_series_grouping,
+            list_compilations,
+            create_compilations,
+            retry_compilation,
+            cancel_compilation,
+            delete_compilation,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

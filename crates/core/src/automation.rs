@@ -3,6 +3,7 @@ use crate::Workspace;
 use crate::ai::pipeline::{
     RunMode, run_generate_script_confirmed, run_translate_chapter, run_vision_scene_chapter,
 };
+use crate::compilation::{self, Compilation, Readiness};
 use crate::db::{self, SqlitePool};
 use crate::gdrive::{get_google_drive_status, upload_chapter_render_to_drive};
 use crate::image_ops::{
@@ -527,6 +528,9 @@ impl Automation {
 
     /// Produces the oldest queued chapter. Returns `false` when the queue is empty.
     pub async fn run_next(&self) -> Result<bool> {
+        if self.advance_compilation().await? {
+            return Ok(true);
+        }
         let next: Option<(String, String, bool)> = sqlx::query_as(
             "SELECT id, chapter_id, confirm_overwrite FROM auto_runs WHERE status = 'queued' ORDER BY rowid LIMIT 1",
         )
@@ -547,6 +551,106 @@ impl Automation {
         self.active.lock().unwrap().remove(&run_id);
         result?;
         Ok(true)
+    }
+
+    /// Joins the next group whose chapters are done, or records why it cannot be joined.
+    async fn advance_compilation(&self) -> Result<bool> {
+        let Some((item, state)) = compilation::next_actionable(&self.pool, &self.ws).await? else {
+            return Ok(false);
+        };
+        let parts = match state {
+            Readiness::Waiting => return Ok(false),
+            Readiness::Blocked { error, retryable } => {
+                compilation::set_blocked(&self.pool, &item.id, "waiting", &error, retryable)
+                    .await?;
+                return Ok(true);
+            }
+            Readiness::Ready(parts) => parts,
+        };
+        // Registered before claiming so that a cancel can never fall between the two.
+        let token = CancellationToken::new();
+        self.active
+            .lock()
+            .unwrap()
+            .insert(item.id.clone(), token.clone());
+        let result = async {
+            if !compilation::claim(&self.pool, &item.id).await? {
+                return Ok(());
+            }
+            let merged = tokio::select! {
+                result = compilation::merge(&self.pool, &self.ws, &item, &parts) => result,
+                _ = token.cancelled() => Err(anyhow!("Đã hủy.")),
+            };
+            match merged {
+                Ok(()) => Ok(()),
+                Err(_) if token.is_cancelled() => {
+                    sqlx::query("UPDATE compilations SET status = 'cancelled', finished_at = datetime('now') WHERE id = ? AND status = 'merging'")
+                        .bind(&item.id)
+                        .execute(&self.pool)
+                        .await?;
+                    Ok(())
+                }
+                Err(error) => {
+                    let error = redact_secrets(&format!("Ghép video lỗi: {error:#}"));
+                    compilation::set_blocked(&self.pool, &item.id, "merging", &error, true).await
+                }
+            }
+        }
+        .await;
+        self.active.lock().unwrap().remove(&item.id);
+        result.map(|()| true)
+    }
+
+    /// Joins chapters chosen by the user.
+    pub async fn create_compilations(
+        &self,
+        series_id: &str,
+        from: f64,
+        to: f64,
+        step: Option<u32>,
+    ) -> Result<Vec<Compilation>> {
+        let created =
+            compilation::create_manual(&self.pool, &self.ws, series_id, from, to, step).await?;
+        self.wake.notify_one();
+        Ok(created)
+    }
+
+    pub async fn retry_compilation(&self, id: &str) -> Result<()> {
+        compilation::retry(&self.pool, &self.ws, id).await?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Stops a group and the chapter productions it is waiting for.
+    pub async fn cancel_compilation(&self, id: &str) -> Result<bool> {
+        if compilation::mark_cancelled(&self.pool, id).await? {
+            let item = compilation::get_compilation(&self.pool, id).await?;
+            for chapter_id in &item.chapter_ids {
+                // A chapter that another waiting group needs keeps its run.
+                let shared: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM compilations WHERE status = 'waiting' AND instr(chapter_ids_json, ?) > 0")
+                    .bind(chapter_id)
+                    .fetch_one(&self.pool)
+                    .await?;
+                if shared > 0 {
+                    continue;
+                }
+                let runs: Vec<String> = sqlx::query_scalar("SELECT id FROM auto_runs WHERE chapter_id = ? AND status IN ('queued', 'running')")
+                    .bind(chapter_id)
+                    .fetch_all(&self.pool)
+                    .await?;
+                for run in runs {
+                    self.cancel_run(&run).await?;
+                }
+            }
+            return Ok(true);
+        }
+        match self.active.lock().unwrap().get(id) {
+            Some(token) => {
+                token.cancel();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     async fn run_claimed(
@@ -672,6 +776,9 @@ impl Automation {
     pub async fn run_queue_forever(&self) {
         if let Err(error) = recover_interrupted_runs(&self.pool).await {
             tracing::warn!("Could not recover interrupted runs: {error}");
+        }
+        if let Err(error) = compilation::recover_interrupted(&self.pool).await {
+            tracing::warn!("Could not recover interrupted compilations: {error}");
         }
         loop {
             match self.run_next().await {

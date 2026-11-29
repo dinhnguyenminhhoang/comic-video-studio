@@ -1,0 +1,24 @@
+Task: write and run integration tests for "chapter groups" (several chapters merged into one video) in this Rust workspace. Repository root is the current directory.
+
+You own exactly ONE file: crates/core/tests/chapter_groups.rs (new). Do not create or edit any other file. Product code is out of scope: if a test shows a defect, keep the test, leave it failing and describe the defect (file, line, why). Never edit anything in migrations/ (they are already applied to a real database).
+
+Code under test: crates/core/src/compilation.rs, crates/core/src/video_merge.rs, the group parts of crates/core/src/trigger.rs and crates/core/src/automation.rs, the merge guard in library.rs, migrations/0013_chapter_groups.sql.
+Public entry points: compilation::{save_follow_settings, get_grouping, create_manual, list_compilations, get_compilation, retry, recover_interrupted, delete}; automation::Automation::{run_next, check_series, create_compilations, retry_compilation, cancel_compilation, delete_chapter}; video_merge::{merge_videos, merge_srt, time_markers}; trigger::delete_trigger.
+
+Rules:
+- Reuse the fixtures and local mock HTTP site style of crates/core/tests/automation.rs. No new dependencies. No real external hosts, no real API keys, never read or write the user's Windows Credential Manager or real workspace. Use temporary workspaces and remove them. Wrap anything that could hang in tokio::time::timeout.
+- A queued chapter run with no AI model configured fails in preflight; use that for "failed run" cases. A "finished chapter" is a non-empty <chapter render dir>/final_1080p.mp4.
+- For merge tests create tiny clips with the local FFmpeg (lavfi color + sine, h264 + aac, 48 kHz stereo); if FFmpeg/ffprobe is unavailable say so in the report instead of silently passing.
+- Keep it focused; finish well within the time limit. Write the file early and extend it, running as you go.
+
+Acceptance criteria:
+1. merge_videos: identical formats are joined in order, duration equals the sum (about), output .mp4, .srt (cues shifted by earlier durations, renumbered) and chapters.txt (00:00 first) exist, no concat.txt or *.tmp.mp4 left; differing resolution/fps still produces a playable video of the first part's size; a part without audio is an error and leaves no final output. A path containing spaces and an apostrophe works.
+2. save_follow_settings: rejects group_size 0 and 51, negative numbers, start > end, mismatched series; grouped mode forces auto_produce; enabling grouping or changing range_start resets last_chapter; saving again with the same grouping keeps the stored progress even if the passed config has another last_chapter; delete_trigger removes the grouping.
+3. create_manual: selects imported chapters in [from, to] in numeric order (including decimals, excluding chapters without pages), step splits into groups with a shorter last one, more than 50 without step is refused, an empty range is refused, the same group cannot be queued twice while unfinished, runs are queued only for chapters without a video.
+4. Queue: run_next does not merge while a member run is queued/running; all videos present -> merged, status succeeded, video_path exists; a failed member run -> blocked with that chapter's error, even when an older video exists; a cancelled member -> blocked and never auto-retried; retry re-queues only chapters lacking a good result; retry of a succeeded group merges again; cancel_compilation cancels queued member runs but keeps runs another waiting group needs; delete refuses an unfinished group and removes the folder of a finished one; recover_interrupted turns merging back into waiting; delete_chapter is refused while its group is merging; deleting a series removes its groups.
+5. Grouped new-chapter check (list and template modes): downloads exactly group_size chapters from range_start (or the first listed), reuses chapters already imported, creates one compilation with runs and advances last_chapter; a second check downloads nothing while that group is unfinished; an incomplete group waits unless merge_partial or range_end is reached; nothing beyond range_end; a failed download mid-group queues nothing and the next check resumes without re-downloading finished chapters; a blocked retryable group is retried at most 3 times; an error containing "Daily API budget exceeded" is retried without counting; after a successful merge the trigger's next_check_at is due immediately; group_size 1 behaves as before.
+
+Run: cargo test -p pipeline-core --test chapter_groups
+Then once: cargo test --workspace (name each failure and say whether it relates to chapter groups, YouTube publishing, or something else).
+Finally: rustfmt --edition 2024 crates/core/tests/chapter_groups.rs
+Report: coverage per criterion, anything not covered and why, exact test results, defects found.

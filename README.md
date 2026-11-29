@@ -15,6 +15,7 @@ Công nghệ: Tauri 2, Rust, React + TypeScript, Python worker, SQLite, FFmpeg.
 - **Ngôn ngữ & giọng điệu:** phương ngữ, từ trend, teencode, mức chửi thề, từ cấm.
 - **Giọng đọc:** Edge TTS, VieNeu-TTS, OpenAI, Gemini hoặc API tương thích.
 - **Tự động hóa:** một nút tạo video; theo dõi bộ truyện và tải chương mới theo lịch.
+- **Gộp chương:** ghép nhiều chương thành một video theo khoảng A–B, hoặc tự đi từ link bộ truyện theo bước nhảy tới chương mới nhất.
 - **Xuất bản:** phụ đề SRT, nhạc nền, logo, đẩy Google Drive.
 - **Đăng YouTube:** kết nối kênh bằng OAuth, soạn hoặc để AI gợi ý tiêu đề/mô tả/thẻ, tải lên theo phần và tiếp tục được khi gián đoạn, đặt thumbnail, hẹn giờ công khai.
 - **Thumbnail YouTube:** tự ghép ảnh truyện thành 3 bố cục 16:9, chữ tiếng Việt, JPG 3840×2160 dưới 2 MB; chọn ảnh chính trong màn hình Xuất video.
@@ -80,6 +81,10 @@ Làm bước 2 và 3 **trước** bước 5. Phát hiện chữ lại sau khi d�
 
 Cấu hình tại **Cài đặt bộ truyện → Tự động**, theo trang danh sách chương hoặc mẫu link `{n}`.
 
+### Gộp chương
+
+Đặt **Số chương mỗi video** trong tab Tự động để làm lần lượt từng nhóm, hoặc gộp tay ở **Tiến trình tự động**. Chi tiết: [Gộp chương](docs/PROJECT_SETTINGS.md#gộp-chương).
+
 ## Cấu trúc dự án
 
 ```text
@@ -141,7 +146,7 @@ cargo run -p pipeline-cli -- --help
 - Tự động hóa chỉ chạy khi ứng dụng đang mở.
 - Không vượt CAPTCHA/chống bot, không đọc trang dựng nội dung bằng JavaScript.
 - Đăng YouTube phải bấm tay ở bước 10; tạo video tự động không tự đăng. Chưa tải phụ đề SRT lên YouTube.
-- Mỗi chương xuất một video, chưa gộp chương.
+- Video gộp chưa đăng được ở Bước 10, chưa tự tạo thumbnail và chưa tự đẩy Google Drive.
 - Bộ nhớ tự động cần số chương dạng số (ví dụ `12`, `12.5`); chương đặc biệt có tên không được dùng làm ngữ cảnh chương khác. AI dùng model Dịch; kết quả cần được kiểm tra khi thiếu dữ liệu hoặc có suy luận sai.
 - Xóa chữ thủ công phải làm từng trang.
 

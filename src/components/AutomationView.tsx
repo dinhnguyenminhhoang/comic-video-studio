@@ -3,6 +3,7 @@ import { tauriApi, toAssetUrl, type AutoRun, type JobStatus } from "../lib/tauri
 import { autoStepLabel } from "../lib/automation";
 import { confirmDialog } from "../lib/dialog";
 import { useAppStore } from "../store/useAppStore";
+import { CompilationPanel } from "./CompilationPanel";
 
 const STATUS: Record<JobStatus, { label: string; className: string }> = {
   queued: { label: "Đang chờ", className: "bg-zinc-800 text-zinc-300" },
@@ -44,6 +45,7 @@ export function AutomationView() {
   return (
     <div className="space-y-4">
       {notice && <p role="alert" className="rounded-lg bg-red-500/10 p-3 text-sm text-red-200">{notice}</p>}
+      <CompilationPanel />
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h3 className="text-sm font-semibold text-white">Tiến trình tạo video</h3>

@@ -92,6 +92,16 @@ async fn ensure_idle(pool: &SqlitePool, chapter_id: &str) -> Result<()> {
         busy == 0,
         "Chương đang được xử lý hoặc đang chờ trong hàng đợi. Hủy hoặc chờ xong rồi thử lại."
     );
+    let merging: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM compilations WHERE status = 'merging' AND instr(chapter_ids_json, ?) > 0",
+    )
+    .bind(chapter_id)
+    .fetch_one(pool)
+    .await?;
+    ensure!(
+        merging == 0,
+        "Chương đang được ghép video. Chờ ghép xong rồi thử lại."
+    );
     Ok(())
 }
 

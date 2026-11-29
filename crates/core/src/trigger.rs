@@ -1,6 +1,7 @@
 //! Scheduled discovery and download of new chapters for a series.
 use crate::Workspace;
 use crate::automation::{SOURCE_TRIGGER, insert_run};
+use crate::compilation::{self, SeriesGrouping};
 use crate::db::{self, SqlitePool, slugify};
 use crate::models::*;
 use crate::secrets::redact_secrets;
@@ -15,7 +16,7 @@ use sqlx::Row;
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 const NUMBER_PLACEHOLDER: &str = "{n}";
@@ -23,6 +24,7 @@ const MIN_INTERVAL_MINUTES: u32 = 5;
 const MAX_INTERVAL_MINUTES: u32 = 7 * 24 * 60;
 /// Chapter numbers are compared with this tolerance (they have at most two decimals).
 const EPSILON: f64 = 0.0001;
+const DOWNLOAD_PAUSE: Duration = Duration::from_millis(1500);
 
 fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("built-in pattern must compile")
@@ -198,7 +200,7 @@ pub async fn get_trigger(pool: &SqlitePool, series_id: &str) -> Result<Option<Se
     Ok(row.as_ref().map(trigger_from_row))
 }
 
-fn validate_config(config: &SeriesTriggerConfig) -> Result<()> {
+pub(crate) fn validate_config(config: &SeriesTriggerConfig) -> Result<()> {
     let source = config.source_url.trim();
     ensure!(
         !source.contains(char::is_whitespace),
@@ -277,6 +279,10 @@ pub async fn save_trigger(
 
 /// Stops following a series. Downloaded chapters are kept.
 pub async fn delete_trigger(pool: &SqlitePool, series_id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM series_grouping WHERE series_id = ?")
+        .bind(series_id)
+        .execute(pool)
+        .await?;
     sqlx::query("DELETE FROM series_triggers WHERE series_id = ?")
         .bind(series_id)
         .execute(pool)
@@ -292,7 +298,7 @@ pub async fn due_series(pool: &SqlitePool) -> Result<Vec<String>> {
         .await?)
 }
 
-fn chapter_value(number: &str) -> Option<f64> {
+pub(crate) fn chapter_value(number: &str) -> Option<f64> {
     FIRST_NUMBER.find(number)?.as_str().parse().ok()
 }
 
@@ -436,7 +442,11 @@ async fn download_chapter(
 }
 
 /// Moves the high-water mark to a chapter that is dealt with.
-async fn mark_seen(conn: &mut SqliteConnection, series_id: &str, number: f64) -> Result<()> {
+pub(crate) async fn mark_seen(
+    conn: &mut SqliteConnection,
+    series_id: &str,
+    number: f64,
+) -> Result<()> {
     sqlx::query(
         "UPDATE series_triggers SET last_chapter = ?, pending_chapter = NULL WHERE series_id = ?",
     )
@@ -496,6 +506,150 @@ async fn template_chapter_exists(
     Ok(images.len() >= config.min_pages as usize)
 }
 
+/// A chapter that belongs to the next group; without a URL it is already in the library.
+struct Candidate {
+    number: f64,
+    url: Option<String>,
+}
+
+/// The next chapters of a grouped series, and whether its chosen last chapter is reached.
+async fn next_group(
+    pool: &SqlitePool,
+    client: &Client,
+    config: &SeriesTriggerConfig,
+    grouping: &SeriesGrouping,
+) -> Result<(Vec<Candidate>, bool)> {
+    let size = grouping.group_size as usize;
+    let (start, end) = (grouping.range_start, grouping.range_end);
+    let mark = config.last_chapter;
+    let wanted = |n: f64| {
+        mark.is_none_or(|m| n > m + EPSILON)
+            && start.is_none_or(|s| n >= s - EPSILON)
+            && end.is_none_or(|e| n <= e + EPSILON)
+    };
+    let mut group = Vec::new();
+    match config.mode {
+        TriggerMode::List => {
+            let url = Url::parse(&config.source_url)?;
+            let page = fetch_page(client, &url).await?;
+            ensure!(
+                (200..300).contains(&page.status),
+                "Không mở được trang bộ truyện (HTTP {}).",
+                page.status
+            );
+            let links = extract_chapter_links(&page.html, &page.url, &config.link_filter);
+            ensure!(
+                !links.is_empty(),
+                "Không tìm thấy link chương nào. Nhập “Lọc link chương” (một đoạn chung của các link chương), hoặc dùng kiểu Mẫu link. Trang tải danh sách bằng JavaScript thì không đọc được."
+            );
+            let reached_end = end.is_some_and(|e| links.iter().any(|l| l.number >= e - EPSILON));
+            for link in links.into_iter().filter(|l| wanted(l.number)).take(size) {
+                let local =
+                    has_pages(pool, &config.series_id, &format_chapter_number(link.number)).await?;
+                group.push(Candidate {
+                    number: link.number,
+                    url: (!local).then_some(link.url),
+                });
+            }
+            Ok((group, reached_end))
+        }
+        TriggerMode::Template => {
+            let mut next = match mark {
+                Some(mark) => mark.floor() + 1.0,
+                None => start.map_or(1.0, f64::ceil),
+            };
+            next = next.max(start.map_or(0.0, f64::ceil));
+            while group.len() < size && end.is_none_or(|e| next <= e + EPSILON) {
+                let number = format_chapter_number(next);
+                let url = if has_pages(pool, &config.series_id, &number).await? {
+                    None
+                } else {
+                    let url = Url::parse(&config.source_url.replace(NUMBER_PLACEHOLDER, &number))?;
+                    if !template_chapter_exists(client, config, &url)
+                        .await
+                        .with_context(|| format!("Không kiểm tra được chương {number}"))?
+                    {
+                        break;
+                    }
+                    Some(url.to_string())
+                };
+                group.push(Candidate { number: next, url });
+                next += 1.0;
+            }
+            Ok((group, end.is_some_and(|e| next > e + EPSILON)))
+        }
+    }
+}
+
+/// Downloads the next group of a grouped series once the previous group's video is done.
+async fn download_group(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    config: &SeriesTriggerConfig,
+    grouping: &SeriesGrouping,
+    imported: &mut Vec<String>,
+) -> Result<String> {
+    if let Some(message) = compilation::trigger_gate(pool, ws, &config.series_id).await? {
+        return Ok(message);
+    }
+    let client = build_http_client()?;
+    let (group, reached_end) = next_group(pool, &client, config, grouping).await?;
+    let Some(last) = group.last().map(|c| c.number) else {
+        return Ok(match grouping.range_end {
+            Some(end) if reached_end => {
+                format!("Đã gộp xong tới chương {}.", format_chapter_number(end))
+            }
+            _ => "Chưa có chương mới.".into(),
+        });
+    };
+    let size = grouping.group_size as usize;
+    if group.len() < size && !reached_end && !grouping.merge_partial {
+        return Ok(format!(
+            "Chờ đủ {size} chương để gộp (hiện có {}).",
+            group.len()
+        ));
+    }
+    let mut chapters = Vec::with_capacity(group.len());
+    for candidate in &group {
+        let number = format_chapter_number(candidate.number);
+        if let Some(url) = &candidate.url {
+            // Spaced out to be gentle with the site.
+            if !imported.is_empty() {
+                tokio::time::sleep(DOWNLOAD_PAUSE).await;
+            }
+            download_chapter(pool, ws, config, &number, url)
+                .await
+                .map_err(|error| {
+                    anyhow!(
+                        "Chương {number} tải chưa được, sẽ thử lại ở lần kiểm tra sau: {error:#}"
+                    )
+                })?;
+            // Complete: a later failure in this group must not throw it away.
+            set_pending(pool, &config.series_id, None).await?;
+            imported.push(number.clone());
+        }
+        chapters.push(
+            find_chapter(pool, &config.series_id, &number)
+                .await?
+                .with_context(|| format!("Không tìm thấy chương {number} vừa tải."))?,
+        );
+    }
+    // Downloading takes a while: queue nothing if the user changed or stopped it meanwhile.
+    let current = get_trigger(pool, &config.series_id).await?;
+    let unchanged = current.is_some_and(|now| {
+        now.config.last_chapter == config.last_chapter && (now.config.enabled || !config.enabled)
+    });
+    if !unchanged || compilation::get_grouping(pool, &config.series_id).await? != *grouping {
+        return Ok("Cài đặt vừa thay đổi nên chưa xếp hàng dựng video.".into());
+    }
+    compilation::start_trigger_group(pool, ws, &chapters, &config.series_id, last).await?;
+    Ok(format!(
+        "Đã xếp hàng dựng video gộp chương {}–{}.",
+        chapters[0].number,
+        chapters[chapters.len() - 1].number
+    ))
+}
+
 /// Appends every chapter downloaded by this check to `imported`, even when a later one fails.
 async fn find_and_download(
     pool: &SqlitePool,
@@ -504,6 +658,10 @@ async fn find_and_download(
     imported: &mut Vec<String>,
 ) -> Result<String> {
     discard_interrupted_download(pool, ws, &config.series_id).await?;
+    let grouping = compilation::get_grouping(pool, &config.series_id).await?;
+    if grouping.is_grouped() {
+        return download_group(pool, ws, config, &grouping, imported).await;
+    }
     let client = build_http_client()?;
     let highest_local = db::list_chapters_by_series(pool, &config.series_id)
         .await?

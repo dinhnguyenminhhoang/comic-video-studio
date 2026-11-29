@@ -57,6 +57,31 @@ export interface SeriesTriggerConfig {
   auto_produce: boolean;
   last_chapter: number | null;
 }
+/** How the new-chapter check groups chapters into videos. */
+export interface SeriesGrouping {
+  series_id: string;
+  group_size: number;
+  range_start: number | null;
+  range_end: number | null;
+  merge_partial: boolean;
+}
+
+export interface Compilation {
+  id: string;
+  series_id: string;
+  series_name: string;
+  source: "quick" | "trigger";
+  chapter_ids: string[];
+  from_number: string;
+  to_number: string;
+  status: "waiting" | "merging" | "succeeded" | "blocked" | "cancelled";
+  ready_count: number;
+  error: string | null;
+  video_path: string | null;
+  created_at: string;
+  finished_at: string | null;
+}
+
 export interface SeriesTrigger extends SeriesTriggerConfig {
   last_checked_at: number | null;
   next_check_at: number | null;
@@ -829,8 +854,8 @@ export const tauriApi = {
   }) => invoke<GoogleDriveUploadResult>("upload_chapter_to_google_drive", params),
   getSeriesTrigger: (seriesId: string) =>
     invoke<SeriesTrigger | null>("get_series_trigger", { seriesId }),
-  saveSeriesTrigger: (config: SeriesTriggerConfig) =>
-    invoke<SeriesTrigger>("save_series_trigger", { config }),
+  saveSeriesTrigger: (config: SeriesTriggerConfig, grouping: SeriesGrouping) =>
+    invoke<SeriesTrigger>("save_series_trigger", { config, grouping }),
   checkSeriesTrigger: (seriesId: string) =>
     invoke<TriggerCheckResult>("check_series_trigger", { seriesId }),
   startAutoRun: (chapterId: string, confirmOverwrite: boolean) =>
@@ -848,6 +873,14 @@ export const tauriApi = {
   deleteChapterVideo: (chapterId: string, preview540p: boolean) =>
     invoke<void>("delete_chapter_video", { chapterId, preview540p }),
   deleteAutoRuns: (runId: string | null) => invoke<number>("delete_auto_runs", { runId }),
+  getSeriesGrouping: (seriesId: string) =>
+    invoke<SeriesGrouping>("get_series_grouping", { seriesId }),
+  listCompilations: () => invoke<Compilation[]>("list_compilations"),
+  createCompilations: (seriesId: string, from: number, to: number, step: number | null) =>
+    invoke<Compilation[]>("create_compilations", { seriesId, from, to, step }),
+  retryCompilation: (id: string) => invoke<void>("retry_compilation", { id }),
+  cancelCompilation: (id: string) => invoke<boolean>("cancel_compilation", { id }),
+  deleteCompilation: (id: string) => invoke<string | null>("delete_compilation", { id }),
   deleteSeriesTrigger: (seriesId: string) =>
     invoke<void>("delete_series_trigger", { seriesId }),
   listJobs: (chapterId?: string) =>

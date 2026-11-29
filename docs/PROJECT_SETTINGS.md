@@ -159,3 +159,28 @@ Phân tích metadata được lưu độc lập với bản dịch: sửa câu d
 ### Giới hạn của YouTube
 
 Mỗi dự án API có hạn mức riêng (xem *Quotas* trong Cloud Console). Dự án chưa được Google kiểm duyệt có thể bị khóa video ở chế độ riêng tư; khi chế độ thực tế khác chế độ yêu cầu, app hiện cảnh báo.
+
+## Gộp chương
+
+Mỗi chương vẫn được dựng thành `final_1080p.mp4` riêng như bình thường, sau đó các video được nối lại. Chương đã có video không bị dựng lại.
+
+### Tự động từ link (theo bước nhảy)
+
+**Cài đặt bộ truyện → Tự động:** nhập link, đặt **Số chương mỗi video** từ 2 đến 50, tùy chọn **Từ chương** / **Đến chương**, bật **kiểm tra định kỳ**, bấm **Lưu & kiểm tra ngay**.
+
+- App tải đủ một nhóm, xếp hàng dựng từng chương, ghép video, rồi tải nhóm tiếp theo. Hết chương thì chờ chương mới theo chu kỳ kiểm tra.
+- Nhóm tính theo **số lượng chương** theo thứ tự (chương lẻ như 5.5 cũng tính là một chương).
+- Nhóm cuối chưa đủ thì chờ, trừ khi bật tùy chọn dựng video ngắn hơn hoặc đã chạm **Đến chương**.
+- Bật gộp chương hoặc đổi **Từ chương** sẽ làm lại từ chương đó; chương đã có video được dùng lại.
+- Nhóm bị lỗi được tự chạy lại tối đa 3 lần, mỗi chu kỳ một lần. Hết ngân sách ngày thì thử lại ở các chu kỳ sau mà không tính vào 3 lần. Chương do bạn hủy không tự chạy lại.
+- **Hủy** một tập tự động nghĩa là bỏ qua nhóm đó. Muốn dừng hẳn, tắt kiểm tra định kỳ.
+
+### Gộp tay
+
+**Tiến trình tự động → Gộp chương thành một video:** chọn bộ truyện, **Từ chương**, **Đến chương**, tùy chọn **Bước nhảy**. Chỉ gộp chương đã tải; chương thiếu video sẽ được tạo. Một video tối đa 50 chương.
+
+### Kết quả
+
+Trong `series/<bộ>/compilations/<từ>-<đến>-<mã>/`: video `.mp4`, phụ đề `.srt` đã dời mốc thời gian, và `chapters.txt` (mốc `00:00 Chương 1` để dán vào mô tả YouTube). Nếu mọi chương cùng định dạng, video được nối không mã hóa lại; nếu khác (ví dụ đổi bộ mã hóa), toàn bộ được mã hóa lại và lâu hơn. Sửa một chương: render lại chương đó rồi bấm **Ghép lại**.
+
+Thời lượng video gộp bằng tổng các chương; giảm **số phút kể chuyện mỗi chương** nếu video quá dài.

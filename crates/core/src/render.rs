@@ -232,7 +232,7 @@ fn motion_vf_filter(motion: MotionPreset, out_w: u32, out_h: u32, fps: u32, fram
     }
 }
 
-fn video_codec_args(has_nvenc: bool, preview_540p: bool) -> Vec<&'static str> {
+pub(crate) fn video_codec_args(has_nvenc: bool, preview_540p: bool) -> Vec<&'static str> {
     if has_nvenc {
         if preview_540p {
             vec!["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "26"]

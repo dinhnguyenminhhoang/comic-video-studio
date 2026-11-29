@@ -1,4 +1,4 @@
-import type { AutomationSettings, SeriesTriggerConfig } from "./tauriApi";
+import type { AutomationSettings, SeriesGrouping, SeriesTriggerConfig } from "./tauriApi";
 
 const STEP_LABELS: Record<string, string> = {
   preflight: "Kiểm tra cấu hình",
@@ -24,6 +24,10 @@ export function defaultAutomationSettings(): AutomationSettings {
     burn_subtitles: true, bgm_path: null, bgm_volume: 0.12, logo_path: null,
     logo_position: "top_right", logo_opacity: 0.85, upload_drive: true,
   };
+}
+
+export function defaultGrouping(seriesId: string): SeriesGrouping {
+  return { series_id: seriesId, group_size: 1, range_start: null, range_end: null, merge_partial: false };
 }
 
 export function defaultTrigger(seriesId: string): SeriesTriggerConfig {
