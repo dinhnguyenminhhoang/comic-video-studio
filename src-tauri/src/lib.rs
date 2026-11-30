@@ -81,6 +81,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 pub struct AppContext {
     pub workspace: Workspace,
+    _workspace_lock: Arc<std::fs::File>,
     pub pool: SqlitePool,
     pub job_engine: JobEngine,
     pub automation: Automation,
@@ -108,6 +109,7 @@ impl AppState {
                 let root = Workspace::default_root().map_err(|e| e.to_string())?;
                 let ws = Workspace::new(&root);
                 ws.ensure_initialized().map_err(|e| e.to_string())?;
+                let workspace_lock = Arc::new(ws.acquire_application_lock().map_err(|e| e.to_string())?);
                 let cleaned_tmp_files = ws.cleanup_stale_tmp_files().unwrap_or(0);
                 let pool = connect_and_migrate(&ws.db_path())
                     .await
@@ -128,6 +130,7 @@ impl AppState {
 
                 Ok(Arc::new(AppContext {
                     workspace: ws,
+                    _workspace_lock: workspace_lock,
                     pool,
                     job_engine,
                     automation,
@@ -726,6 +729,7 @@ async fn get_story_memory(state: State<'_, AppState>, series_id: String) -> Resu
 #[tauri::command]
 async fn generate_story_memory(state: State<'_, AppState>, chapter_id: String, force: bool) -> Result<pipeline_core::story_memory::ChapterMemory, String> {
     let ctx = state.get_or_init().await?;
+    let _operation = ctx.job_engine.try_begin_chapter_operation(&chapter_id, "ghi Bộ nhớ truyện").map_err(|e| e.to_string())?;
     pipeline_core::story_memory::generate_memory(&ctx.pool, &ctx.workspace, &ctx.job_engine, &chapter_id, force).await.map_err(|e| e.to_string())
 }
 
@@ -830,6 +834,7 @@ async fn run_vision_scene(
     redo_all: bool,
 ) -> Result<Vec<ScenePanelSummary>, String> {
     let ctx = state.get_or_init().await?;
+    let _operation = ctx.job_engine.try_begin_chapter_operation(&chapter_id, "hiểu ảnh").map_err(|e| e.to_string())?;
     run_vision_scene_chapter(
         &ctx.pool,
         &ctx.workspace,
@@ -848,6 +853,7 @@ async fn run_translate(
     redo_all: bool,
 ) -> Result<Vec<TextRegionRecord>, String> {
     let ctx = state.get_or_init().await?;
+    let _operation = ctx.job_engine.try_begin_chapter_operation(&chapter_id, "dịch thoại").map_err(|e| e.to_string())?;
     run_translate_chapter(
         &ctx.pool,
         &ctx.workspace,
@@ -866,6 +872,7 @@ async fn run_vision_translate(
     redo_all: bool,
 ) -> Result<Vec<TextRegionRecord>, String> {
     let ctx = state.get_or_init().await?;
+    let _operation = ctx.job_engine.try_begin_chapter_operation(&chapter_id, "hiểu ảnh và dịch").map_err(|e| e.to_string())?;
     run_vision_translate_chapter(
         &ctx.pool,
         &ctx.workspace,
@@ -897,6 +904,7 @@ async fn run_generate_script(
     confirm_mode_change: Option<bool>,
 ) -> Result<Vec<ScriptSegmentRecord>, String> {
     let ctx = state.get_or_init().await?;
+    let _operation = ctx.job_engine.try_begin_chapter_operation(&chapter_id, "tạo kịch bản").map_err(|e| e.to_string())?;
     run_generate_script_confirmed(
         &ctx.pool,
         &ctx.workspace,
@@ -920,6 +928,7 @@ async fn run_script_with_speech(
     tts: TtsConfig,
 ) -> Result<Vec<ScriptSegmentRecord>, String> {
     let ctx = state.get_or_init().await?;
+    let _operation = ctx.job_engine.try_begin_chapter_operation(&chapter_id, "tạo kịch bản và giọng đọc").map_err(|e| e.to_string())?;
     pipeline_core::flow::generate_script_with_speech(
         &ctx.pool,
         &ctx.workspace,
@@ -963,6 +972,7 @@ async fn rewrite_script_segment(
     instruction: String,
 ) -> Result<ScriptSegmentRecord, String> {
     let ctx = state.get_or_init().await?;
+    let _operation = ctx.job_engine.try_begin_chapter_operation(&chapter_id, "viết lại kịch bản").map_err(|e| e.to_string())?;
     core_rewrite_script_segment(
         &ctx.pool,
         &ctx.job_engine,
@@ -1094,6 +1104,7 @@ async fn synthesize_segment_tts(
     config: TtsConfig,
 ) -> Result<ScriptSegmentRecord, String> {
     let ctx = state.get_or_init().await?;
+    let _operation = ctx.job_engine.try_begin_chapter_operation(&chapter_id, "tạo giọng đọc").map_err(|e| e.to_string())?;
     core_synth_segment_tts(
         &ctx.pool,
         &ctx.workspace,
@@ -1122,6 +1133,7 @@ async fn synthesize_chapter_tts(
     config: TtsConfig,
 ) -> Result<Vec<ScriptSegmentRecord>, String> {
     let ctx = state.get_or_init().await?;
+    let _operation = ctx.job_engine.try_begin_chapter_operation(&chapter_id, "tạo giọng đọc cả chương").map_err(|e| e.to_string())?;
     core_synth_chapter_tts(
         &ctx.pool,
         &ctx.workspace,
@@ -1207,6 +1219,7 @@ async fn render_chapter_video(
     preview_540p: bool,
 ) -> Result<RenderResult, String> {
     let ctx = state.get_or_init().await?;
+    let _operation = ctx.job_engine.try_begin_chapter_operation(&chapter_id, "xuất video").map_err(|e| e.to_string())?;
     core_render_video(
         &ctx.pool,
         &ctx.workspace,

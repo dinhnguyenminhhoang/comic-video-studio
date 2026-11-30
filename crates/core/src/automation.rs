@@ -10,7 +10,7 @@ use crate::image_ops::{
     detect_page_text_ocr, inpaint_page_clean, page_artifact_paths, resolve_worker_python,
     split_page_panels,
 };
-use crate::job::JobEngine;
+use crate::job::{ChapterOperationGuard, JobEngine, ResourceKind};
 use crate::models::*;
 use crate::render::{detect_ffmpeg_capabilities, render_chapter_video};
 use crate::secrets::{get_provider_api_key, redact_secrets};
@@ -27,6 +27,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 pub const SOURCE_QUICK: &str = "quick";
@@ -34,7 +35,6 @@ pub const SOURCE_TRIGGER: &str = "trigger";
 
 const IDLE_WAIT: Duration = Duration::from_secs(5);
 const SCHEDULER_TICK: Duration = Duration::from_secs(30);
-const CANCEL_SWEEP: Duration = Duration::from_millis(250);
 const INPAINT_TILE: u32 = 1024;
 
 const SELECT_RUNS: &str = "SELECT r.id, r.chapter_id, r.source, r.status, r.step, r.detail, r.error, r.warnings_json, r.video_path, r.created_at, r.started_at, r.finished_at, c.number AS chapter_number, s.id AS series_id, s.name AS series_name FROM auto_runs r JOIN chapters c ON c.id = r.chapter_id JOIN series s ON s.id = c.series_id";
@@ -485,8 +485,37 @@ pub struct Automation {
     engine: JobEngine,
     wake: Arc<Notify>,
     active: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// Serialize selection/claiming, never the production itself.
+    dispatch_lock: Arc<tokio::sync::Mutex<()>>,
+    merge_lock: Arc<tokio::sync::Mutex<()>>,
+    merge_wake: Arc<Notify>,
     /// Two checks must never download the same chapter at once.
     check_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Keeps cancellation registered until the worker exits, including an aborted task.
+struct ActiveProduction {
+    run_id: String,
+    active: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    wake: Arc<Notify>,
+    merge_wake: Arc<Notify>,
+}
+
+impl Drop for ActiveProduction {
+    fn drop(&mut self) {
+        self.active.lock().unwrap().remove(&self.run_id);
+        self.wake.notify_one();
+        self.merge_wake.notify_one();
+    }
+}
+
+struct ClaimedProduction {
+    run_id: String,
+    chapter_id: String,
+    confirm_overwrite: bool,
+    token: CancellationToken,
+    _operation: ChapterOperationGuard,
+    _active: ActiveProduction,
 }
 
 impl Automation {
@@ -497,6 +526,9 @@ impl Automation {
             engine,
             wake: Arc::new(Notify::new()),
             active: Arc::new(Mutex::new(HashMap::new())),
+            dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            merge_lock: Arc::new(tokio::sync::Mutex::new(())),
+            merge_wake: Arc::new(Notify::new()),
             check_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -515,6 +547,8 @@ impl Automation {
             .execute(&self.pool)
             .await?;
         if queued.rows_affected() > 0 {
+            self.wake.notify_one();
+            self.merge_wake.notify_one();
             return Ok(true);
         }
         match self.active.lock().unwrap().get(run_id) {
@@ -526,35 +560,87 @@ impl Automation {
         }
     }
 
-    /// Produces the oldest queued chapter. Returns `false` when the queue is empty.
+    /// Produces one eligible chapter, or advances a compilation. Other callers may work on
+    /// different series concurrently; chapters within a series keep their queue order.
     pub async fn run_next(&self) -> Result<bool> {
         if self.advance_compilation().await? {
             return Ok(true);
         }
-        let next: Option<(String, String, bool)> = sqlx::query_as(
-            "SELECT id, chapter_id, confirm_overwrite FROM auto_runs WHERE status = 'queued' ORDER BY rowid LIMIT 1",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some((run_id, chapter_id, confirm_overwrite)) = next else {
+        let Some(run) = self.claim_next_production().await? else {
             return Ok(false);
         };
-        // Registered before claiming so that a cancel can never fall between the two.
-        let token = CancellationToken::new();
-        self.active
-            .lock()
-            .unwrap()
-            .insert(run_id.clone(), token.clone());
-        let result = self
-            .run_claimed(&run_id, &chapter_id, confirm_overwrite, &token)
-            .await;
-        self.active.lock().unwrap().remove(&run_id);
-        result?;
+        self.run_claimed(run).await?;
         Ok(true)
+    }
+
+    async fn claim_next_production(&self) -> Result<Option<ClaimedProduction>> {
+        let _dispatch = self.dispatch_lock.lock().await;
+        // Only the head of each series can start. A busy/manual chapter must not hold up
+        // unrelated series, nor let later chapters of its own series overtake it.
+        let candidates: Vec<(String, String, bool, String)> = sqlx::query_as(
+            "SELECT r.id, r.chapter_id, r.confirm_overwrite, c.series_id
+             FROM auto_runs r JOIN chapters c ON c.id = r.chapter_id
+             WHERE r.status = 'queued'
+               AND NOT EXISTS (
+                 SELECT 1 FROM auto_runs busy JOIN chapters bc ON bc.id = busy.chapter_id
+                 WHERE busy.status = 'running' AND bc.series_id = c.series_id
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM auto_runs earlier JOIN chapters ec ON ec.id = earlier.chapter_id
+                 WHERE earlier.status = 'queued' AND ec.series_id = c.series_id AND earlier.rowid < r.rowid
+               )
+             ORDER BY r.rowid",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for (run_id, chapter_id, confirm_overwrite, series_id) in candidates {
+            let Ok(operation) = self
+                .engine
+                .try_begin_chapter_operation(&chapter_id, "tạo video tự động")
+            else {
+                continue;
+            };
+            // Register before claiming so cancellation cannot fall between the two.
+            let token = CancellationToken::new();
+            self.active
+                .lock()
+                .unwrap()
+                .insert(run_id.clone(), token.clone());
+            let active = ActiveProduction {
+                run_id: run_id.clone(),
+                active: self.active.clone(),
+                wake: self.wake.clone(),
+                merge_wake: self.merge_wake.clone(),
+            };
+            let claimed = sqlx::query(
+                "UPDATE auto_runs SET status = 'running', started_at = datetime('now'), finished_at = NULL, error = NULL, warnings_json = '[]'
+                 WHERE id = ? AND status = 'queued'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM auto_runs busy JOIN chapters bc ON bc.id = busy.chapter_id
+                     WHERE busy.status = 'running' AND bc.series_id = ?
+                   )",
+            )
+            .bind(&run_id)
+            .bind(&series_id)
+            .execute(&self.pool)
+            .await?;
+            if claimed.rows_affected() > 0 {
+                return Ok(Some(ClaimedProduction {
+                    run_id,
+                    chapter_id,
+                    confirm_overwrite,
+                    token,
+                    _operation: operation,
+                    _active: active,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// Joins the next group whose chapters are done, or records why it cannot be joined.
     async fn advance_compilation(&self) -> Result<bool> {
+        let _merge = self.merge_lock.lock().await;
         let Some((item, state)) = compilation::next_actionable(&self.pool, &self.ws).await? else {
             return Ok(false);
         };
@@ -577,8 +663,13 @@ impl Automation {
             if !compilation::claim(&self.pool, &item.id).await? {
                 return Ok(());
             }
+            let merge = async {
+                // Joining a group shares the same single FFmpeg slot as chapter rendering.
+                let _permit = self.engine.acquire_resource(ResourceKind::Ffmpeg).await?;
+                compilation::merge(&self.pool, &self.ws, &item, &parts).await
+            };
             let merged = tokio::select! {
-                result = compilation::merge(&self.pool, &self.ws, &item, &parts) => result,
+                result = merge => result,
                 _ = token.cancelled() => Err(anyhow!("Đã hủy.")),
             };
             match merged {
@@ -612,12 +703,14 @@ impl Automation {
         let created =
             compilation::create_manual(&self.pool, &self.ws, series_id, from, to, step).await?;
         self.wake.notify_one();
+        self.merge_wake.notify_one();
         Ok(created)
     }
 
     pub async fn retry_compilation(&self, id: &str) -> Result<()> {
         compilation::retry(&self.pool, &self.ws, id).await?;
         self.wake.notify_one();
+        self.merge_wake.notify_one();
         Ok(())
     }
 
@@ -653,20 +746,10 @@ impl Automation {
         }
     }
 
-    async fn run_claimed(
-        &self,
-        run_id: &str,
-        chapter_id: &str,
-        confirm_overwrite: bool,
-        token: &CancellationToken,
-    ) -> Result<()> {
-        let claimed = sqlx::query("UPDATE auto_runs SET status = 'running', started_at = datetime('now'), finished_at = NULL, error = NULL, warnings_json = '[]' WHERE id = ? AND status = 'queued'")
-            .bind(run_id)
-            .execute(&self.pool)
-            .await?;
-        if claimed.rows_affected() == 0 {
-            return Ok(());
-        }
+    async fn run_claimed(&self, run: ClaimedProduction) -> Result<()> {
+        let run_id = run.run_id.as_str();
+        let chapter_id = run.chapter_id.as_str();
+        let token = &run.token;
         let mut progress = Progress {
             pool: &self.pool,
             run_id,
@@ -678,19 +761,17 @@ impl Automation {
                 &self.ws,
                 &self.engine,
                 chapter_id,
-                confirm_overwrite,
+                run.confirm_overwrite,
                 &mut progress,
             );
             tokio::pin!(work);
             tokio::select! {
                 result = &mut work => result,
-                _ = token.cancelled() => loop {
-                    // Steps create jobs as they go, so keep cancelling until the work returns.
+                _ = token.cancelled() => {
+                    // Drop the producer after cancelling active jobs. Keeping it polled would
+                    // enqueue further pages and send more requests after the user pressed Stop.
                     self.cancel_chapter_jobs(chapter_id).await;
-                    tokio::select! {
-                        result = &mut work => break result,
-                        _ = tokio::time::sleep(CANCEL_SWEEP) => {}
-                    }
+                    Err(anyhow!("Đã hủy."))
                 },
             }
         };
@@ -759,6 +840,7 @@ impl Automation {
         let result = crate::trigger::check_series(&self.pool, &self.ws, series_id).await;
         // Chapters imported before a later failure are already queued.
         self.wake.notify_one();
+        self.merge_wake.notify_one();
         result
     }
 
@@ -772,7 +854,7 @@ impl Automation {
         Ok(())
     }
 
-    /// Works through the queue one chapter at a time, for the lifetime of the app.
+    /// Runs different series concurrently, with at most one automatic chapter per series.
     pub async fn run_queue_forever(&self) {
         if let Err(error) = recover_interrupted_runs(&self.pool).await {
             tracing::warn!("Could not recover interrupted runs: {error}");
@@ -780,14 +862,49 @@ impl Automation {
         if let Err(error) = compilation::recover_interrupted(&self.pool).await {
             tracing::warn!("Could not recover interrupted compilations: {error}");
         }
+        // Joining must not block dispatching other series, even while FFmpeg is occupied.
+        tokio::join!(self.run_production_queue(), self.run_compilation_queue());
+    }
+
+    async fn run_production_queue(&self) {
+        let mut workers = JoinSet::new();
         loop {
-            match self.run_next().await {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) => tracing::error!("Automation queue error: {error:#}"),
+            loop {
+                match self.claim_next_production().await {
+                    Ok(Some(run)) => {
+                        let queue = self.clone();
+                        workers.spawn(async move { queue.run_claimed(run).await });
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        tracing::error!("Automation queue error: {error:#}");
+                        break;
+                    }
+                }
             }
             tokio::select! {
+                Some(result) = workers.join_next(), if !workers.is_empty() => {
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => tracing::error!("Chapter production error: {error:#}"),
+                        Err(error) => tracing::error!("Chapter worker stopped: {error}"),
+                    }
+                }
                 _ = self.wake.notified() => {}
+                _ = tokio::time::sleep(IDLE_WAIT) => {}
+            }
+        }
+    }
+
+    async fn run_compilation_queue(&self) {
+        loop {
+            match self.advance_compilation().await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => tracing::error!("Compilation queue error: {error:#}"),
+            }
+            tokio::select! {
+                _ = self.merge_wake.notified() => {}
                 _ = tokio::time::sleep(IDLE_WAIT) => {}
             }
         }

@@ -17,12 +17,10 @@ use crate::worker::WorkerClient;
 use crate::workspace::{Workspace, sha256_hex, write_atomic};
 use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
 use tokio::process::Command;
 
 /// Deterministic cache hash for a segment's TTS audio (Plan Section 2 Step 8).
@@ -318,10 +316,7 @@ async fn synthesize_openai_tts(
 ) -> Result<Vec<u8>> {
     let api_key = get_provider_api_key(provider, custom_provider_id)?
         .ok_or_else(|| anyhow!("Chưa lưu API key cho {:?} trong Cài đặt.", provider))?;
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(90))
-        .build()?;
+    let client = crate::ai::providers::model_http_client()?;
 
     let url = resolve_openai_tts_url(custom_base, provider == ProviderId::Custom);
 
@@ -353,10 +348,7 @@ async fn synthesize_gemini_tts(
 ) -> Result<Vec<u8>> {
     let api_key = get_provider_api_key(provider_id, custom_provider_id)?
         .ok_or_else(|| anyhow!("Chưa lưu API key Gemini hoặc Custom Proxy đã chọn trong Cài đặt."))?;
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(90))
-        .build()?;
+    let client = crate::ai::providers::model_http_client()?;
 
     let model = if cfg.model.trim().is_empty() {
         "gemini-2.5-flash-preview-tts"
@@ -746,6 +738,7 @@ pub async fn synthesize_segment_tts(
         .as_bytes(),
     );
     let cached_wav = cache_dir.join(format!("{key}.wav"));
+    let _cache_writer = engine.lock_cache(&format!("tts:{key}")).await?;
     // The segment ID keeps files distinct when segments are renumbered.
     let final_wav = chapter_dir.join("audio").join(format!(
         "seg_{:04}_{}_{}.wav",

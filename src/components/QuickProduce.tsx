@@ -1,14 +1,13 @@
 import { useState } from "react";
 import { Loader2, Zap } from "lucide-react";
-import { isTauriRuntime, tauriApi, type Chapter } from "../lib/tauriApi";
+import { isTauriRuntime, type Chapter } from "../lib/tauriApi";
 import { autoStepLabel } from "../lib/automation";
-import { confirmDialog } from "../lib/dialog";
+import { startReviewedAutoRun } from "../lib/startAutoRun";
 import { buttonClass, secondaryButtonClass } from "../lib/projectSettings";
 import { useAppStore } from "../store/useAppStore";
 
 /** One click: produce the chapter's video from the series' saved settings. */
 export function QuickProduceButton({ chapter, secondary = false }: { chapter: Chapter; secondary?: boolean }) {
-  const series = useAppStore((s) => s.seriesList.find((item) => item.id === chapter.series_id));
   const run = useAppStore((s) => s.autoRuns.find((item) => item.chapter_id === chapter.id));
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -19,17 +18,8 @@ export function QuickProduceButton({ chapter, secondary = false }: { chapter: Ch
     setStarting(true);
     setError(null);
     try {
-      // Read the current state: the vision step may have changed it since the list was loaded.
-      const [chapters, segments] = await Promise.all([
-        tauriApi.listChapters(chapter.series_id),
-        tauriApi.listScriptSegments(chapter.id),
-      ]);
-      const latest = chapters.find((item) => item.id === chapter.id) ?? chapter;
-      const mode = latest.audio_mode ?? series?.audio_mode ?? "narration";
-      const outdated = segments.length > 0
-        && (latest.script_audio_mode !== mode || latest.story_revision !== latest.script_story_revision);
-      if (outdated && !await confirmDialog({ title: "Thay kịch bản cũ", message: "Chế độ audio hoặc phần nội dung giữ/bỏ đã thay đổi. Chạy tiếp sẽ thay kịch bản và audio cũ, kể cả đoạn đã sửa tay. Tiếp tục?", danger: true })) return;
-      const queued = await tauriApi.startAutoRun(chapter.id, outdated);
+      const queued = await startReviewedAutoRun(chapter.id, chapter.series_id);
+      if (!queued) return;
       const store = useAppStore.getState();
       store.setAutoRuns([queued, ...store.autoRuns.filter((item) => item.id !== queued.id)]);
     } catch (err) {

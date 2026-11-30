@@ -785,6 +785,55 @@ async fn c7_partial_translation_reasks_only_blank_dialogue_and_uses_the_good_sec
 }
 
 #[tokio::test]
+async fn c7_partial_translation_reasks_only_empty_emotion_and_saves_both_good_lines() {
+    bounded(async {
+        let mut good = translation_rows().remove(0);
+        good["translation"] = json!("Preserved good first line.");
+        good["emotion"] = json!("happy");
+        let mut corrected = translation_rows().remove(1);
+        corrected["translation"] = json!("Recovered second line.");
+        corrected["emotion"] = json!("sad");
+        let mut bad = corrected.clone();
+        bad["translation"] = json!("Uncorrected second line.");
+        bad["emotion"] = json!("");
+        let mock = MockHttp::start(vec![
+            json!({"translations":[good.clone(),bad]}).to_string(),
+            json!({"translations":[corrected.clone()]}).to_string(),
+        ])
+        .await;
+        let fixture = Fixture::new(&mock, 1).await;
+        fixture.line("r1", "dialogue", false).await;
+        fixture.line("r2", "narration", false).await;
+        let result = fixture.translate().await.unwrap();
+        assert_eq!(result.len(), 2);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        let retry_text = requests[1]["messages"][1]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let retry_payload: Value =
+            serde_json::from_str(retry_text.split_once("Dữ liệu (JSON):\n").unwrap().1).unwrap();
+        assert_eq!(retry_payload["items"].as_array().unwrap().len(), 1);
+        assert_eq!(retry_payload["items"][0]["region_id"], "r2");
+        let saved = list_chapter_text_regions(&fixture.pool, &fixture.chapter.id)
+            .await
+            .unwrap();
+        assert_eq!(saved.len(), 2);
+        for expected in [good, corrected] {
+            let actual = saved
+                .iter()
+                .find(|row| row.id == expected["region_id"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(actual.translation, expected["translation"]);
+            assert_eq!(actual.emotion, expected["emotion"]);
+            assert_eq!(actual.text_kind, expected["text_kind"]);
+        }
+        fixture.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn c8_vision_and_script_invalid_answers_with_network_words_do_not_retry_the_job() {
     bounded(async {
         for step in ["vision_scene", "script"] {

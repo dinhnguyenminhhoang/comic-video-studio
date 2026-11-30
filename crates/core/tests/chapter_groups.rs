@@ -497,6 +497,34 @@ integration_test!(
     }
 );
 
+integration_test!(
+    compilation_waits_for_the_shared_ffmpeg_slot_and_can_be_cancelled_while_waiting,
+    |env| {
+        let one = env.imported("1").await;
+        let two = env.imported("2").await;
+        env.old_video(&one);
+        env.old_video(&two);
+        let group = env.group(1.0, 2.0).await;
+        let limits = ResourceLimits::default();
+        let permit = limits.ffmpeg.clone().acquire_owned().await.unwrap();
+        let auto = Automation::new(
+            env.pool.clone(), env.ws.clone(), JobEngine::new(env.pool.clone(), limits.clone()),
+        );
+        let runner = auto.clone();
+        let mut worker = tokio::spawn(async move { runner.run_next().await });
+        assert!(timeout(Duration::from_millis(150), &mut worker).await.is_err(), "joining must wait while a chapter owns FFmpeg");
+        assert_eq!(env.get(&group.id).await.status, "merging");
+        assert_eq!(limits.ffmpeg.available_permits(), 0);
+        assert!(auto.cancel_compilation(&group.id).await.unwrap());
+        assert!(timeout(Duration::from_secs(2), worker).await.unwrap().unwrap().unwrap());
+        let stored = env.get(&group.id).await;
+        assert_eq!(stored.status, "cancelled");
+        assert!(stored.video_path.is_none());
+        drop(permit);
+        assert_eq!(limits.ffmpeg.available_permits(), 1);
+    }
+);
+
 async fn failed_member(env: &Env, with_old_video: bool) {
     let good = env.imported("1").await;
     let bad = env.imported("2").await;

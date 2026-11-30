@@ -27,6 +27,16 @@ Sửa bản dịch, đổi nội dung giữ/bỏ, làm lại Hiểu ảnh, đổ
 
 App từ chối ghi nếu dữ liệu đổi trong lúc AI chạy hoặc lúc một bản sửa cũ đang mở. Bấm **Tải lại**, kiểm tra và thử lại. Lỗi ghi nhớ không làm mất bản dịch hoặc kịch bản đã tạo; có thể chạy lại riêng từ Cốt truyện. Tác vụ AI ghi nhớ hiển thị trong Nhật ký tác vụ với bước `story_memory`.
 
+Bước ghi nhớ chờ model trả kết quả, không có giới hạn cứng 90/240/300 giây cho thời gian xử lý. Bước Hiểu ảnh & Dịch hiển thị riêng trạng thái chờ/ghi nhớ và có nút **Bỏ qua ghi Bộ nhớ truyện**. Provider báo lỗi hoặc người dùng bỏ qua sẽ giữ bản dịch, báo trạng thái bộ nhớ chưa cập nhật và kết thúc bước Dịch. Giới hạn thiết lập kết nối mạng vẫn được giữ; không tự ngắt một request đã kết nối chỉ vì model xử lý lâu.
+
+Một chương được khóa trong lúc chạy thao tác AI hoặc tạo video tự động để tránh bấm chạy riêng và hàng đợi cùng gọi AI cho một chương. Hàng đợi sẽ chờ nếu chương đang được xử lý thủ công. Các vùng chưa có cả chữ gốc lẫn bản dịch được tách khỏi danh sách câu dịch mặc định; có thể bật hiển thị để kiểm tra ảnh và nhập chữ nếu cần.
+
+Mỗi thư viện chỉ cho một bản app khởi tạo và chạy hàng đợi tại một thời điểm. Bản cài và bản chạy thử dùng cùng thư viện cũng phải tuân theo khóa này, để tránh khôi phục nhầm các tác vụ thực ra còn chạy ở bản kia.
+
+Cache Hiểu ảnh/Dịch phân biệt dữ liệu do AI vừa học với cấu hình do người dùng sửa. AI tự thêm tên nhân vật không làm chạy lại các trang đã xong; sửa hồ sơ/thuật ngữ/model là thay đổi đầu vào có chủ ý. Khóa cache mới thay thế khóa cũ, nên kết quả lưu bằng phiên bản cũ có thể cần xử lý lại một lần; không cần xóa thư viện.
+
+Sau khi khởi động lại, các tác vụ nhỏ đang dở được đánh dấu đã dừng; hàng đợi tạo video khôi phục ở cấp chương và làm phần thiếu. Không để tác vụ nhỏ mang trạng thái chờ nhưng không có bộ chạy. Hủy chương dừng các yêu cầu tiếp theo, thay vì tiếp tục gửi rồi hủy từng trang.
+
 Không tự gọi AI chỉ vì mở tab hoặc khởi động app. Nút tạo bù dùng bản dịch đang có, không chạy lại các bước đọc ảnh/dịch. Dữ liệu AI vẫn cần được duyệt, nhất là khi OCR/bản dịch thiếu hoặc thân phận nhân vật chưa rõ.
 
 ## Kiểm tra triển khai

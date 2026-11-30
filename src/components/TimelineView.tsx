@@ -41,6 +41,11 @@ const MOTION_OPTIONS: Array<{ value: MotionPreset; label: string }> = [
 ];
 
 export function TimelineView() {
+  const chapterId = useAppStore(s => s.selectedChapterId);
+  return <ChapterTimelineView key={chapterId ?? "none"} />;
+}
+
+function ChapterTimelineView() {
   const { selectedChapterId } = useAppStore();
   const [timeline, setTimeline] = useState<TimelineDocument | null>(null);
   const [chapterPageCount, setChapterPageCount] = useState<number>(0);
@@ -53,7 +58,9 @@ export function TimelineView() {
   const [lastDriveUpload, setLastDriveUpload] =
     useState<GoogleDriveUploadResult | null>(null);
   const [videoVersion, setVideoVersion] = useState(0);
-  const [busy, setBusy] = useState(false);
+  const [manualBusy, setBusy] = useState(false);
+  const automaticRun = useAppStore(s => s.autoRuns.find(r => r.chapter_id === s.selectedChapterId && (r.status === "queued" || r.status === "running")));
+  const busy = manualBusy || !!automaticRun;
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -233,6 +240,7 @@ export function TimelineView() {
 
   return (
     <div className="space-y-4">
+      {automaticRun && <p role="status" className="text-xs text-amber-300">Chương đang {automaticRun.status === "queued" ? "chờ" : "chạy"} trong Tiến trình tự động. Chờ lượt hiện tại xong hoặc hủy trước khi xuất video riêng.</p>}
       {notice && (
         <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-4 py-2 text-xs text-indigo-200">
           {notice}

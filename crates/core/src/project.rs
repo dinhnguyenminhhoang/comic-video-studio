@@ -3,6 +3,14 @@ use crate::db::{self, SqlitePool};
 use crate::models::*;
 use anyhow::{Context, Result, ensure};
 
+/// AI-only drafts can be rebuilt after Vision changes the kept panels. Preserve reviewed
+/// text/audio and require confirmation for an audio-mode switch.
+pub fn script_replacement_needs_confirmation(chapter: &Chapter, mode: AudioMode, segments: &[ScriptSegmentRecord]) -> bool {
+    !segments.is_empty() && (chapter.script_audio_mode != mode
+        || (chapter.story_revision != chapter.script_story_revision
+            && segments.iter().any(|s| s.edited || s.audio_file.is_some())))
+}
+
 pub fn validate_tts(config: &TtsConfig) -> Result<()> {
     ensure!(
         config.speed.is_finite() && (0.25..=4.0).contains(&config.speed),
@@ -211,6 +219,22 @@ pub fn ai_characters(characters: &[CharacterRecord]) -> Vec<serde_json::Value> {
         "vietnamese_name": c.profile.vietnamese_name, "gender": c.profile.gender, "age": c.profile.age,
         "personality": c.profile.personality, "speech_style": c.profile.speech_style, "pronouns": c.profile.pronouns,
     })).collect()
+}
+
+/// Learned names are outputs, so they must not invalidate the request that discovered them.
+/// User-authored profile changes still invalidate AI caches; voice-only edits do not.
+pub fn manual_ai_characters(characters: &[CharacterRecord]) -> Vec<serde_json::Value> {
+    let manual = characters.iter().filter(|c| {
+        let original_id = format!("ai-{}", crate::workspace::sha256_hex(serde_json::json!([
+            c.series_id, c.name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+        ]).to_string().as_bytes()));
+        c.id != original_id || !c.aliases.is_empty()
+            || c.description != "Nhân vật do AI nhận diện từ nội dung truyện."
+            || !c.profile.vietnamese_name.is_empty() || !c.profile.gender.is_empty()
+            || !c.profile.age.is_empty() || !c.profile.personality.is_empty()
+            || !c.profile.speech_style.is_empty() || !c.profile.pronouns.is_empty()
+    }).cloned().collect::<Vec<_>>();
+    ai_characters(&manual)
 }
 
 /// Keep every visual frame, including silent/SFX-only frames, without reading sound effects.

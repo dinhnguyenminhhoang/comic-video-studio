@@ -25,6 +25,11 @@ import { defaultTtsConfig, emotions, inputClass, sameTtsConfig, voiceLabel } fro
 import { useAppStore } from "../store/useAppStore";
 
 export function ScriptView() {
+  const chapterId = useAppStore(s => s.selectedChapterId);
+  return <ScriptChapterView key={chapterId ?? "none"} />;
+}
+
+function ScriptChapterView() {
   const { selectedChapterId, chapters, seriesList, setChapters, setSeriesList } = useAppStore();
   const lastJobUpdate = useAppStore((s) => s.lastJobUpdate);
   const [segments, setSegments] = useState<ScriptSegmentRecord[]>([]);
@@ -38,11 +43,14 @@ export function ScriptView() {
   const [rewriteInstructions, setRewriteInstructions] = useState<
     Record<string, string>
   >({});
-  const [busy, setBusy] = useState(false);
+  const [manualBusy, setBusy] = useState(false);
+  const automaticRun = useAppStore(s => s.autoRuns.find(r => r.chapter_id === s.selectedChapterId && (r.status === "queued" || r.status === "running")));
+  const busy = manualBusy || !!automaticRun;
   const [ttsBusyId, setTtsBusyId] = useState<string | null>(null);
   const [rewritingId, setRewritingId] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const scriptRequestActive = useRef(false);
   const working = busy || !!ttsBusyId || !!rewritingId || !!savingId;
 
   const currentChapter = chapters.find((c) => c.id === selectedChapterId) ?? null;
@@ -77,7 +85,7 @@ export function ScriptView() {
     setBusy(true);
     try {
       const updated = await tauriApi.setChapterAudioMode(selectedChapterId, mode === "" ? null : mode as "narration" | "dubbing");
-      setChapters(chapters.map(c => c.id === updated.id ? updated : c));
+      if (useAppStore.getState().selectedSeriesId === currentChapter?.series_id) setChapters(useAppStore.getState().chapters.map(c => c.id === updated.id ? updated : c));
       setNotice("Đã lưu chế độ của chương. Tạo lại kịch bản để áp dụng.");
     } catch (err) { setNotice(String(err)); } finally { setBusy(false); }
   };
@@ -89,7 +97,7 @@ export function ScriptView() {
         sourceLang: currentSeries.source_lang, readingDir: currentSeries.reading_dir, stylePrompt: currentSeries.style_prompt,
         audioMode: currentSeries.audio_mode, settings: { ...currentSeries.project_settings, tts: ttsCfg } });
       useAppStore.getState().clearTtsDraft(saved.id);
-      setSeriesList(seriesList.map(s => s.id === saved.id ? saved : s));
+      setSeriesList(useAppStore.getState().seriesList.map(s => s.id === saved.id ? saved : s));
       await reloadScript(selectedChapterId);
       setNotice("Đã lưu giọng đọc mặc định cho bộ truyện.");
     } catch (err) { setNotice(String(err)); } finally { setBusy(false); }
@@ -136,15 +144,21 @@ export function ScriptView() {
   }, [selectedChapterId]);
 
   const reloadScript = async (chapterId: string) => {
+    if (useAppStore.getState().selectedChapterId !== chapterId) return;
+    const seriesId = useAppStore.getState().selectedSeriesId;
     const [segs, c] = await Promise.all([
       tauriApi.listScriptSegments(chapterId),
       tauriApi.getChapterCost(chapterId),
     ]);
+    if (useAppStore.getState().selectedChapterId !== chapterId || useAppStore.getState().selectedSeriesId !== seriesId) return;
     setSegments(segs);
     setCost(c);
     await hydrateAudioUrls(segs);
     setDirtyIds({});
-    if (currentChapter) setChapters(await tauriApi.listChapters(currentChapter.series_id));
+    if (seriesId) {
+      const list = await tauriApi.listChapters(seriesId);
+      if (useAppStore.getState().selectedChapterId === chapterId && useAppStore.getState().selectedSeriesId === seriesId) setChapters(list);
+    }
   };
 
   // Show each page's narration as soon as its request finishes.
@@ -169,7 +183,7 @@ export function ScriptView() {
       return;
     }
     // A late progress event must not replace the final result or error.
-    if (busy) setNotice(`${lastJobUpdate.message}...`);
+    if (scriptRequestActive.current || automaticRun?.status === "running") setNotice(`${lastJobUpdate.message}...`);
     reloadScript(lastJobUpdate.chapterId).catch(() => {});
   }, [lastJobUpdate]);
 
@@ -179,6 +193,7 @@ export function ScriptView() {
     if (unsaved && !await confirm("Có đoạn chưa lưu. Tiếp tục tạo kịch bản sẽ bỏ phần chưa lưu?")) return;
     if (modeChanged && segments.length > 0 && !await confirm("Đổi chế độ audio sẽ thay thế toàn bộ kịch bản và audio hiện tại, kể cả đoạn đã sửa tay. Bản dịch vẫn được giữ. Tiếp tục?")) return;
     if (selectionChanged && !modeChanged && segments.length > 0 && !await confirm("Phần nội dung giữ/bỏ đã thay đổi. Tạo lại kịch bản sẽ thay lời kể và audio cũ, kể cả đoạn sửa tay, để không đọc phần đã cắt. Tiếp tục?")) return;
+    scriptRequestActive.current = true;
     setBusy(true);
     setNotice(null);
     try {
@@ -186,11 +201,13 @@ export function ScriptView() {
         ? await tauriApi.runScriptWithSpeech(selectedChapterId, targetMinutes, redoAll, mustRegenerate, ttsCfg)
         : await tauriApi.runGenerateScript(selectedChapterId, targetMinutes, redoAll, mustRegenerate);
       const pendingAudio = segs.filter(s => !s.audio_file).length;
+      scriptRequestActive.current = false;
       setNotice(
         (audioMode === "dubbing" ? `Đã tạo ${segs.length} lượt thoại từ bản dịch.` : `Đã tạo kịch bản gồm ${segs.length} đoạn (mục tiêu ~${targetMinutes} phút).`)
         + (pendingAudio > 0 ? `\nCòn ${pendingAudio} đoạn chưa có giọng đọc. Bấm “Tạo TTS cả chương” ở phần Giọng đọc để tạo audio.` : "")
       );
     } catch (err) {
+      scriptRequestActive.current = false;
       setNotice(`${withSpeech ? "Lỗi tạo kịch bản + giọng" : "Lỗi tạo kịch bản"}: ${String(err)}`);
     } finally {
       await reloadScript(selectedChapterId).catch(() => {});
@@ -328,6 +345,7 @@ export function ScriptView() {
 
   return (
     <div className="space-y-4">
+      {automaticRun && <p role="status" className="text-xs text-amber-300">Chương đang {automaticRun.status === "queued" ? "chờ" : "chạy"} trong Tiến trình tự động. Các nút chỉnh sửa và chạy riêng được khóa để tránh xử lý trùng.</p>}
       {notice && (
         <div className="whitespace-pre-line rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-4 py-2 text-xs text-indigo-200">
           {notice}

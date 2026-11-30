@@ -151,6 +151,11 @@ fn is_usable(region: &TextRegionRecord, item: &TranslateItem) -> bool {
         && has_text(region, item)
 }
 
+fn usable_scene(is_story: bool, skip_reason: &str, emotion: &str, dialogues: &[crate::models::SceneDialogue]) -> bool {
+    (is_story || !skip_reason.trim().is_empty()) && dialogues.iter().all(|d|
+        (!d.emotion.trim().is_empty() || !emotion.trim().is_empty()) && ["dialogue","narration","sfx"].contains(&d.text_kind.as_str()))
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 struct GeneratedSegment {
     text: String,
@@ -363,6 +368,7 @@ async fn vision_chapter(
     let panels = list_chapter_panels(pool, chapter_id).await?;
     let memory_hints = crate::story_memory::chapter_hints(pool, ws, chapter_id).await?;
     let continuity = crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
+    let cache_context = crate::story_memory::cache_context(pool, &series, chapter_id).await?.to_string();
     let prompt = load_prompt("vision_scene");
 
     // Text detection may have run before the panels were split, so link regions to panels here.
@@ -527,11 +533,12 @@ async fn vision_chapter(
                 .join("|");
             let hash = sha256_hex(
                 format!(
-                    "{}|{}|{}|{}|{char_context}|{identity}",
+                    "vision-cache.v2|{}|{}|{}|{}|{}|{cache_context}|{identity}",
                     provider.cache_identity(),
                     profile.model,
+                    profile.temperature,
                     prompt.text,
-                    continuity["glossary"]
+                    series.glossary_json
                 )
                 .as_bytes(),
             );
@@ -615,9 +622,7 @@ async fn vision_chapter(
                     |chunk, output| {
                         chunk
                             .iter()
-                            .filter(|i| !output.panels.iter().any(|p| p.panel_id == i.panel_id && (p.is_story || !p.skip_reason.trim().is_empty()) && p.dialogues.iter().all(|d|
-                                (!d.emotion.trim().is_empty() || !p.emotion.trim().is_empty()) && ["dialogue", "narration", "sfx"].contains(&d.text_kind.as_str())
-                            )))
+                            .filter(|i| !output.panels.iter().any(|p| p.panel_id == i.panel_id && usable_scene(p.is_story,&p.skip_reason,&p.emotion,&p.dialogues)))
                             .cloned()
                             .collect()
                     },
@@ -669,6 +674,8 @@ async fn vision_chapter(
         });
         match parsed {
             Ok((unit_scenes, job_id)) => {
+                let unit_scenes = unit_scenes.into_iter().filter(|p| usable_scene(p.is_story,&p.skip_reason,&p.emotion,&p.dialogues)).collect::<Vec<_>>();
+                let complete = unit.items.iter().all(|item| unit_scenes.iter().any(|scene| scene.panel_id == item.panel_id));
                 let _writing = match &feed {
                     Some(feed) => Some(feed.apply.lock().await),
                     None => None,
@@ -742,6 +749,12 @@ async fn vision_chapter(
                     &scenes_path,
                     serde_json::to_string_pretty(&ordered(&scenes))?.as_bytes(),
                 )?;
+                if !complete {
+                    let reason = "AI chưa trả đủ khung hợp lệ; các khung đã đọc được đã lưu. Bấm Chạy phần thiếu để làm tiếp.";
+                    if let Some((_,hash)) = keys.iter().find(|(k,_)| k == &key) { engine.reject_cached_output(chapter_id,PipelineStep::VisionScene,&key,hash,reason).await?; }
+                    failures.push(unit_failure(&label,reason));
+                    continue;
+                }
                 done += 1;
                 report_progress(
                     engine,
@@ -932,6 +945,7 @@ async fn translate_chapter(
     let regions = story.regions;
     let memory_hints = crate::story_memory::chapter_hints(pool, ws, chapter_id).await?;
     let continuity = crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
+    let cache_context = crate::story_memory::cache_context(pool, &series, chapter_id).await?;
     let chapter_dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
     let scenes: Vec<ScenePanelSummary> =
         std::fs::read_to_string(chapter_dir.join("ai/scenes.json"))
@@ -962,29 +976,7 @@ async fn translate_chapter(
             (pos + 1, lines)
         })
         .collect();
-    let mut units = page_units(page_lines, TRANSLATE_LINES_PER_REQUEST);
-    if let Some(one) = &only
-        && mode == RunMode::MissingOnly
-        && !one.fresh
-    {
-        // Nothing changed on this page: keep a translation that already succeeded, although
-        // the story context has grown since.
-        let mut missing = Vec::new();
-        for unit in units {
-            let status: Option<String> = sqlx::query_scalar(
-                "SELECT status FROM jobs WHERE chapter_id = ? AND step = ? AND item_key = ? ORDER BY rowid DESC LIMIT 1",
-            )
-            .bind(chapter_id)
-            .bind(PipelineStep::Translate.as_str())
-            .bind(unit.key())
-            .fetch_optional(pool)
-            .await?;
-            if status.as_deref() != Some("succeeded") {
-                missing.push(unit);
-            }
-        }
-        units = missing;
-    }
+    let units = page_units(page_lines, TRANSLATE_LINES_PER_REQUEST);
     if units.is_empty() && only.is_some() {
         return Ok(Vec::new());
     }
@@ -1019,7 +1011,7 @@ async fn translate_chapter(
         },
         "required": ["translations"]
     });
-    let payload = |lines: &[TextRegionRecord]| -> String {
+    let payload = |lines: &[TextRegionRecord], for_cache: bool| -> String {
         let page_ids = lines.iter().map(|r| &r.page_id).collect::<Vec<_>>();
         let panel_ids = lines
             .iter()
@@ -1027,7 +1019,7 @@ async fn translate_chapter(
             .collect::<Vec<_>>();
         json!({
             "project": crate::project::ai_context(&series),
-            "continuity": continuity,
+            "continuity": if for_cache { &cache_context } else { &continuity },
             "scenes": scenes.iter().filter(|s| panel_ids.contains(&&s.panel_id) || page_ids.contains(&&s.panel_id)).collect::<Vec<_>>(),
             "nearby_dialogues": regions.iter().filter(|r| page_ids.contains(&&r.page_id)).map(|r| json!({"region_id": r.id, "source": r.src_text, "speaker_id": r.delivery_edited.then_some(&r.speaker_id), "emotion": r.delivery_edited.then_some(&r.emotion)})).collect::<Vec<_>>(),
             "items": lines
@@ -1052,14 +1044,15 @@ async fn translate_chapter(
                     profile.temperature,
                     system,
                     "See continuity context",
-                    payload(&u.items)
+                    payload(&u.items, true)
                 )
                 .as_bytes(),
             );
             (u.key(), hash)
         })
         .collect();
-    let reused = reusable_outputs(engine, chapter_id, PipelineStep::Translate, &keys, mode).await?;
+    let translation_mode = if only.as_ref().is_some_and(|one| one.fresh) { RunMode::All } else { mode };
+    let reused = reusable_outputs(engine, chapter_id, PipelineStep::Translate, &keys, translation_mode).await?;
 
     let mut jobs = Vec::with_capacity(units.len());
     for ((unit, (key, input_hash)), reused) in units.iter().zip(&keys).zip(reused) {
@@ -1088,7 +1081,7 @@ async fn translate_chapter(
                                     series.name,
                                     chunk.len(),
                                     chunk.len(),
-                                    payload(chunk)
+                                    payload(chunk, false)
                                 )),
                                 image_path: None,
                             }],
@@ -1136,7 +1129,7 @@ async fn translate_chapter(
                 task,
             )
             .await;
-            (unit.label(), unit.key(), outcome)
+            (unit, unit.label(), unit.key(), outcome)
         });
     }
 
@@ -1145,7 +1138,7 @@ async fn translate_chapter(
     let mut done = 0usize;
     let mut produced_new = false;
     let mut failures = Vec::new();
-    while let Some((label, key, outcome)) = stream.next().await {
+    while let Some((unit, label, key, outcome)) = stream.next().await {
         match outcome {
             Ok(out) => {
                 produced_new |= out.job_id.is_some();
@@ -1156,6 +1149,8 @@ async fn translate_chapter(
                         continue;
                     }
                 };
+                let rows = rows.into_iter().filter(|t| unit.items.iter().any(|r| is_usable(r,t))).collect::<Vec<_>>();
+                let complete = unit.items.iter().all(|r| rows.iter().any(|t| is_usable(r,t)));
                 let applied = {
                     let _writing = match &only {
                         Some(one) => Some(one.apply.lock().await),
@@ -1165,6 +1160,12 @@ async fn translate_chapter(
                 };
                 if let Err(error) = applied {
                     failures.push(unit_failure(&label, &error.to_string()));
+                    continue;
+                }
+                if !complete {
+                    let reason = "AI chưa dịch/phân tích đủ các câu; phần hợp lệ đã lưu. Bấm Dịch phần thiếu để làm tiếp.";
+                    if let Some((_,hash)) = keys.iter().find(|(k,_)| k == &key) { engine.reject_cached_output(chapter_id,PipelineStep::Translate,&key,hash,reason).await?; }
+                    failures.push(unit_failure(&label,reason));
                     continue;
                 }
                 done += 1;
@@ -1241,7 +1242,7 @@ pub async fn run_generate_script_confirmed(
     let existing = list_script_segments(pool, chapter_id).await?;
     let mode_changed = chapter.script_audio_mode != audio_mode;
     let selection_changed = chapter.story_revision != chapter.script_story_revision;
-    if (mode_changed || selection_changed) && !existing.is_empty() && !confirm_mode_change {
+    if crate::project::script_replacement_needs_confirmation(&chapter, audio_mode, &existing) && !confirm_mode_change {
         return Err(anyhow!(
             "Chế độ audio hoặc phần nội dung giữ/bỏ đã thay đổi. Cần xác nhận tạo lại kịch bản và audio, kể cả các đoạn sửa tay."
         ));

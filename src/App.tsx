@@ -114,6 +114,9 @@ export default function App() {
   useEffect(() => {
     if (!isTauriRuntime()) return;
 
+    let jobsRequest = 0;
+    let active = true;
+
     tauriApi
       .getBootstrapInfo()
       .then((info) => setBootstrap(info))
@@ -122,9 +125,11 @@ export default function App() {
     tauriApi
       .subscribeJobs((evt) => {
         if (evt.event === "updated") setLastJobUpdate(evt.data);
-        tauriApi.listJobs().then(setJobs).catch(() => {});
+        const request = ++jobsRequest;
+        tauriApi.listJobs().then(jobs => { if (active && request === jobsRequest) setJobs(jobs); }).catch(() => {});
       })
       .catch(() => {});
+    return () => { active = false; };
   }, [setBootstrap, setJobs, setLastJobUpdate]);
 
   // Runs also start from the scheduler, so poll instead of waiting for a user action.

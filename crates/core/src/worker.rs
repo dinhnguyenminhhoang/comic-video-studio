@@ -3,6 +3,7 @@ use crate::process_group::{HideWindow, ProcessGroup};
 use anyhow::{Context, Result, anyhow};
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
@@ -26,7 +27,8 @@ impl WorkerClient {
             .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
 
         let mut child = cmd
             .spawn()
@@ -70,7 +72,9 @@ impl WorkerClient {
             },
         };
 
-        let ready = client.read_event().await?;
+        let ready = tokio::time::timeout(Duration::from_secs(30), client.read_event())
+            .await
+            .context("Worker không sẵn sàng sau 30 giây.")??;
         match ready {
             WorkerEvent::Ready { .. } => {
                 client.ready_info = ready;
@@ -90,6 +94,27 @@ impl WorkerClient {
     }
 
     pub async fn call(&mut self, req: WorkerRequest) -> Result<WorkerEvent> {
+        self.call_inner(req).await
+    }
+
+    pub async fn call_with_timeout(
+        &mut self,
+        req: WorkerRequest,
+        deadline: Duration,
+    ) -> Result<WorkerEvent> {
+        match tokio::time::timeout(deadline, self.call_inner(req)).await {
+            Ok(result) => result,
+            Err(_) => {
+                let _ = self.child.kill().await;
+                Err(anyhow!(
+                    "Worker xử lý quá {} giây và đã được dừng. Có thể chạy lại phần còn thiếu.",
+                    deadline.as_secs().max(1)
+                ))
+            }
+        }
+    }
+
+    async fn call_inner(&mut self, req: WorkerRequest) -> Result<WorkerEvent> {
         let mut line = serde_json::to_string(&req)?;
         line.push('\n');
         self.stdin.write_all(line.as_bytes()).await?;

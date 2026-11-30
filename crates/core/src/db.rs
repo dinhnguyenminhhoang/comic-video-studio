@@ -32,10 +32,11 @@ pub async fn connect_and_migrate(db_path: &Path) -> Result<SqlitePool> {
     Ok(pool)
 }
 
-/// On startup, recover any jobs left in `running` before an unexpected crash or shutdown.
+/// Leaf jobs have no standalone runner after restart. Mark interrupted attempts cancelled;
+/// the automatic chapter queue (or the user) recreates only the missing work.
 pub async fn recover_interrupted_jobs(pool: &SqlitePool) -> Result<u64> {
     let result = sqlx::query(
-        "UPDATE jobs SET status = 'queued', started_at = NULL WHERE status = 'running'",
+        "UPDATE jobs SET status = 'cancelled', error = 'Ứng dụng đã dừng khi tác vụ chưa xong. Chạy tiếp chương hoặc mở bước tương ứng để làm phần thiếu.', finished_at = datetime('now') WHERE status IN ('running', 'queued')",
     )
     .execute(pool)
     .await?;

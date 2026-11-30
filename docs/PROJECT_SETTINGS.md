@@ -92,13 +92,15 @@ Khi chỉnh cao độ sau chuẩn hóa loudness, app đưa âm thanh về 48 kHz
 
 **Cài đặt dự án → Tự động** lưu lựa chọn dựng video của bộ truyện: tách khung, xóa chữ, OCR local hay AI Vision, thời lượng mục tiêu, chuyển động khung, phụ đề, nhạc nền, logo và đẩy Google Drive. Giọng đọc, chế độ audio và phong cách lấy từ các mục còn lại. Phải nhấn **Lưu cài đặt dự án**; thay đổi chưa lưu không được dùng.
 
-**Tạo toàn bộ video** (màn Nhập chương hoặc **Tự động hóa**) xếp chương vào hàng đợi và chạy các bước còn thiếu đến bản 1080p, không dừng ở các điểm duyệt. Hàng đợi chạy một chương mỗi lần, được lưu trong SQLite và tiếp tục sau khi mở lại app. Dừng vì lỗi thì dùng **Chạy tiếp**.
+**Tạo toàn bộ video** (màn Nhập chương hoặc **Tự động hóa**) xếp chương vào hàng đợi và chạy các bước còn thiếu đến bản 1080p, không dừng ở các điểm duyệt. Các bộ truyện khác nhau chạy song song; trong mỗi bộ, chương được xử lý lần lượt theo thứ tự vào hàng đợi để giữ mạch truyện. Bộ đang chạy, lỗi hoặc chờ thao tác tay không chặn các bộ khác. Hàng đợi được lưu trong SQLite và tiếp tục sau khi mở lại app. Dừng vì lỗi thì dùng **Chạy tiếp**.
+
+**Số request API song song** là giới hạn dùng chung cho tất cả bộ đang chạy. GPU vẫn xử lý một tác vụ mỗi lần; render và ghép video dùng chung một lượt FFmpeg. Kịch bản của mỗi chương vẫn viết tuần tự. Nhãn **Chờ đủ video chương** của tập gộp chỉ cho biết tập chưa đủ video để ghép; xem từng lượt bên dưới để biết chương nào thực sự đang chạy.
 
 Phần đã có được giữ nguyên:
 
 - Trang đã có khung, vùng chữ hoặc ảnh đã xóa chữ không bị làm lại. Khi chương đã chạy AI Hiểu ảnh hoặc đã có kịch bản thì không tách khung/OCR lại.
 - Hiểu ảnh, Dịch và Kịch bản chỉ yêu cầu phần còn thiếu. Kịch bản kể chuyện đã đủ mọi khung được giữ.
-- Nếu đổi chế độ audio hoặc phần giữ/bỏ làm kịch bản cũ không còn đúng, app hỏi xác nhận trước khi thay. Chương chạy tự động không bao giờ tự xác nhận.
+- Nếu đổi chế độ audio, hoặc phần giữ/bỏ thay đổi trong khi đã có đoạn sửa tay/audio, app hỏi xác nhận trước khi thay. Bản nháp AI chưa sửa tay và chưa có audio được tự tạo lại sau khi Vision đổi phần giữ/bỏ. Nút **Chạy tiếp** trong Tiến trình tự động cũng kiểm tra và hỏi xác nhận cho nội dung cần bảo vệ; hàng đợi không tự xác nhận thay người dùng.
 - Timeline còn khớp kịch bản và audio được giữ, kể cả chỉnh tay; cài đặt nhạc nền/logo/chuyển động mới chỉ áp dụng khi timeline được dựng lại.
 - Giọng đọc luôn theo cài đặt đã lưu của bộ truyện (không dùng cấu hình tạm ở Bước 8).
 

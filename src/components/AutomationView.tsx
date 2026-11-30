@@ -4,6 +4,7 @@ import { autoStepLabel } from "../lib/automation";
 import { confirmDialog } from "../lib/dialog";
 import { useAppStore } from "../store/useAppStore";
 import { CompilationPanel } from "./CompilationPanel";
+import { startReviewedAutoRun } from "../lib/startAutoRun";
 
 const STATUS: Record<JobStatus, { label: string; className: string }> = {
   queued: { label: "Đang chờ", className: "bg-zinc-800 text-zinc-300" },
@@ -25,7 +26,7 @@ export function AutomationView() {
     catch (err) { setNotice(`Lỗi hủy: ${String(err)}`); }
   };
   const retry = async (run: AutoRun) => {
-    try { await tauriApi.startAutoRun(run.chapter_id, false); }
+    try { await startReviewedAutoRun(run.chapter_id, run.series_id); }
     catch (err) { setNotice(`Lỗi chạy lại: ${String(err)}`); }
   };
   const openChapter = (run: AutoRun) => {
@@ -51,7 +52,7 @@ export function AutomationView() {
           <h3 className="text-sm font-semibold text-white">Tiến trình tạo video</h3>
           {finished > 0 && <button className="rounded-md border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800" onClick={() => removeHistory(null)}>Dọn lịch sử ({finished})</button>}
         </div>
-        <p className="mt-1 text-xs text-zinc-500">Chạy lần lượt từng chương khi ứng dụng đang mở. Chạy lại chỉ làm các phần còn thiếu.</p>
+        <p className="mt-1 text-xs text-zinc-500">Các bộ truyện chạy song song; mỗi bộ xử lý lần lượt từng chương khi ứng dụng đang mở. Chạy lại chỉ làm các phần còn thiếu.</p>
         {autoRuns.length === 0 ? <p className="mt-4 text-xs text-zinc-500">Chưa có lượt chạy nào.</p> : <ul className="mt-3 divide-y divide-zinc-800">
           {autoRuns.map(run => <li key={run.id} className="space-y-1 py-3 text-xs">
             <div className="flex flex-wrap items-center gap-2">

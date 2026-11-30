@@ -7,7 +7,7 @@ import { isTauriRuntime, tauriApi, toAssetUrl, type Compilation } from "../lib/t
 import { useAppStore } from "../store/useAppStore";
 
 const STATUS: Record<Compilation["status"], { label: string; className: string }> = {
-  waiting: { label: "Đang dựng chương", className: "bg-indigo-500/20 text-indigo-300" },
+  waiting: { label: "Chờ đủ video chương", className: "bg-zinc-800 text-zinc-300" },
   merging: { label: "Đang ghép", className: "bg-indigo-500/20 text-indigo-300" },
   succeeded: { label: "Xong", className: "bg-emerald-500/15 text-emerald-300" },
   blocked: { label: "Đang dừng", className: "bg-red-500/15 text-red-300" },

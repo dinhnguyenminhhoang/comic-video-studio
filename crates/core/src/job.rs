@@ -5,7 +5,7 @@ use anyhow::Result;
 use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{broadcast, Semaphore};
@@ -179,6 +179,46 @@ pub struct JobEngine {
     tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
     throttler: Arc<Mutex<ProgressThrottler>>,
     events_tx: broadcast::Sender<JobProgressEvent>,
+    chapter_operations: Arc<Mutex<HashMap<String, String>>>,
+    cache_locks: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+}
+
+/// Ownership spans an entire manual workflow or automatic chapter, not individual requests.
+#[derive(Debug)]
+pub struct ChapterOperationGuard {
+    chapter_id: String,
+    operations: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl Drop for ChapterOperationGuard {
+    fn drop(&mut self) { self.operations.lock().unwrap().remove(&self.chapter_id); }
+}
+
+struct JobExecutionGuard {
+    id: String,
+    tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    engine: JobEngine,
+    chapter_id: String,
+    step: PipelineStep,
+    key: String,
+}
+impl Drop for JobExecutionGuard {
+    fn drop(&mut self) {
+        let token = self.tokens.lock().unwrap().remove(&self.id);
+        if let Some(token) = token {
+            token.cancel();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let (engine,id,chapter_id,step,key) = (self.engine.clone(),self.id.clone(),self.chapter_id.clone(),self.step,self.key.clone());
+                runtime.spawn(async move {
+                    let stopped = sqlx::query("UPDATE jobs SET status = 'cancelled', finished_at = datetime('now') WHERE id = ? AND status IN ('queued','running')")
+                        .bind(&id).execute(&engine.pool).await;
+                    if stopped.is_ok_and(|r|r.rows_affected()>0) {
+                        engine.emit_progress(&id,&chapter_id,step.as_str(),&key,JobStatus::Cancelled,0,Some("Tác vụ đã dừng; kết quả hoàn tất vẫn được giữ.".into()),true);
+                    }
+                });
+            }
+        }
+    }
 }
 
 impl JobEngine {
@@ -191,7 +231,50 @@ impl JobEngine {
             tokens: Arc::new(Mutex::new(HashMap::new())),
             throttler: Arc::new(Mutex::new(ProgressThrottler::default())),
             events_tx,
+            chapter_operations: Arc::new(Mutex::new(HashMap::new())),
+            cache_locks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry_policy = policy;
+        self
+    }
+
+    pub fn chapter_is_busy(&self, chapter_id: &str) -> bool {
+        self.chapter_operations.lock().unwrap().contains_key(chapter_id)
+    }
+
+    /// Non-job work such as joining videos must use the same resource pool as jobs.
+    pub(crate) async fn acquire_resource(
+        &self,
+        resource: ResourceKind,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        Ok(self.limits.semaphore_for(resource).acquire_owned().await?)
+    }
+
+    /// Identical TTS requests across chapters share one cache writer and one paid request.
+    pub async fn lock_cache(&self, key: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let lock = {
+            let mut locks = self.cache_locks.lock().unwrap();
+            locks.retain(|_, value| value.strong_count() > 0);
+            if let Some(lock) = locks.get(key).and_then(Weak::upgrade) { lock }
+            else {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(key.to_string(),Arc::downgrade(&lock));
+                lock
+            }
+        };
+        Ok(lock.lock_owned().await)
+    }
+
+    pub fn try_begin_chapter_operation(&self, chapter_id: &str, label: &str) -> Result<ChapterOperationGuard> {
+        let mut operations = self.chapter_operations.lock().unwrap();
+        if let Some(active) = operations.get(chapter_id) {
+            anyhow::bail!("Chương đang {active}. Chờ tác vụ hiện tại xong hoặc hủy trong Tiến trình tự động / Nhật ký tác vụ trước khi chạy lại.");
+        }
+        operations.insert(chapter_id.to_string(), label.to_string());
+        Ok(ChapterOperationGuard { chapter_id: chapter_id.to_string(), operations: self.chapter_operations.clone() })
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<JobProgressEvent> {
@@ -272,6 +355,19 @@ impl JobEngine {
         }))
     }
 
+    /// A valid HTTP/JSON response can still omit required items. Do not leave that output as
+    /// a successful cache entry, otherwise MissingOnly would replay it forever.
+    pub async fn reject_cached_output(&self, chapter_id: &str, step: PipelineStep, key: &str, hash: &str, reason: &str) -> Result<()> {
+        let id: Option<String> = sqlx::query_scalar("SELECT id FROM jobs WHERE chapter_id = ? AND step = ? AND item_key = ? AND input_hash = ? AND status IN ('succeeded', 'stale') ORDER BY rowid DESC LIMIT 1")
+            .bind(chapter_id).bind(step.as_str()).bind(key).bind(hash).fetch_optional(&self.pool).await?;
+        if let Some(id) = id {
+            let message = redact_secrets(reason);
+            self.set_job_terminal(&id,JobStatus::Failed,None,Some(&message)).await?;
+            self.emit_progress(&id,chapter_id,step.as_str(),key,JobStatus::Failed,0,Some(message),true);
+        }
+        Ok(())
+    }
+
     pub async fn enqueue_job(
         &self,
         chapter_id: &str,
@@ -312,13 +408,10 @@ impl JobEngine {
     }
 
     pub async fn retry_job(&self, job_id: &str) -> Result<bool> {
-        let res = sqlx::query(
-            "UPDATE jobs SET status = 'queued', error = NULL, started_at = NULL, finished_at = NULL WHERE id = ? AND status IN ('failed', 'cancelled', 'stale')",
-        )
-        .bind(job_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() > 0)
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE id = ?")
+            .bind(job_id).fetch_one(&self.pool).await?;
+        if exists == 0 { return Ok(false); }
+        anyhow::bail!("Mở bước bị lỗi và bấm Chạy phần thiếu, hoặc Chạy tiếp trong Tiến trình tự động. Tác vụ nhỏ không thể tự chạy lại chỉ bằng đổi trạng thái.")
     }
 
     /// Marks downstream succeeded jobs for a chapter as `stale` whenever an upstream step is modified.
@@ -379,6 +472,27 @@ impl JobEngine {
         Ok(())
     }
 
+    /// Limit an execution attempt only after its resource permit is acquired. Local queue
+    /// waits and retry backoff must never consume the processing allowance.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_job_with_deadline<F, Fut>(
+        &self, job_id: &str, chapter_id: &str, step: PipelineStep, item_key: &str,
+        resource: ResourceKind, deadline: Duration, mut task: F,
+    ) -> std::result::Result<String, JobError>
+    where F: FnMut(CancellationToken) -> Fut,
+          Fut: Future<Output = std::result::Result<String, JobError>>,
+    {
+        self.execute_job(job_id,chapter_id,step,item_key,resource,move |token| {
+            let work = task(token);
+            async move {
+                tokio::time::timeout(deadline,work).await.map_err(|_| {
+                    let label = if step == PipelineStep::StoryMemory { "Ghi Bộ nhớ truyện" } else { "Xử lý tác vụ" };
+                    JobError::Permanent(format!("{label} quá {} giây xử lý sau khi được cấp lượt. Kết quả đã xong vẫn được giữ; có thể chạy lại riêng phần này.",deadline.as_secs().max(1)))
+                })?
+            }
+        }).await
+    }
+
     /// Executes an async task under the specified resource semaphore with retries & cancellation.
     pub async fn execute_job<F, Fut>(
         &self,
@@ -398,6 +512,7 @@ impl JobEngine {
             .lock()
             .unwrap()
             .insert(job_id.to_string(), token.clone());
+        let _registration = JobExecutionGuard { id: job_id.to_string(), tokens: self.tokens.clone(), engine: self.clone(), chapter_id: chapter_id.to_string(), step, key: item_key.to_string() };
 
         let sem = self.limits.semaphore_for(resource);
         let permit = tokio::select! {
@@ -412,13 +527,16 @@ impl JobEngine {
         let mut attempt: u32 = 0;
         let final_result = loop {
             attempt += 1;
-            let _ = sqlx::query(
-                "UPDATE jobs SET status = 'running', attempts = ?, started_at = datetime('now'), error = NULL WHERE id = ?",
+            let claimed = sqlx::query(
+                "UPDATE jobs SET status = 'running', attempts = ?, started_at = datetime('now'), error = NULL WHERE id = ? AND status IN ('queued', 'running')",
             )
             .bind(attempt as i64)
             .bind(job_id)
             .execute(&self.pool)
-            .await;
+            .await.map_err(|e| JobError::Permanent(e.to_string()))?;
+            if claimed.rows_affected() == 0 {
+                return Err(JobError::Cancelled);
+            }
 
             self.emit_progress(
                 job_id,

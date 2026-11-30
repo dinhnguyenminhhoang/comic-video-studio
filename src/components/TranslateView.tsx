@@ -24,6 +24,8 @@ export function TranslateView() {
   const { seriesList, setSeriesList, selectedSeriesId, selectedChapterId } =
     useAppStore();
   const lastJobUpdate = useAppStore((s) => s.lastJobUpdate);
+  const autoRuns = useAppStore((s) => s.autoRuns);
+  const jobs = useAppStore((s) => s.jobs);
 
   const [subTab, setSubTab] = useState<"dialogue" | "characters" | "glossary">(
     "dialogue"
@@ -39,8 +41,20 @@ export function TranslateView() {
   const [newTerm, setNewTerm] = useState("");
   const [newValue, setNewValue] = useState("");
 
-  const [busy, setBusy] = useState(false);
+  const inFlight = useRef(new Set<string>());
+  const [workingChapters, setWorkingChapters] = useState<string[]>([]);
+  const [memoryTask, setMemoryTask] = useState<import("../store/useAppStore").JobUpdate | null>(null);
+  const [showEmpty, setShowEmpty] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const automaticRun = autoRuns.find(r => r.chapter_id === selectedChapterId && (r.status === "running" || r.status === "queued"));
+  const currentMemoryTask = memoryTask?.chapterId === selectedChapterId ? memoryTask : null;
+  const memoryInProgress = jobs.find(j => j.chapter_id === selectedChapterId && j.step === "story_memory" && (j.status === "running" || j.status === "queued"));
+  const memoryJobId = currentMemoryTask
+    ? (["running", "queued"].includes(currentMemoryTask.status) ? currentMemoryTask.jobId : null)
+    : memoryInProgress?.id;
+  const busy = !!selectedChapterId && (workingChapters.includes(selectedChapterId) || !!automaticRun);
+  const emptyCount = regions.filter(r => !r.src_text.trim() && !r.translation.trim()).length;
+  const visibleRegions = showEmpty ? regions : regions.filter(r => r.src_text.trim() || r.translation.trim() || r.edited || r.delivery_edited);
 
   const currentSeries = seriesList.find((s) => s.id === selectedSeriesId) ?? null;
 
@@ -66,6 +80,7 @@ export function TranslateView() {
     if (!isTauriRuntime()) return;
     let active = true;
     setRegions([]); setScenes([]); setCost(null);
+    setNotice(null); setMemoryTask(null); setShowEmpty(false);
     if (selectedChapterId) {
       Promise.all([
         tauriApi.listChapterTextRegions(selectedChapterId),
@@ -82,12 +97,15 @@ export function TranslateView() {
   }, [selectedSeriesId, selectedChapterId]);
 
   const reloadResults = async (chapterId: string) => {
+    const seriesId = useAppStore.getState().selectedSeriesId;
+    if (useAppStore.getState().selectedChapterId !== chapterId) return;
     const [regs, c, characterList, chapterList] = await Promise.all([
       tauriApi.listChapterTextRegions(chapterId),
       tauriApi.getChapterCost(chapterId),
-      selectedSeriesId ? tauriApi.listCharacters(selectedSeriesId) : Promise.resolve([]),
-      selectedSeriesId ? tauriApi.listChapters(selectedSeriesId) : Promise.resolve(null),
+      seriesId ? tauriApi.listCharacters(seriesId) : Promise.resolve([]),
+      seriesId ? tauriApi.listChapters(seriesId) : Promise.resolve(null),
     ]);
+    if (useAppStore.getState().selectedChapterId !== chapterId || useAppStore.getState().selectedSeriesId !== seriesId) return;
     setRegions(regs);
     setCost(c);
     setSpeakers(characterList);
@@ -102,60 +120,60 @@ export function TranslateView() {
     if (
       !lastJobUpdate ||
       lastJobUpdate.chapterId !== selectedChapterId ||
-      lastJobUpdate.status !== "succeeded" ||
-      !["vision_scene", "translate"].includes(lastJobUpdate.step)
+      !["vision_scene", "translate", "story_memory"].includes(lastJobUpdate.step)
     ) {
       return;
     }
-    // A late progress event must not replace the final result or error.
-    if (busy && lastJobUpdate.message) setNotice(`${lastJobUpdate.message}...`);
-    reloadResults(lastJobUpdate.chapterId).catch(() => {});
+    if (lastJobUpdate.step === "story_memory") {
+      setMemoryTask(lastJobUpdate);
+      if ((inFlight.current.has(lastJobUpdate.chapterId) || automaticRun?.status === "running")
+        && ["queued", "running"].includes(lastJobUpdate.status)) {
+        setNotice(lastJobUpdate.status === "queued"
+          ? "Đã hiểu ảnh/dịch xong. Đang chờ lượt API để ghi Bộ nhớ truyện; có thể bỏ qua bước này."
+          : "Đã hiểu ảnh/dịch xong. Đang chờ AI ghi Bộ nhớ truyện; có thể bỏ qua bước này nếu muốn tiếp tục trước.");
+      }
+    } else if (inFlight.current.has(lastJobUpdate.chapterId) || automaticRun?.status === "running") {
+      const label = lastJobUpdate.step === "vision_scene" ? "Hiểu ảnh" : "Dịch";
+      if (lastJobUpdate.message) setNotice(`${label}: ${lastJobUpdate.message.replace("Attempt", "Lần thử")}`);
+    }
+    if (["succeeded", "failed", "cancelled"].includes(lastJobUpdate.status)) reloadResults(lastJobUpdate.chapterId).catch(() => {});
   }, [lastJobUpdate]);
 
-  const handleRunVision = async (redoAll: boolean) => {
-    if (!isTauriRuntime() || !selectedChapterId) return;
-    setBusy(true);
-    setNotice(null);
+  const runAi = async (kind: "vision" | "translate" | "both", redoAll: boolean) => {
+    const chapterId = selectedChapterId;
+    if (!isTauriRuntime() || !chapterId || busy || inFlight.current.has(chapterId)) return;
+    inFlight.current.add(chapterId); setWorkingChapters([...inFlight.current]);
+    setMemoryTask(null);
+    setNotice(kind === "both" ? "Đang hiểu ảnh; trang nào xong sẽ được dịch ngay..." : kind === "vision" ? "Đang hiểu ảnh..." : "Đang dịch thoại...");
+    const current = () => useAppStore.getState().selectedChapterId === chapterId;
     try {
-      const res = await tauriApi.runVisionScene(selectedChapterId, redoAll);
-      setScenes(res);
-      setNotice(`Đã hiểu ${res.length} khung; AI tự nhận diện người nói, cảm xúc, loại chữ và bỏ ${res.filter(s => s.is_story === false).length} khung quảng cáo/credit/tiêu đề khỏi nội dung.`);
+      if (kind === "vision") {
+        const res = await tauriApi.runVisionScene(chapterId, redoAll);
+        inFlight.current.delete(chapterId);
+        if (current()) { setScenes(res); setNotice(`Đã hiểu ${res.length} khung; bỏ ${res.filter(s => s.is_story === false).length} khung quảng cáo/credit/tiêu đề khỏi nội dung.`); }
+      } else {
+        if (kind === "both") await tauriApi.runVisionTranslate(chapterId, redoAll);
+        else await tauriApi.runTranslate(chapterId, redoAll);
+        inFlight.current.delete(chapterId);
+        if (current()) setNotice(kind === "both" ? "Đã hiểu ảnh và dịch xong cả chương; giữ các chỉnh sửa tay." : "Đã dịch và phân tích người nói, cảm xúc, loại chữ; giữ các chỉnh sửa tay.");
+      }
     } catch (err) {
-      setNotice(`Lỗi AI Vision: ${String(err)}`);
+      inFlight.current.delete(chapterId);
+      if (current()) setNotice(`Lỗi ${kind === "vision" ? "Hiểu ảnh" : kind === "both" ? "Hiểu ảnh & Dịch" : "Dịch"}: ${String(err)}`);
     } finally {
-      await reloadResults(selectedChapterId).catch(() => {});
-      setBusy(false);
+      await reloadResults(chapterId).catch(() => {});
+      inFlight.current.delete(chapterId); setWorkingChapters([...inFlight.current]);
     }
   };
-
-  const handleRunTranslate = async (redoAll: boolean) => {
-    if (!isTauriRuntime() || !selectedChapterId) return;
-    setBusy(true);
-    setNotice(null);
-    try {
-      await tauriApi.runTranslate(selectedChapterId, redoAll);
-      setNotice("Đã dịch và tự phân tích người nói, cảm xúc, loại chữ; giữ các chỉnh sửa tay.");
-    } catch (err) {
-      setNotice(`Lỗi dịch thoại: ${String(err)}`);
-    } finally {
-      await reloadResults(selectedChapterId).catch(() => {});
-      setBusy(false);
-    }
-  };
-
-  const handleRunBoth = async (redoAll: boolean) => {
-    if (!isTauriRuntime() || !selectedChapterId) return;
-    setBusy(true);
-    setNotice("Đang hiểu ảnh; trang nào xong sẽ được dịch ngay...");
-    try {
-      await tauriApi.runVisionTranslate(selectedChapterId, redoAll);
-      setNotice("Đã hiểu ảnh và dịch xong cả chương; giữ các chỉnh sửa tay.");
-    } catch (err) {
-      setNotice(`Lỗi hiểu ảnh & dịch: ${String(err)}`);
-    } finally {
-      await reloadResults(selectedChapterId).catch(() => {});
-      setBusy(false);
-    }
+  const handleRunVision = (redoAll: boolean) => runAi("vision", redoAll);
+  const handleRunTranslate = (redoAll: boolean) => runAi("translate", redoAll);
+  const handleRunBoth = (redoAll: boolean) => runAi("both", redoAll);
+  const skipMemory = async () => {
+    if (!memoryJobId) return;
+    const chapterId = selectedChapterId;
+    setNotice("Đang bỏ qua ghi nhớ; bản dịch đã hoàn tất vẫn được giữ.");
+    try { await tauriApi.cancelJob(memoryJobId); }
+    catch (err) { if (useAppStore.getState().selectedChapterId === chapterId) setNotice(String(err)); }
   };
 
   const handleSaveRegion = async (
@@ -247,6 +265,9 @@ export function TranslateView() {
           {notice}
         </div>
       )}
+      {automaticRun && <p role="status" className="text-xs text-amber-300">Chương đang {automaticRun.status === "queued" ? "chờ" : "chạy"} trong Tiến trình tự động. Các nút chạy riêng được khóa để tránh gọi AI trùng.</p>}
+      {currentMemoryTask && ["failed", "cancelled"].includes(currentMemoryTask.status) && <p role="status" className="whitespace-pre-line text-xs text-amber-300">Bản dịch đã được giữ. Bộ nhớ truyện {currentMemoryTask.status === "cancelled" ? "đã được bỏ qua" : `chưa cập nhật: ${currentMemoryTask.message ?? "AI ghi nhớ bị lỗi"}`}. Có thể tạo lại riêng trong Cốt truyện.</p>}
+      {memoryJobId && <button type="button" className="rounded border border-amber-500/40 px-3 py-1.5 text-xs text-amber-300" onClick={skipMemory}>Bỏ qua ghi Bộ nhớ truyện</button>}
 
       {/* Action bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
@@ -261,7 +282,7 @@ export function TranslateView() {
             }`}
           >
             <Languages className="h-3.5 w-3.5" />
-            Dịch thoại ({regions.length})
+            Dịch thoại ({regions.length - emptyCount})
           </button>
           <button
             type="button"
@@ -403,13 +424,14 @@ export function TranslateView() {
               Hai cột Gốc ↔ Dịch tiếng Việt
             </h3>
             <p className="mt-1 text-xs text-zinc-400">AI tự điền người nói, cảm xúc và loại chữ khi chạy Hiểu ảnh hoặc Dịch. Bạn chỉ cần sửa nếu AI nhận diện sai.</p>
+            {emptyCount > 0 && <label className="mt-3 flex items-center gap-2 text-xs text-zinc-400"><input type="checkbox" checked={showEmpty} onChange={e => setShowEmpty(e.target.checked)} />Hiện {emptyCount} vùng chưa có chữ gốc lẫn bản dịch. Các vùng này không được tính là câu chưa dịch; cần xem ảnh để xác nhận có chữ hay không.</label>}
             {regions.length === 0 ? (
               <p className="mt-3 text-xs text-zinc-500">
                 Chưa có bong bóng thoại. Chạy <strong>Phát hiện chữ</strong> ở Bước 3 hoặc <strong>AI Hiểu ảnh (Bước 5)</strong> ở trên.
               </p>
             ) : (
               <div className="mt-3 space-y-2">
-                {regions.map((reg, idx) => (
+                {visibleRegions.map((reg, idx) => (
                   <div
                     key={reg.id}
                     className="grid gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 md:grid-cols-12"

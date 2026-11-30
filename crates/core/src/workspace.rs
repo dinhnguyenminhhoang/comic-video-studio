@@ -41,6 +41,17 @@ impl Workspace {
         self.root.join("library.db")
     }
 
+    /// A process must own this lock before recovering jobs or starting a queue. Separate
+    /// installed/dev windows share the same library; one must never recover another's jobs.
+    pub fn acquire_application_lock(&self) -> Result<std::fs::File> {
+        self.ensure_initialized()?;
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            .open(self.root.join("application.lock"))
+            .context("Không mở được khóa thư viện.")?;
+        file.try_lock().map_err(|e| anyhow::anyhow!("Không thể khóa thư viện: {e}. Chỉ mở một cửa sổ Comic Video Studio dùng thư viện này; hãy đóng bản đã cài hoặc bản chạy thử còn lại."))?;
+        Ok(file)
+    }
+
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join("logs")
     }
@@ -107,20 +118,24 @@ fn cleanup_tmp_recursive(dir: &Path, removed: &mut usize) -> Result<()> {
     Ok(())
 }
 
-/// Writes bytes to `<path>.tmp` and atomically renames to `<path>`.
+/// Writes a unique sibling temporary file and atomically renames it to `<path>`.
 /// Prevents partially written artifacts if the app crashes mid-write.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let tmp_path = path.with_extension(format!(
-        "{}.tmp",
+        "{}.{}.tmp",
         path.extension()
             .and_then(|e| e.to_str())
-            .unwrap_or("part")
+            .unwrap_or("part"),
+        uuid::Uuid::new_v4()
     ));
     fs::write(&tmp_path, bytes)?;
-    fs::rename(&tmp_path, path)?;
+    if let Err(error) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error.into());
+    }
     Ok(())
 }
 

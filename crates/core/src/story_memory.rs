@@ -4,7 +4,7 @@ use crate::ai::prompts::load_prompt;
 use crate::ai::providers::{HttpLlmProvider, generate_validated_json};
 use crate::ai::{ChatMessage, ContentPart, LlmProvider, UnifiedRequest};
 use crate::db::{self, SqlitePool};
-use crate::job::{JobEngine, JobError, ResourceKind};
+use crate::job::{JobEngine, JobError, ResourceKind, RetryPolicy};
 use crate::models::{CharacterRecord, PipelineStep, ScenePanelSummary, Series};
 use crate::workspace::{Workspace, sha256_hex};
 use anyhow::{Context, Result, ensure};
@@ -851,6 +851,16 @@ pub async fn prompt_context(
     Ok(result)
 }
 
+/// Cache identity excludes this chapter's learned names, scenes and translations. Previous
+/// chapter memory and explicit project/profile edits remain real inputs.
+pub async fn cache_context(pool: &SqlitePool, series: &Series, chapter_id: &str) -> Result<Value> {
+    let characters = db::list_characters(pool, &series.id).await?;
+    Ok(json!({"project":crate::project::ai_context(series),
+        "characters":crate::project::manual_ai_characters(&characters),
+        "glossary":series.glossary_json,
+        "history":retrieve_context(pool,&series.id,chapter_id,"").await?}))
+}
+
 fn clip_strings(value: &mut Value, max: usize) {
     match value {
         Value::String(s) => *s = short(s, max),
@@ -1007,7 +1017,13 @@ pub async fn generate_memory(
             &input_hash,
         )
         .await?;
-    engine
+    // A provider error is surfaced without repeating the entire memory extraction. A slow
+    // but valid inference is allowed to finish; users can skip/cancel memory explicitly.
+    let memory_engine = engine.clone().with_retry_policy(RetryPolicy {
+        max_attempts: 1,
+        ..RetryPolicy::default()
+    });
+    memory_engine
         .execute_job(
             &job_id,
             chapter_id,
@@ -1049,5 +1065,48 @@ pub async fn update_after_translation(
 ) {
     if let Err(error) = generate_memory(pool, ws, engine, chapter_id, false).await {
         tracing::warn!(%chapter_id, %error, "Không cập nhật được bộ nhớ truyện");
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use crate::ai::{ModelInfo, ProviderCaps, UnifiedResponse};
+    use crate::models::ProviderId;
+    struct StalledProvider;
+    #[async_trait::async_trait]
+    impl LlmProvider for StalledProvider {
+        fn id(&self) -> ProviderId {
+            ProviderId::Custom
+        }
+        fn caps(&self, _: &str) -> ProviderCaps {
+            ProviderCaps {
+                vision: false,
+                json_schema: true,
+                max_images: 0,
+            }
+        }
+        async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+            Ok(vec![])
+        }
+        async fn generate(&self, _: UnifiedRequest) -> Result<UnifiedResponse> {
+            std::future::pending().await
+        }
+    }
+    #[tokio::test]
+    async fn waiting_for_memory_can_be_cancelled_by_its_owner() {
+        let request = UnifiedRequest {
+            model: "fixture".into(),
+            system: String::new(),
+            messages: vec![],
+            json_schema: None,
+            temperature: None,
+            max_tokens: Some(100),
+        };
+        let running = tokio::spawn(async move { extract_memory(&StalledProvider, request).await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!running.is_finished());
+        running.abort();
+        assert!(running.await.unwrap_err().is_cancelled());
     }
 }

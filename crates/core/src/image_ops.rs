@@ -55,21 +55,22 @@ pub fn page_artifact_paths(ws: &Workspace, page: &Page) -> PageArtifactPaths {
 /// Resolves the local Python 3.11 worker executable path in dev or packaged mode.
 pub fn resolve_worker_python() -> Result<PathBuf> {
     if let Ok(custom) = std::env::var("COMIC_WORKER_PYTHON") {
-        let p = PathBuf::from(custom);
-        if p.exists() {
-            return Ok(p);
+        if !custom.trim().is_empty() {
+            let p = PathBuf::from(custom);
+            anyhow::ensure!(p.is_file(),"COMIC_WORKER_PYTHON không trỏ đến file Python có thật: {}",p.display());
+            return Ok(p.canonicalize()?);
         }
     }
-
-    let candidates = [
-        PathBuf::from("worker/.venv/Scripts/python.exe"),
-        PathBuf::from("../worker/.venv/Scripts/python.exe"),
-        PathBuf::from("worker/.venv/bin/python"),
-        PathBuf::from("../worker/.venv/bin/python"),
-    ];
-    for c in candidates {
-        if c.exists() {
-            return Ok(c);
+    let mut roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe() { if let Some(parent) = exe.parent() { roots.extend(parent.ancestors().take(8).map(Path::to_path_buf)); } }
+    if let Ok(cwd) = std::env::current_dir() { roots.extend(cwd.ancestors().take(8).map(Path::to_path_buf)); }
+    // Locally built installers may reuse the SDK already installed in the source checkout.
+    // On another machine this path is absent and the explicit runtime override is required.
+    roots.extend(Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().take(3).map(Path::to_path_buf));
+    for root in roots {
+        for relative in ["worker/.venv/Scripts/python.exe","worker/.venv/bin/python","resources/worker/.venv/Scripts/python.exe"] {
+            let candidate = root.join(relative);
+            if candidate.is_file() { return Ok(candidate.canonicalize()?); }
         }
     }
 

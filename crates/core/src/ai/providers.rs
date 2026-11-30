@@ -16,13 +16,11 @@ use std::io::Cursor;
 use std::path::Path;
 use std::time::Duration;
 
-/// Total request timeout: a full-length response at ~50 tokens/s needs close to three minutes.
-const LLM_TIMEOUT_SECS: u64 = 240;
-
-fn build_client(read_timeout_secs: u64) -> Result<Client> {
+/// Bound connection establishment only. Model inference and response reading have no total
+/// application deadline; provider errors and explicit cancellation terminate the request.
+pub(crate) fn model_http_client() -> Result<Client> {
     Ok(Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(read_timeout_secs))
         .build()?)
 }
 
@@ -185,7 +183,7 @@ impl HttpLlmProvider {
         req: &UnifiedRequest,
         is_custom: bool,
     ) -> Result<UnifiedResponse> {
-        let client = build_client(LLM_TIMEOUT_SECS)?;
+        let client = model_http_client()?;
         let url = resolve_openai_chat_url(self.base_url.as_deref(), is_custom);
 
         let mut messages = vec![json!({
@@ -312,7 +310,7 @@ impl HttpLlmProvider {
     }
 
     async fn generate_anthropic(&self, req: &UnifiedRequest) -> Result<UnifiedResponse> {
-        let client = build_client(LLM_TIMEOUT_SECS)?;
+        let client = model_http_client()?;
         let url = resolve_anthropic_messages_url(self.base_url.as_deref());
 
         let mut messages = Vec::new();
@@ -429,7 +427,7 @@ impl HttpLlmProvider {
     }
 
     async fn generate_gemini(&self, req: &UnifiedRequest) -> Result<UnifiedResponse> {
-        let client = build_client(LLM_TIMEOUT_SECS)?;
+        let client = model_http_client()?;
         let url = resolve_gemini_generate_url(self.base_url.as_deref(), &req.model);
 
         let mut contents = Vec::new();
