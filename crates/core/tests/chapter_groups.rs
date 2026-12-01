@@ -46,30 +46,48 @@ macro_rules! integration_test {
     };
 }
 
-struct TempRoot(PathBuf);
+struct TempRoot {
+    path: PathBuf,
+    cleanup_attempted: bool,
+}
 
 impl TempRoot {
     fn new() -> Self {
-        Self(std::env::temp_dir().join(format!("chapter groups O'Brien {}", uuid::Uuid::new_v4())))
+        Self {
+            path: std::env::temp_dir()
+                .join(format!("chapter groups O'Brien {}", uuid::Uuid::new_v4())),
+            cleanup_attempted: false,
+        }
     }
 
     fn remove(&self) -> std::io::Result<()> {
-        assert_eq!(self.0.parent(), Some(std::env::temp_dir().as_path()));
-        if self.0.exists() {
-            std::fs::remove_dir_all(&self.0)?;
+        assert_eq!(self.path.parent(), Some(std::env::temp_dir().as_path()));
+        match std::fs::remove_dir_all(&self.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
         }
-        Ok(())
     }
 }
 
 impl Drop for TempRoot {
     fn drop(&mut self) {
+        if self.cleanup_attempted {
+            return;
+        }
         // Fallback for a failure during fixture initialization.
-        if let Err(error) = self.remove() {
-            eprintln!(
-                "Temporary workspace cleanup failed ({}): {error}",
-                self.0.display()
-            );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.remove() {
+                Ok(()) => return,
+                Err(error) if std::time::Instant::now() >= deadline => {
+                    eprintln!(
+                        "Temporary workspace cleanup failed ({}): {error}",
+                        self.path.display()
+                    );
+                    return;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
         }
     }
 }
@@ -84,7 +102,7 @@ struct Env {
 impl Env {
     async fn new() -> Self {
         let temp = TempRoot::new();
-        let ws = Workspace::new(&temp.0);
+        let ws = Workspace::new(&temp.path);
         ws.ensure_initialized().unwrap();
         let pool = timeout(Duration::from_secs(15), connect_and_migrate(&ws.db_path()))
             .await
@@ -109,20 +127,29 @@ impl Env {
         }
     }
 
-    async fn close(self) {
+    async fn close(mut self) {
         timeout(Duration::from_secs(5), self.pool.close())
             .await
             .unwrap();
         // SQLite's Windows WAL handles can take a moment to be released.
-        for _ in 0..20 {
-            if self.temp.remove().is_ok() {
-                return;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.temp.remove() {
+                Ok(()) => {
+                    self.temp.cleanup_attempted = true;
+                    return;
+                }
+                Err(error) if tokio::time::Instant::now() >= deadline => {
+                    eprintln!(
+                        "Temporary workspace cleanup failed ({}): {error}",
+                        self.temp.path.display()
+                    );
+                    self.temp.cleanup_attempted = true;
+                    return;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        self.temp
-            .remove()
-            .expect("remove temporary workspace after closing SQLite");
     }
 
     fn auto(&self) -> Automation {

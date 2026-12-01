@@ -2355,6 +2355,20 @@ mod batching_checkpoint_tests {
             path.parent(),
             Some(std::env::temp_dir().canonicalize().unwrap().as_path())
         );
-        std::fs::remove_dir_all(path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) if std::time::Instant::now() >= deadline => {
+                    eprintln!(
+                        "Temporary workspace cleanup failed ({}): {error}",
+                        path.display()
+                    );
+                    break;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
     }
 }

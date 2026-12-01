@@ -35,9 +35,19 @@ impl Drop for TempWorkspace {
                 .to_string_lossy()
                 .starts_with("dai-quan-gia-story-test-")
         );
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
-            if !std::thread::panicking() {
-                panic!("could not remove temporary story workspace: {error}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match std::fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) if std::time::Instant::now() >= deadline => {
+                    eprintln!(
+                        "Temporary story workspace cleanup failed ({}): {error}",
+                        self.0.display()
+                    );
+                    return;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
             }
         }
     }

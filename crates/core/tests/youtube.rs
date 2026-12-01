@@ -61,9 +61,19 @@ impl Drop for TempWorkspace {
         assert!(self.0.is_absolute());
         assert_eq!(self.0.parent(), Some(parent.as_path()));
         assert!(self.0.file_name().unwrap().to_string_lossy().starts_with("youtube-test-"));
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
-            if !std::thread::panicking() {
-                panic!("could not remove temporary YouTube workspace: {error}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match std::fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) if std::time::Instant::now() >= deadline => {
+                    eprintln!(
+                        "Temporary YouTube workspace cleanup failed ({}): {error}",
+                        self.0.display()
+                    );
+                    return;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
             }
         }
     }

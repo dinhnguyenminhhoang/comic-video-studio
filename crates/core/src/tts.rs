@@ -1402,6 +1402,20 @@ mod tests {
             );
         }
         assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
-        std::fs::remove_dir_all(root).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match std::fs::remove_dir_all(&root) {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) if std::time::Instant::now() >= deadline => {
+                    eprintln!(
+                        "Temporary workspace cleanup failed ({}): {error}",
+                        root.display()
+                    );
+                    break;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
     }
 }

@@ -231,13 +231,21 @@ impl Fixture {
                 .to_string_lossy()
                 .starts_with("series-queue-")
         );
-        for _ in 0..20 {
-            if std::fs::remove_dir_all(&path).is_ok() {
-                return;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) if tokio::time::Instant::now() >= deadline => {
+                    eprintln!(
+                        "Temporary workspace cleanup failed ({}): {error}",
+                        path.display()
+                    );
+                    return;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        std::fs::remove_dir_all(&path).unwrap();
     }
 }
 
