@@ -1,15 +1,17 @@
 import { useEffect, useState } from "react";
 import { isTauriRuntime, tauriApi, type AudioMode, type Series } from "../lib/tauriApi";
-import { buttonClass, defaultProjectSettings, inputClass } from "../lib/projectSettings";
+import { buttonClass, defaultProjectSettings, defaultVideoCard, inputClass } from "../lib/projectSettings";
 import { useAppStore } from "../store/useAppStore";
 import { CharactersEditor } from "./CharactersEditor";
 import { TtsSettingsFields } from "./TtsSettingsFields";
 import { AutomationSettingsFields } from "./AutomationSettingsFields";
 import { LanguageStyleFields } from "./LanguageStyleFields";
 import { TriggerSettings } from "./TriggerSettings";
+import { VideoCardFields } from "./VideoCardFields";
 
 const tabs = [{ id: "context", label: "Ngữ cảnh" }, { id: "characters", label: "Nhân vật" },
-  { id: "style", label: "Phong cách AI" }, { id: "voice", label: "Giọng đọc" }, { id: "automation", label: "Tự động" }] as const;
+  { id: "style", label: "Phong cách AI" }, { id: "voice", label: "Giọng đọc" },
+  { id: "intro_outro", label: "Mở đầu & Kết thúc" }, { id: "automation", label: "Tự động" }] as const;
 
 export function ProjectSettingsView() {
   const { seriesList, selectedSeriesId, setSeriesList, setActiveTab } = useAppStore();
@@ -19,7 +21,15 @@ export function ProjectSettingsView() {
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   useEffect(() => {
-    setDraft(current ? { ...current, project_settings: { ...defaultProjectSettings(), ...current.project_settings } } : null);
+    setDraft(current ? {
+      ...current,
+      project_settings: {
+        ...defaultProjectSettings(),
+        ...current.project_settings,
+        intro: { ...defaultVideoCard(), ...current.project_settings?.intro },
+        outro: { ...defaultVideoCard(), ...current.project_settings?.outro },
+      },
+    } : null);
   }, [current]);
   useEffect(() => { setNotice(null); }, [selectedSeriesId]);
   const update = (patch: Partial<Series>) => setDraft(d => d ? { ...d, ...patch } : d);
@@ -89,6 +99,25 @@ export function ProjectSettingsView() {
             <label className="block space-y-1 text-xs text-zinc-400">Ghi chú phong cách (style_prompt)<textarea className={inputClass} rows={4} value={draft.style_prompt} onChange={e => update({ style_prompt: e.target.value })} placeholder="Quy tắc riêng về giọng văn, thái độ, nhịp kể…" /></label>
             <label className="block space-y-1 text-xs text-zinc-400">Vài câu mẫu bạn thích<textarea className={inputClass} rows={4} value={settings.sample_lines} onChange={e => updateSettings({ sample_lines: e.target.value })} /></label>
             <LanguageStyleFields value={settings.language} onChange={language => updateSettings({ language })} />
+          </>}
+          {tab === "intro_outro" && <>
+            <p className="text-xs text-zinc-400">
+              Cấu hình mặc định tự động áp dụng khi dựng timeline (Bước 9 hoặc Tiến trình tự động). Bạn vẫn có thể chỉnh riêng cho từng chương ở Bước 9.
+            </p>
+            <VideoCardFields
+              title="Mở đầu video (Intro)"
+              subtitle="Phát trước khi vào nội dung truyện: câu chào mừng kèm ảnh minh họa (hoặc dùng khung truyện đầu tiên nếu không chọn ảnh)."
+              placeholder="Ví dụ: Chào mừng bạn đến với {series} chương {chapter}!"
+              value={settings.intro ?? defaultVideoCard()}
+              onChange={intro => updateSettings({ intro })}
+            />
+            <VideoCardFields
+              title="Kết thúc video (Outro)"
+              subtitle="Phát sau khi hết truyện: lời cảm ơn / kêu gọi đăng ký kênh kèm ảnh kết thúc."
+              placeholder="Ví dụ: Cảm ơn bạn đã theo dõi, nhớ like và đăng ký kênh ủng hộ mình nhé!"
+              value={settings.outro ?? defaultVideoCard()}
+              onChange={outro => updateSettings({ outro })}
+            />
           </>}
           {tab === "automation" && <AutomationSettingsFields value={settings.automation} onChange={automation => updateSettings({ automation })} />}
           {tab === "voice" && <>

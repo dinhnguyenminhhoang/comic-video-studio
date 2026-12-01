@@ -386,6 +386,47 @@ impl AudioMode {
     }
 }
 
+fn default_video_card_pause_ms() -> u64 {
+    500
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct VideoCard {
+    pub enabled: bool,
+    pub text: String,
+    pub image_path: Option<String>,
+    #[serde(default = "default_video_card_pause_ms")]
+    pub pause_ms: u64,
+}
+
+impl Default for VideoCard {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            text: String::new(),
+            image_path: None,
+            pause_ms: default_video_card_pause_ms(),
+        }
+    }
+}
+
+impl VideoCard {
+    pub fn is_active(&self) -> bool {
+        self.enabled
+            && (!self.text.trim().is_empty()
+                || self.image_path.as_deref().is_some_and(|p| !p.trim().is_empty()))
+    }
+
+    pub fn expanded_text(&self, series_name: &str, chapter_number: &str) -> String {
+        self.text
+            .replace("{series}", series_name.trim())
+            .replace("{chapter}", chapter_number.trim())
+            .trim()
+            .to_string()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectSettings {
@@ -401,6 +442,8 @@ pub struct ProjectSettings {
     pub pronunciations: Vec<Pronunciation>,
     pub automation: AutomationSettings,
     pub language: LanguageStyle,
+    pub intro: VideoCard,
+    pub outro: VideoCard,
 }
 
 impl Default for ProjectSettings {
@@ -418,6 +461,8 @@ impl Default for ProjectSettings {
             pronunciations: Vec::new(),
             automation: AutomationSettings::default(),
             language: LanguageStyle::default(),
+            intro: VideoCard::default(),
+            outro: VideoCard::default(),
         }
     }
 }
@@ -801,6 +846,10 @@ pub struct TimelineDocument {
     pub logo_position: LogoPosition,
     #[serde(default = "default_logo_opacity")]
     pub logo_opacity: f32,
+    #[serde(default)]
+    pub intro: VideoCard,
+    #[serde(default)]
+    pub outro: VideoCard,
     pub segments: Vec<TimelineSegment>,
 }
 

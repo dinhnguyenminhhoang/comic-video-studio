@@ -1313,3 +1313,76 @@ async fn existing_v1_database_migrates_without_losing_content_or_audio() {
     assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn video_card_settings_roundtrip_validation_and_preservation() {
+    let f = Fixture::new().await;
+    f.dialogues().await;
+    set_chapter_audio_mode(&f.pool, &f.chapter.id, Some(AudioMode::Dubbing))
+        .await
+        .unwrap();
+    let segs = f.generate(false).await.unwrap();
+    sqlx::query("UPDATE script_segments SET audio_file = 'keep_me.wav', duration_ms = 1800 WHERE id = ?")
+        .bind(&segs[0].id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // Legacy JSON without intro/outro fields must deserialize cleanly.
+    let legacy_settings: ProjectSettings = serde_json::from_str("{}").unwrap();
+    assert!(!legacy_settings.intro.enabled);
+    assert!(!legacy_settings.outro.enabled);
+    assert_eq!(legacy_settings.intro.pause_ms, 500);
+
+    // Placeholder expansion.
+    let card = VideoCard {
+        enabled: true,
+        text: "Chào mừng đến với {series} - chương {chapter}!".into(),
+        image_path: Some("C:/temp/intro.png".into()),
+        pause_ms: 800,
+    };
+    assert_eq!(
+        card.expanded_text("Đại Quản Gia", "15"),
+        "Chào mừng đến với Đại Quản Gia - chương 15!"
+    );
+
+    // Validation bounds.
+    let too_long_pause = VideoCard {
+        pause_ms: 60_001,
+        ..card.clone()
+    };
+    assert!(validate_video_card("Mở đầu", &too_long_pause).is_err());
+    let too_long_text = VideoCard {
+        text: "a".repeat(1001),
+        ..card.clone()
+    };
+    assert!(validate_video_card("Mở đầu", &too_long_text).is_err());
+
+    // Save project with intro & outro without wiping segment audio.
+    let mut updated_cfg = f.series.project_settings.clone();
+    updated_cfg.intro = card.clone();
+    updated_cfg.outro = VideoCard {
+        enabled: true,
+        text: "Ủng hộ mình nhé!".into(),
+        image_path: None,
+        pause_ms: 1000,
+    };
+    let saved = save_project(
+        &f.pool,
+        &f.series.id,
+        &f.series.name,
+        &f.series.source_lang,
+        f.series.reading_dir,
+        &f.series.style_prompt,
+        f.series.audio_mode,
+        &updated_cfg,
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved.project_settings.intro, card);
+    assert_eq!(saved.project_settings.outro.text, "Ủng hộ mình nhé!");
+
+    let segs_after = list_script_segments(&f.pool, &f.chapter.id).await.unwrap();
+    assert_eq!(segs_after[0].audio_file.as_deref(), Some("keep_me.wav"));
+    f.close().await;
+}

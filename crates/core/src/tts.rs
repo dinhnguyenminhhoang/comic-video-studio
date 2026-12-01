@@ -19,7 +19,7 @@ use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
 
@@ -640,6 +640,148 @@ pub async fn probe_audio_duration_ms(audio_path: &Path) -> Result<u64> {
 }
 
 /// Synthesizes audio for a single script segment with hash-based caching + loudnorm post-processing.
+fn normalize_default_and_local_voice(voice_cfg: &mut TtsConfig) {
+    if voice_cfg.voice.trim().is_empty() {
+        voice_cfg.voice = match voice_cfg.backend {
+            TtsBackend::Local => "vi-VN-NamMinhNeural",
+            TtsBackend::Gemini => "Kore",
+            _ => "alloy",
+        }
+        .into();
+    }
+    if voice_cfg.backend == TtsBackend::Local {
+        voice_cfg.voice = normalized_local_voice(&voice_cfg.voice);
+    }
+}
+
+struct ResolvedTtsConnection {
+    connection_json: serde_json::Value,
+    custom_base: Option<String>,
+    custom_provider_id: Option<String>,
+    gemini_direct: bool,
+}
+
+fn resolve_tts_connection(
+    settings: &crate::models::AppSettings,
+    backend: TtsBackend,
+) -> Result<ResolvedTtsConnection> {
+    let gemini_direct =
+        backend == TtsBackend::Gemini && get_provider_api_key(ProviderId::Gemini, None)?.is_some();
+    let connection = match backend {
+        TtsBackend::Local => None,
+        TtsBackend::OpenAi => Some(settings.provider_connection(ProviderId::OpenAi, None)?),
+        TtsBackend::Gemini if gemini_direct => {
+            Some(settings.provider_connection(ProviderId::Gemini, None)?)
+        }
+        TtsBackend::Custom | TtsBackend::Gemini => {
+            let custom_id = settings
+                .task_profiles
+                .get("tts")
+                .filter(|p| p.provider == ProviderId::Custom)
+                .and_then(|p| p.custom_provider_id.as_deref());
+            Some(settings.provider_connection(ProviderId::Custom, custom_id)?)
+        }
+    };
+    let custom_base = connection.as_ref().and_then(|c| c.base_url).map(String::from);
+    let custom_provider_id = connection
+        .as_ref()
+        .and_then(|c| c.custom_provider_id)
+        .map(String::from);
+    let connection_json = serde_json::to_value(&connection)?;
+    Ok(ResolvedTtsConnection {
+        connection_json,
+        custom_base,
+        custom_provider_id,
+        gemini_direct,
+    })
+}
+
+async fn ensure_cached_tts_wav(
+    engine: &JobEngine,
+    text: &str,
+    cfg: &TtsConfig,
+    cached: &Path,
+    custom_base: Option<&str>,
+    custom_provider_id: Option<&str>,
+    gemini_direct: bool,
+) -> std::result::Result<(), JobError> {
+    if !cached.exists() || (cfg.backend == TtsBackend::Local && !local_cache_matches(cached, cfg)) {
+        let raw_tmp = cached.with_extension("raw.wav");
+        match cfg.backend {
+            TtsBackend::OpenAi | TtsBackend::Custom => {
+                let pid = if cfg.backend == TtsBackend::Custom {
+                    ProviderId::Custom
+                } else {
+                    ProviderId::OpenAi
+                };
+                let bytes = synthesize_openai_tts(
+                    text,
+                    cfg,
+                    pid,
+                    custom_base,
+                    custom_provider_id,
+                )
+                .await
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if is_transient_error(&msg) {
+                        JobError::Retryable {
+                            message: msg,
+                            retry_after_secs: None,
+                        }
+                    } else {
+                        JobError::Permanent(msg)
+                    }
+                })?;
+                write_atomic(&raw_tmp, &bytes).map_err(|e| JobError::Permanent(e.to_string()))?;
+            }
+            TtsBackend::Gemini => {
+                let bytes = synthesize_gemini_tts(
+                    text,
+                    cfg,
+                    custom_base,
+                    if gemini_direct {
+                        ProviderId::Gemini
+                    } else {
+                        ProviderId::Custom
+                    },
+                    custom_provider_id,
+                )
+                .await
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if is_transient_error(&msg) {
+                        JobError::Retryable {
+                            message: msg,
+                            retry_after_secs: None,
+                        }
+                    } else {
+                        JobError::Permanent(msg)
+                    }
+                })?;
+                write_atomic(&raw_tmp, &bytes).map_err(|e| JobError::Permanent(e.to_string()))?;
+            }
+            TtsBackend::Local => {
+                synthesize_local_with_retry(engine, text, cfg, &raw_tmp)
+                    .await
+                    .map_err(|e| JobError::Permanent(e.to_string()))?;
+            }
+        }
+
+        postprocess_wav_with_ffmpeg(&raw_tmp, cached, cfg)
+            .await
+            .map_err(|e| JobError::Permanent(e.to_string()))?;
+        if cfg.backend == TtsBackend::Local {
+            let metadata = serde_json::to_vec(&expected_local_identity(cfg))
+                .map_err(|e| JobError::Permanent(e.to_string()))?;
+            write_atomic(&cached.with_extension("json"), &metadata)
+                .map_err(|e| JobError::Permanent(e.to_string()))?;
+        }
+        let _ = std::fs::remove_file(&raw_tmp);
+    }
+    Ok(())
+}
+
 pub async fn synthesize_segment_tts(
     pool: &SqlitePool,
     ws: &Workspace,
@@ -689,17 +831,7 @@ pub async fn synthesize_segment_tts(
             voice_cfg.pitch = voice.pitch;
         }
     }
-    if voice_cfg.voice.trim().is_empty() {
-        voice_cfg.voice = match voice_cfg.backend {
-            TtsBackend::Local => "vi-VN-NamMinhNeural",
-            TtsBackend::Gemini => "Kore",
-            _ => "alloy",
-        }
-        .into();
-    }
-    if voice_cfg.backend == TtsBackend::Local {
-        voice_cfg.voice = normalized_local_voice(&voice_cfg.voice);
-    }
+    normalize_default_and_local_voice(&mut voice_cfg);
     let cfg = delivery_config(
         &voice_cfg,
         &seg.emotion,
@@ -728,33 +860,17 @@ pub async fn synthesize_segment_tts(
     std::fs::create_dir_all(&cache_dir)?;
 
     let settings = load_settings(pool).await?;
-    let gemini_direct =
-        cfg.backend == TtsBackend::Gemini && get_provider_api_key(ProviderId::Gemini, None)?.is_some();
-    let connection = match cfg.backend {
-        TtsBackend::Local => None,
-        TtsBackend::OpenAi => Some(settings.provider_connection(ProviderId::OpenAi, None)?),
-        TtsBackend::Gemini if gemini_direct => {
-            Some(settings.provider_connection(ProviderId::Gemini, None)?)
-        }
-        TtsBackend::Custom | TtsBackend::Gemini => {
-            let custom_id = settings
-                .task_profiles
-                .get("tts")
-                .filter(|p| p.provider == ProviderId::Custom)
-                .and_then(|p| p.custom_provider_id.as_deref());
-            Some(settings.provider_connection(ProviderId::Custom, custom_id)?)
-        }
-    };
-    let custom_base = connection.as_ref().and_then(|c| c.base_url).map(String::from);
-    let custom_provider_id = connection
-        .as_ref()
-        .and_then(|c| c.custom_provider_id)
-        .map(String::from);
+    let ResolvedTtsConnection {
+        connection_json,
+        custom_base,
+        custom_provider_id,
+        gemini_direct,
+    } = resolve_tts_connection(&settings, cfg.backend)?;
     let key = sha256_hex(
         json!({
             "tts": tts_cache_key(&spoken_text, &cfg), "audio_mode": mode, "speaker": seg.speaker_id,
             "emotion": seg.emotion, "pronunciations": series.project_settings.pronunciations,
-            "provider_connection": connection,
+            "provider_connection": connection_json,
             "gemini_direct": gemini_direct,
         })
         .to_string()
@@ -801,84 +917,16 @@ pub async fn synthesize_segment_tts(
                 let custom_base = custom_base_clone.clone();
                 let custom_provider_id = custom_provider_id_clone.clone();
                 async move {
-                    if !cached.exists()
-                        || (cfg.backend == TtsBackend::Local && !local_cache_matches(&cached, &cfg))
-                    {
-                        let raw_tmp = cached.with_extension("raw.wav");
-                        match cfg.backend {
-                            TtsBackend::OpenAi | TtsBackend::Custom => {
-                                let pid = if cfg.backend == TtsBackend::Custom {
-                                    ProviderId::Custom
-                                } else {
-                                    ProviderId::OpenAi
-                                };
-                                let bytes = synthesize_openai_tts(
-                                    &text,
-                                    &cfg,
-                                    pid,
-                                    custom_base.as_deref(),
-                                    custom_provider_id.as_deref(),
-                                )
-                                .await
-                                .map_err(|e| {
-                                    let msg = e.to_string();
-                                    if is_transient_error(&msg) {
-                                        JobError::Retryable {
-                                            message: msg,
-                                            retry_after_secs: None,
-                                        }
-                                    } else {
-                                        JobError::Permanent(msg)
-                                    }
-                                })?;
-                                write_atomic(&raw_tmp, &bytes)
-                                    .map_err(|e| JobError::Permanent(e.to_string()))?;
-                            }
-                            TtsBackend::Gemini => {
-                                let bytes = synthesize_gemini_tts(
-                                    &text,
-                                    &cfg,
-                                    custom_base.as_deref(),
-                                    if gemini_direct {
-                                        ProviderId::Gemini
-                                    } else {
-                                        ProviderId::Custom
-                                    },
-                                    custom_provider_id.as_deref(),
-                                )
-                                .await
-                                .map_err(|e| {
-                                    let msg = e.to_string();
-                                    if is_transient_error(&msg) {
-                                        JobError::Retryable {
-                                            message: msg,
-                                            retry_after_secs: None,
-                                        }
-                                    } else {
-                                        JobError::Permanent(msg)
-                                    }
-                                })?;
-                                write_atomic(&raw_tmp, &bytes)
-                                    .map_err(|e| JobError::Permanent(e.to_string()))?;
-                            }
-                            TtsBackend::Local => {
-                                synthesize_local_with_retry(engine, &text, &cfg, &raw_tmp)
-                                    .await
-                                    .map_err(|e| JobError::Permanent(e.to_string()))?;
-                            }
-                        }
-
-                        postprocess_wav_with_ffmpeg(&raw_tmp, &cached, &cfg)
-                            .await
-                            .map_err(|e| JobError::Permanent(e.to_string()))?;
-                        if cfg.backend == TtsBackend::Local {
-                            let metadata = serde_json::to_vec(&expected_local_identity(&cfg))
-                                .map_err(|e| JobError::Permanent(e.to_string()))?;
-                            write_atomic(&cached.with_extension("json"), &metadata)
-                                .map_err(|e| JobError::Permanent(e.to_string()))?;
-                        }
-                        let _ = std::fs::remove_file(&raw_tmp);
-                    }
+                    ensure_cached_tts_wav(
+                        engine,
+                        &text,
+                        &cfg,
+                        &cached,
+                        custom_base.as_deref(),
+                        custom_provider_id.as_deref(),
+                        gemini_direct,
+                    )
+                    .await?;
 
                     let bytes =
                         std::fs::read(&cached).map_err(|e| JobError::Permanent(e.to_string()))?;
@@ -917,6 +965,136 @@ pub async fn synthesize_segment_tts(
         .mark_downstream_stale(chapter_id, PipelineStep::Tts)
         .await;
     Ok(updated)
+}
+
+/// Synthesizes or reuses cached TTS audio for an intro/outro video card using the series voice config.
+pub async fn synthesize_card_tts(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    card_key: &str,
+    raw_text: &str,
+) -> Result<(PathBuf, u64)> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Lời thoại {card_key} đang trống."));
+    }
+    let chapter = get_chapter_by_id(pool, chapter_id)
+        .await?
+        .ok_or_else(|| anyhow!("Chapter not found: {chapter_id}"))?;
+    let series = get_series_by_id(pool, &chapter.series_id)
+        .await?
+        .ok_or_else(|| anyhow!("Series not found: {}", chapter.series_id))?;
+
+    let mut voice_cfg = series.project_settings.tts.clone();
+    crate::project::validate_tts(&voice_cfg)?;
+    normalize_default_and_local_voice(&mut voice_cfg);
+    let cfg = delivery_config(
+        &voice_cfg,
+        "neutral",
+        series.project_settings.emotion_level,
+    );
+    crate::project::validate_tts(&cfg)?;
+
+    let characters = list_characters(pool, &series.id).await?;
+    let spoken_text = pronunciation_text(
+        trimmed,
+        &crate::language::spoken_rules(
+            &series.project_settings.language,
+            &series.project_settings.pronunciations,
+            &characters,
+        ),
+        &characters,
+    );
+
+    let chapter_dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
+    let cache_dir = ws.cache_dir().join("tts");
+    std::fs::create_dir_all(&cache_dir)?;
+
+    let settings = load_settings(pool).await?;
+    let ResolvedTtsConnection {
+        connection_json,
+        custom_base,
+        custom_provider_id,
+        gemini_direct,
+    } = resolve_tts_connection(&settings, cfg.backend)?;
+
+    let key = sha256_hex(
+        json!({
+            "tts": tts_cache_key(&spoken_text, &cfg),
+            "card": true,
+            "speaker": Option::<String>::None,
+            "emotion": "neutral",
+            "pronunciations": series.project_settings.pronunciations,
+            "provider_connection": connection_json,
+            "gemini_direct": gemini_direct,
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let cached_wav = cache_dir.join(format!("{key}.wav"));
+    let _cache_writer = engine.lock_cache(&format!("tts:{key}")).await?;
+    let final_wav = chapter_dir
+        .join("audio")
+        .join(format!("card_{card_key}_{}.wav", &key[..12]));
+
+    let resource = match cfg.backend {
+        TtsBackend::Local => ResourceKind::Gpu,
+        TtsBackend::OpenAi | TtsBackend::Gemini | TtsBackend::Custom => ResourceKind::Api,
+    };
+    let item_key = format!("card_{card_key}");
+    let job_id = engine
+        .enqueue_job(chapter_id, PipelineStep::Tts, &item_key, &key)
+        .await?;
+
+    let text = spoken_text;
+    let cfg_clone = cfg.clone();
+    let cached_clone = cached_wav.clone();
+    let final_clone = final_wav.clone();
+    let custom_base_clone = custom_base.clone();
+    let custom_provider_id_clone = custom_provider_id.clone();
+
+    let _ = engine
+        .execute_job(
+            &job_id,
+            chapter_id,
+            PipelineStep::Tts,
+            &item_key,
+            resource,
+            move |_token| {
+                let text = text.clone();
+                let cfg = cfg_clone.clone();
+                let cached = cached_clone.clone();
+                let final_out = final_clone.clone();
+                let custom_base = custom_base_clone.clone();
+                let custom_provider_id = custom_provider_id_clone.clone();
+                async move {
+                    ensure_cached_tts_wav(
+                        engine,
+                        &text,
+                        &cfg,
+                        &cached,
+                        custom_base.as_deref(),
+                        custom_provider_id.as_deref(),
+                        gemini_direct,
+                    )
+                    .await?;
+
+                    let bytes =
+                        std::fs::read(&cached).map_err(|e| JobError::Permanent(e.to_string()))?;
+                    write_atomic(&final_out, &bytes)
+                        .map_err(|e| JobError::Permanent(e.to_string()))?;
+
+                    Ok(final_out.display().to_string())
+                }
+            },
+        )
+        .await
+        .map_err(|e| anyhow!(e.to_string()))?;
+
+    let duration_ms = probe_audio_duration_ms(&final_wav).await?;
+    Ok((final_wav, duration_ms))
 }
 
 const MAX_FAILURES_IN_A_ROW: usize = 3;

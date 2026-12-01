@@ -4,6 +4,12 @@ export type ReadingDirection = "rtl" | "ltr" | "vertical";
 export type AudioMode = "narration" | "dubbing";
 
 export interface Pronunciation { written: string; spoken: string }
+export interface VideoCard {
+  enabled: boolean;
+  text: string;
+  image_path: string | null;
+  pause_ms: number;
+}
 export interface ProjectSettings {
   genre: string;
   setting: string;
@@ -17,6 +23,8 @@ export interface ProjectSettings {
   pronunciations: Pronunciation[];
   automation: AutomationSettings;
   language: LanguageStyle;
+  intro?: VideoCard;
+  outro?: VideoCard;
 }
 export type Region = "standard" | "northern" | "central" | "southern" | "mekong";
 export interface LanguageStyle {
@@ -471,6 +479,8 @@ export interface TimelineDocument {
   logo_path?: string | null;
   logo_position?: LogoPosition;
   logo_opacity?: number;
+  intro?: VideoCard;
+  outro?: VideoCard;
   segments: TimelineSegment[];
 }
 

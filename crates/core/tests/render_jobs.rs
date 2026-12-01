@@ -4,6 +4,7 @@ use pipeline_core::db::{SqlitePool, connect_and_migrate, create_series, upsert_c
 use pipeline_core::job::{JobEngine, ResourceLimits};
 use pipeline_core::models::{
     LogoPosition, MotionPreset, ReadingDirection, TimelineClip, TimelineDocument, TimelineSegment,
+    VideoCard,
 };
 use pipeline_core::process_group::HideWindow;
 use pipeline_core::render::render_chapter_video;
@@ -49,6 +50,8 @@ impl Fixture {
             logo_path: None,
             logo_position: LogoPosition::TopRight,
             logo_opacity: 0.85,
+            intro: VideoCard::default(),
+            outro: VideoCard::default(),
             segments: vec![TimelineSegment {
                 segment_id: "segment".into(),
                 idx: 0,
@@ -443,4 +446,112 @@ async fn failed_segment_decorations_and_final_concat_are_saved_as_failed() {
     assert!(error.unwrap().contains("FFmpeg exited"));
     assert!(finished_at.is_some());
     fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "Requires FFmpeg; tests intro & outro cards end-to-end with caching and shifted subtitles"]
+async fn renders_intro_and_outro_cards_with_cached_parts_and_shifted_srt() {
+    let mut fixture = Fixture::new().await;
+    let intro_img = fixture.ws.root().join("intro.png");
+    let outro_img = fixture.ws.root().join("outro.png");
+    image::RgbImage::from_pixel(128, 96, image::Rgb([180, 60, 60]))
+        .save(&intro_img)
+        .unwrap();
+    image::RgbImage::from_pixel(128, 96, image::Rgb([60, 160, 80]))
+        .save(&outro_img)
+        .unwrap();
+
+    fixture.timeline.burn_subtitles = true;
+    fixture.timeline.intro = VideoCard {
+        enabled: true,
+        text: String::new(),
+        image_path: Some(intro_img.display().to_string()),
+        pause_ms: 1200,
+    };
+    fixture.timeline.outro = VideoCard {
+        enabled: true,
+        text: String::new(),
+        image_path: Some(outro_img.display().to_string()),
+        pause_ms: 1200,
+    };
+    save_chapter_timeline(&fixture.pool, &fixture.ws, &fixture.timeline)
+        .await
+        .unwrap();
+
+    let first = render_chapter_video(
+        &fixture.pool,
+        &fixture.ws,
+        &fixture.engine,
+        &fixture.timeline.chapter_id,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.segments_rendered, 3);
+    assert_eq!(first.segments_reused_from_cache, 0);
+    assert_eq!(first.total_duration_ms, 3400);
+    assert_eq!(fixture.latest_job("part_intro").await.0, "succeeded");
+    assert_eq!(fixture.latest_job("part_0001").await.0, "succeeded");
+    assert_eq!(fixture.latest_job("part_outro").await.0, "succeeded");
+
+    let srt = std::fs::read_to_string(&first.srt_abs_path).unwrap();
+    assert!(srt.contains("00:00:01,200 --> 00:00:02,200"), "srt:\n{srt}");
+    assert!(srt.contains("Render fixture."), "srt:\n{srt}");
+
+    let probe = ffprobe_duration_secs(&PathBuf::from(&first.output_abs_path));
+    assert!(
+        probe >= 3.1 && probe <= 3.8,
+        "expected ~3.4s final video with intro+story+outro, got {probe}"
+    );
+
+    let second = render_chapter_video(
+        &fixture.pool,
+        &fixture.ws,
+        &fixture.engine,
+        &fixture.timeline.chapter_id,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.segments_rendered, 0);
+    assert_eq!(second.segments_reused_from_cache, 3);
+
+    // Changing only the intro image file bytes invalidates only the intro part.
+    image::RgbImage::from_pixel(128, 96, image::Rgb([220, 200, 40]))
+        .save(&intro_img)
+        .unwrap();
+    let third = render_chapter_video(
+        &fixture.pool,
+        &fixture.ws,
+        &fixture.engine,
+        &fixture.timeline.chapter_id,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(third.segments_rendered, 1);
+    assert_eq!(third.segments_reused_from_cache, 2);
+    pipeline_core::timeline::validate_timeline_sources(&fixture.pool, &fixture.ws, &fixture.timeline)
+        .await
+        .unwrap();
+    fixture.close().await;
+}
+
+fn ffprobe_duration_secs(video: &std::path::Path) -> f64 {
+    let (_, ffprobe) = pipeline_core::render::resolve_ffmpeg_binaries();
+    let bin = ffprobe.unwrap_or_else(|| PathBuf::from("ffprobe"));
+    let out = std::process::Command::new(bin)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            &video.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "ffprobe failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
 }

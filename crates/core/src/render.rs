@@ -1,11 +1,13 @@
+use crate::db::{get_chapter_by_id, get_series_by_id};
 use crate::job::{JobEngine, JobError, ResourceKind};
 use crate::models::{
-    FfmpegCapabilities, JobStatus, LogoPosition, MotionPreset, PanelBbox, PipelineStep,
-    RenderResult, TimelineClip, TimelineDocument, TimelineSegment,
+    Chapter, FfmpegCapabilities, JobStatus, LogoPosition, MotionPreset, PanelBbox, PipelineStep,
+    RenderResult, Series, TimelineClip, TimelineDocument, TimelineSegment, VideoCard,
 };
 use crate::process_group::{HideWindow, ProcessGroup};
 use crate::timeline::{
-    chapter_render_dir, load_chapter_timeline, validate_timeline_sources, write_chapter_srt,
+    chapter_render_dir, load_chapter_timeline, validate_timeline_sources,
+    write_chapter_srt_segments,
 };
 use crate::workspace::{Workspace, sha256_hex};
 use anyhow::{Context, Result, anyhow};
@@ -334,6 +336,7 @@ fn decorate_clip_args(
 /// so unusually large segments retain the bounded-memory clip-by-clip fallback.
 fn static_segment_args(
     seg: &TimelineSegment,
+    prefix: &str,
     timeline: &TimelineDocument,
     format: (u32, u32, u32),
     encoder: &str,
@@ -353,7 +356,7 @@ fn static_segment_args(
     let mut labels = String::new();
     for (i, clip) in seg.clips.iter().enumerate() {
         let source = load_cropped_source(Path::new(&clip.image_abs_path), clip.bbox.as_ref())?;
-        let frame = frames_dir.join(format!("seg_{:04}_clip_{i:02}.jpg", seg.idx + 1));
+        let frame = frames_dir.join(format!("{prefix}_clip_{i:02}.jpg"));
         compose_blurred_frame(&source, width, height, &frame)?;
         args.extend([
             "-loop".into(),
@@ -386,7 +389,7 @@ fn static_segment_args(
         if content.is_empty() {
             None
         } else {
-            let path = frames_dir.join(format!("seg_{:04}_static.srt", seg.idx + 1));
+            let path = frames_dir.join(format!("{prefix}_static.srt"));
             std::fs::write(&path, content)?;
             Some(path)
         }
@@ -532,6 +535,98 @@ fn segment_render_hash(
     sha256_hex(payload.to_string().as_bytes())[..12].to_string()
 }
 
+struct RenderEntry {
+    prefix: String,
+    item_key: String,
+    segment: TimelineSegment,
+    extra_identity: Option<String>,
+}
+
+async fn resolve_video_card_segment(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter: &Chapter,
+    series: &Series,
+    timeline: &TimelineDocument,
+    kind: &str,
+    card: &VideoCard,
+) -> Result<Option<(TimelineSegment, Option<String>)>> {
+    if !card.is_active() {
+        return Ok(None);
+    }
+    let label = if kind == "intro" { "mở đầu" } else { "kết thúc" };
+    let expanded_text = card.expanded_text(&series.name, &chapter.number);
+    let custom_path = card
+        .image_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+
+    let ((image_abs_path, bbox), extra_identity) = match custom_path {
+        Some(path) => {
+            if !Path::new(path).is_file() {
+                return Err(anyhow!("Không tìm thấy ảnh {label}: {path}"));
+            }
+            let identity = sha256_hex(&std::fs::read(path)?);
+            ((path.to_string(), None), Some(identity))
+        }
+        None => {
+            if expanded_text.is_empty() {
+                return Ok(None);
+            }
+            let fallback_clip = if kind == "intro" {
+                timeline.segments.first().and_then(|s| s.clips.first())
+            } else {
+                timeline.segments.last().and_then(|s| s.clips.last())
+            }
+            .ok_or_else(|| anyhow!("Chưa có ảnh nào để làm khung nền cho phần {label}."))?;
+            (
+                (fallback_clip.image_abs_path.clone(), fallback_clip.bbox.clone()),
+                None,
+            )
+        }
+    };
+
+    let (duration_ms, pause_ms, audio_abs_path) = if !expanded_text.is_empty() {
+        let (wav_path, audio_ms) = crate::tts::synthesize_card_tts(
+            pool,
+            ws,
+            engine,
+            &chapter.id,
+            kind,
+            &expanded_text,
+        )
+        .await?;
+        (
+            audio_ms.max(400),
+            card.pause_ms,
+            Some(wav_path.display().to_string()),
+        )
+    } else {
+        (card.pause_ms.max(1_000), 0, None)
+    };
+
+    let total_ms = duration_ms + pause_ms;
+    let segment = TimelineSegment {
+        segment_id: format!("__{kind}__"),
+        idx: 0,
+        text: expanded_text,
+        audio_abs_path,
+        duration_ms,
+        pause_ms,
+        motion: MotionPreset::Static,
+        clips: vec![TimelineClip {
+            panel_id: format!("__{kind}__"),
+            image_abs_path,
+            bbox,
+            duration_ms: total_ms,
+            motion: MotionPreset::Static,
+        }],
+    };
+    Ok(Some((segment, extra_identity)))
+}
+
 /// Renders a chapter timeline segment-by-segment into `render/parts/seg_XXXX_<hash>.mp4`
 /// (reusing unchanged segments cleanly), then concatenates into `preview_540p.mp4` or `final_1080p.mp4`.
 pub async fn render_chapter_video(
@@ -553,13 +648,75 @@ pub async fn render_chapter_video(
         .ok_or_else(|| anyhow!("Chưa có timeline.json. Hãy bấm 'Tạo Timeline' trước."))?;
     validate_timeline_sources(pool, ws, &timeline).await?;
 
+    let chapter = get_chapter_by_id(pool, chapter_id)
+        .await?
+        .ok_or_else(|| anyhow!("Chapter not found: {chapter_id}"))?;
+    let series = get_series_by_id(pool, &chapter.series_id)
+        .await?
+        .ok_or_else(|| anyhow!("Series not found: {}", chapter.series_id))?;
+
     let render_dir = chapter_render_dir(pool, ws, chapter_id).await?;
     let parts_dir = render_dir.join("parts");
     let frames_dir = render_dir.join("frames");
     std::fs::create_dir_all(&parts_dir)?;
     std::fs::create_dir_all(&frames_dir)?;
 
-    let srt_path = write_chapter_srt(&render_dir, &timeline)?;
+    let intro_entry = resolve_video_card_segment(
+        pool,
+        ws,
+        engine,
+        &chapter,
+        &series,
+        &timeline,
+        "intro",
+        &timeline.intro,
+    )
+    .await?;
+    let outro_entry = resolve_video_card_segment(
+        pool,
+        ws,
+        engine,
+        &chapter,
+        &series,
+        &timeline,
+        "outro",
+        &timeline.outro,
+    )
+    .await?;
+
+    let mut entries: Vec<RenderEntry> = Vec::with_capacity(
+        timeline.segments.len()
+            + usize::from(intro_entry.is_some())
+            + usize::from(outro_entry.is_some()),
+    );
+    if let Some((segment, extra_identity)) = intro_entry {
+        entries.push(RenderEntry {
+            prefix: "intro".into(),
+            item_key: "part_intro".into(),
+            segment,
+            extra_identity,
+        });
+    }
+    for seg in &timeline.segments {
+        entries.push(RenderEntry {
+            prefix: format!("seg_{:04}", seg.idx + 1),
+            item_key: format!("part_{:04}", seg.idx + 1),
+            segment: seg.clone(),
+            extra_identity: None,
+        });
+    }
+    if let Some((segment, extra_identity)) = outro_entry {
+        entries.push(RenderEntry {
+            prefix: "outro".into(),
+            item_key: "part_outro".into(),
+            segment,
+            extra_identity,
+        });
+    }
+
+    let effective_segments: Vec<TimelineSegment> =
+        entries.iter().map(|e| e.segment.clone()).collect();
+    let srt_path = write_chapter_srt_segments(&render_dir, &effective_segments)?;
     let (out_w, out_h) = if preview_540p {
         (960u32, 540u32)
     } else {
@@ -574,14 +731,25 @@ pub async fn render_chapter_video(
         .map(|path| std::fs::read(path).map(|bytes| sha256_hex(&bytes)))
         .transpose()?;
 
-    let mut part_files: Vec<PathBuf> = Vec::with_capacity(timeline.segments.len());
+    let mut part_files: Vec<PathBuf> = Vec::with_capacity(entries.len());
     let mut rendered_count = 0usize;
     let mut reused_count = 0usize;
     let mut total_duration_ms = 0u64;
 
-    for seg in &timeline.segments {
+    for entry in &entries {
+        let seg = &entry.segment;
+        let prefix = entry.prefix.as_str();
+        let item_key = entry.item_key.as_str();
         let seg_total_ms = seg.duration_ms + seg.pause_ms;
         total_duration_ms += seg_total_ms;
+
+        let mut decorations = serde_json::json!({
+            "subtitles": timeline.burn_subtitles.then_some(&seg.text),
+            "logo": logo_identity, "position": timeline.logo_position, "opacity": timeline.logo_opacity,
+        });
+        if let Some(card_img) = &entry.extra_identity {
+            decorations["card_image"] = serde_json::json!(card_img);
+        }
 
         let part_hash = segment_render_hash(
             &seg.clips,
@@ -591,12 +759,9 @@ pub async fn render_chapter_video(
             out_h,
             fps,
             &encoder_label,
-            &serde_json::json!({
-                "subtitles": timeline.burn_subtitles.then_some(&seg.text),
-                "logo": logo_identity, "position": timeline.logo_position, "opacity": timeline.logo_opacity,
-            }),
+            &decorations,
         );
-        let part_path = parts_dir.join(format!("seg_{:04}_{part_hash}.mp4", seg.idx + 1));
+        let part_path = parts_dir.join(format!("{prefix}_{part_hash}.mp4"));
         if part_path.exists()
             && part_path
                 .metadata()
@@ -608,12 +773,11 @@ pub async fn render_chapter_video(
             continue;
         }
 
-        let item_key = format!("part_{:04}", seg.idx + 1);
         let job_id = engine
             .enqueue_job(
                 chapter_id,
                 PipelineStep::TimelineRender,
-                &item_key,
+                item_key,
                 &part_hash,
             )
             .await?;
@@ -625,13 +789,13 @@ pub async fn render_chapter_video(
                 &job_id,
                 chapter_id,
                 PipelineStep::TimelineRender,
-                &item_key,
+                item_key,
                 ResourceKind::Ffmpeg,
                 |_token| async {
                     let result: Result<String> = async {
                         let tmp_part = part_path.with_extension("tmp.mp4");
-                        if let Some(args) = static_segment_args(seg, &timeline, (out_w, out_h, fps), &encoder_label, preview_540p, &frames_dir, &tmp_part)? {
-                            run_ffmpeg_with_progress(&ffmpeg, &args, seg_total_ms * 1000, engine, &job_id, chapter_id, &item_key).await?;
+                        if let Some(args) = static_segment_args(seg, prefix, &timeline, (out_w, out_h, fps), &encoder_label, preview_540p, &frames_dir, &tmp_part)? {
+                            run_ffmpeg_with_progress(&ffmpeg, &args, seg_total_ms * 1000, engine, &job_id, chapter_id, item_key).await?;
                             std::fs::rename(&tmp_part, &part_path)?;
                             return Ok(part_path.display().to_string());
                         }
@@ -642,13 +806,13 @@ pub async fn render_chapter_video(
                             let src_img = load_cropped_source(Path::new(&clip.image_abs_path), clip.bbox.as_ref())?;
                             let clip_secs = (clip.duration_ms as f64 / 1000.0).max(0.4);
                             let clip_secs_str = format!("{clip_secs:.3}");
-                            let clip_mp4 = parts_dir.join(format!("tmp_seg_{:04}_c{:02}.mp4", seg.idx + 1, ci));
+                            let clip_mp4 = parts_dir.join(format!("tmp_{prefix}_c{ci:02}.mp4"));
 
                             // ScrollDown is strictly opt-in — never force scroll when user chooses Static/Zoom/Pan
                             let wants_scroll = matches!(clip.motion, MotionPreset::ScrollDown);
 
-                            let bg_jpg = frames_dir.join(format!("seg_{:04}_clip_{:02}_bg.jpg", seg.idx + 1, ci));
-                            let fg_jpg = frames_dir.join(format!("seg_{:04}_clip_{:02}_fg.jpg", seg.idx + 1, ci));
+                            let bg_jpg = frames_dir.join(format!("{prefix}_clip_{ci:02}_bg.jpg"));
+                            let fg_jpg = frames_dir.join(format!("{prefix}_clip_{ci:02}_fg.jpg"));
                             let use_scroll = wants_scroll
                                 && prepare_scroll_assets(&src_img, out_w, out_h, &bg_jpg, &fg_jpg)?;
 
@@ -681,7 +845,7 @@ pub async fn render_chapter_video(
                             } else if matches!(clip.motion, MotionPreset::Static) {
                                 // Rock-solid static frame: zero zoompan, zero vibration, super fast encode
                                 let frame_jpg =
-                                    frames_dir.join(format!("seg_{:04}_clip_{:02}.jpg", seg.idx + 1, ci));
+                                    frames_dir.join(format!("{prefix}_clip_{ci:02}.jpg"));
                                 compose_blurred_frame(&src_img, out_w, out_h, &frame_jpg)?;
                                 vec![
                                     "-loop".into(),
@@ -701,7 +865,7 @@ pub async fn render_chapter_video(
                             } else {
                                 // Single-frame input (NO `-loop 1`) into supersampled zoompan for jitter-free motion
                                 let frame_jpg =
-                                    frames_dir.join(format!("seg_{:04}_clip_{:02}.jpg", seg.idx + 1, ci));
+                                    frames_dir.join(format!("{prefix}_clip_{ci:02}.jpg"));
                                 compose_blurred_frame(&src_img, out_w, out_h, &frame_jpg)?;
                                 let clip_frames = (clip_secs * fps as f64).round().max(2.0) as u64;
                                 let vf = motion_vf_filter(clip.motion, out_w, out_h, fps, clip_frames);
@@ -719,7 +883,7 @@ pub async fn render_chapter_video(
                             let clip_srt = if timeline.burn_subtitles {
                                 let content = crate::timeline::build_srt_window(std::slice::from_ref(seg), clip_start_ms, clip_start_ms + clip.duration_ms);
                                 if content.is_empty() { None } else {
-                                    let path = frames_dir.join(format!("seg_{:04}_clip_{ci:02}.srt", seg.idx + 1));
+                                    let path = frames_dir.join(format!("{prefix}_clip_{ci:02}.srt"));
                                     std::fs::write(&path, content)?;
                                     Some(path)
                                 }
@@ -740,7 +904,7 @@ pub async fn render_chapter_video(
                                 engine,
                                 &job_id,
                                 chapter_id,
-                                &item_key,
+                                item_key,
                             )
                             .await?;
 
@@ -751,14 +915,14 @@ pub async fn render_chapter_video(
                         let video_only = if clip_mp4s.len() == 1 {
                             clip_mp4s[0].clone()
                         } else {
-                            let list_txt = parts_dir.join(format!("tmp_seg_{:04}_clips.txt", seg.idx + 1));
+                            let list_txt = parts_dir.join(format!("tmp_{prefix}_clips.txt"));
                             let list_body = clip_mp4s
                                 .iter()
                                 .map(|p| format!("file '{}'", p.display().to_string().replace('\'', "'\\''")))
                                 .collect::<Vec<_>>()
                                 .join("\n");
                             std::fs::write(&list_txt, list_body)?;
-                            let merged = parts_dir.join(format!("tmp_seg_{:04}_v.mp4", seg.idx + 1));
+                            let merged = parts_dir.join(format!("tmp_{prefix}_v.mp4"));
                             let args = vec![
                                 "-f".into(),
                                 "concat".into(),
@@ -770,7 +934,7 @@ pub async fn render_chapter_video(
                                 "copy".into(),
                                 merged.display().to_string(),
                             ];
-                            run_ffmpeg_with_progress(&ffmpeg, &args, seg_total_ms * 1000, engine, &job_id, chapter_id, &item_key).await?;
+                            run_ffmpeg_with_progress(&ffmpeg, &args, seg_total_ms * 1000, engine, &job_id, chapter_id, item_key).await?;
                             let _ = std::fs::remove_file(&list_txt);
                             merged
                         };
@@ -825,7 +989,7 @@ pub async fn render_chapter_video(
                             engine,
                             &job_id,
                             chapter_id,
-                            &item_key,
+                            item_key,
                         )
                         .await?;
                         std::fs::rename(&tmp_part, &part_path)?;

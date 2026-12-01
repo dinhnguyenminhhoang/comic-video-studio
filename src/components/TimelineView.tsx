@@ -26,9 +26,11 @@ import {
   type RenderResult,
   type TimelineDocument,
 } from "../lib/tauriApi";
+import { defaultVideoCard } from "../lib/projectSettings";
 import { useAppStore } from "../store/useAppStore";
 import { CoverageNotice } from "./CoverageNotice";
 import { ThumbnailPanel } from "./ThumbnailPanel";
+import { VideoCardFields } from "./VideoCardFields";
 
 const MOTION_OPTIONS: Array<{ value: MotionPreset; label: string }> = [
   { value: "static", label: "Giữ nguyên khung (Tĩnh - mặc định)" },
@@ -124,6 +126,9 @@ function ChapterTimelineView() {
     if (!isTauriRuntime() || !selectedChapterId) return;
     setBusy(true);
     try {
+      if (timeline) {
+        await tauriApi.saveChapterTimeline(timeline);
+      }
       const srt = await tauriApi.generateChapterSrt(selectedChapterId);
       setSrtPreview(srt);
       setNotice("Đã sinh file phụ đề render/subs.srt.");
@@ -267,6 +272,8 @@ function ChapterTimelineView() {
           {timeline && (
             <span className="font-mono text-zinc-400">
               {timeline.segments.length} đoạn · {totalClips} khung ({coveredPages}/{chapterPageCount || coveredPages} trang) · Tổng ~{totalSec.toFixed(1)}s
+              {timeline.intro?.enabled ? " · Mở đầu" : ""}
+              {timeline.outro?.enabled ? " · Kết thúc" : ""}
             </span>
           )}
         </div>
@@ -525,6 +532,28 @@ function ChapterTimelineView() {
                   )}
                 </div>
               </div>
+            </div>
+          )}
+
+          {timeline && (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 text-xs space-y-2.5">
+              <div className="font-semibold text-white">Mở đầu &amp; Kết thúc video</div>
+              <VideoCardFields
+                compact
+                title="Mở đầu (Intro)"
+                subtitle="Chạy trước nội dung truyện"
+                placeholder="Chào mừng bạn đến với…"
+                value={timeline.intro ?? defaultVideoCard()}
+                onChange={(intro) => setTimeline({ ...timeline, intro })}
+              />
+              <VideoCardFields
+                compact
+                title="Kết thúc (Outro)"
+                subtitle="Chạy sau khi hết nội dung"
+                placeholder="Cảm ơn bạn đã theo dõi, nhớ ủng hộ mình nhé!"
+                value={timeline.outro ?? defaultVideoCard()}
+                onChange={(outro) => setTimeline({ ...timeline, outro })}
+              />
             </div>
           )}
 

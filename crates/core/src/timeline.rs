@@ -2,7 +2,7 @@ use crate::db::{SqlitePool, get_chapter_by_id, get_series_by_id, list_script_seg
 use crate::image_ops::page_artifact_paths;
 use crate::models::{
     ChapterCoverage, MotionPreset, Page, PanelBbox, SkippedPage, TimelineClip, TimelineDocument,
-    TimelineSegment,
+    TimelineSegment, VideoCard,
 };
 use crate::workspace::{Workspace, write_atomic};
 use anyhow::{Result, anyhow};
@@ -15,6 +15,54 @@ fn default_clip_motion() -> MotionPreset {
     // Hold each panel cleanly on a blurred 16:9 backdrop by default (zero shake/jitter).
     // Users can opt into ScrollDown or smooth Zoom/Pan per segment or for the whole chapter.
     MotionPreset::Static
+}
+
+fn chapter_card_from_series(card: &VideoCard, series_name: &str, chapter_number: &str) -> VideoCard {
+    let image_path = card
+        .image_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(String::from);
+    VideoCard {
+        enabled: card.enabled,
+        text: card.expanded_text(series_name, chapter_number),
+        image_path,
+        pause_ms: card.pause_ms,
+    }
+}
+
+pub fn estimate_card_duration_ms(card: &VideoCard) -> u64 {
+    let trimmed = card.text.trim();
+    if trimmed.is_empty() {
+        card.pause_ms.max(1_000)
+    } else {
+        ((trimmed.chars().count() as f64 / 13.0) * 1000.0)
+            .round()
+            .clamp(1_200.0, 30_000.0) as u64
+    }
+}
+
+fn preview_card_segment(kind: &str, card: &VideoCard) -> Option<TimelineSegment> {
+    if !card.is_active() {
+        return None;
+    }
+    let trimmed = card.text.trim();
+    let (duration_ms, pause_ms) = if trimmed.is_empty() {
+        (card.pause_ms.max(1_000), 0)
+    } else {
+        (estimate_card_duration_ms(card), card.pause_ms)
+    };
+    Some(TimelineSegment {
+        segment_id: format!("__{kind}__"),
+        idx: 0,
+        text: trimmed.to_string(),
+        audio_abs_path: None,
+        duration_ms,
+        pause_ms,
+        motion: MotionPreset::Static,
+        clips: Vec::new(),
+    })
 }
 
 pub async fn chapter_render_dir(
@@ -221,6 +269,16 @@ pub async fn build_chapter_timeline(
         logo_path: None,
         logo_position: crate::models::LogoPosition::TopRight,
         logo_opacity: 0.85,
+        intro: chapter_card_from_series(
+            &series.project_settings.intro,
+            &series.name,
+            &chapter.number,
+        ),
+        outro: chapter_card_from_series(
+            &series.project_settings.outro,
+            &series.name,
+            &chapter.number,
+        ),
         segments: tl_segments,
     };
 
@@ -348,6 +406,8 @@ pub async fn save_chapter_timeline(
     ws: &Workspace,
     timeline: &TimelineDocument,
 ) -> Result<PathBuf> {
+    crate::project::validate_video_card("Mở đầu video", &timeline.intro)?;
+    crate::project::validate_video_card("Kết thúc video", &timeline.outro)?;
     let render_dir = chapter_render_dir(pool, ws, &timeline.chapter_id).await?;
     let path = render_dir.join("timeline.json");
     write_atomic(&path, serde_json::to_string_pretty(timeline)?.as_bytes())?;
@@ -424,7 +484,22 @@ pub fn split_into_subtitle_cues(text: &str, max_chars: usize, max_lines: usize) 
 /// Generates an SRT subtitle file from a TimelineDocument, allocating timing proportionally
 /// by character length across each segment's actual spoken `duration_ms`.
 pub fn build_srt_content(timeline: &TimelineDocument) -> String {
-    build_srt_window(&timeline.segments, 0, u64::MAX)
+    let intro = preview_card_segment("intro", &timeline.intro);
+    let outro = preview_card_segment("outro", &timeline.outro);
+    if intro.is_none() && outro.is_none() {
+        return build_srt_window(&timeline.segments, 0, u64::MAX);
+    }
+    let mut all = Vec::with_capacity(
+        timeline.segments.len() + usize::from(intro.is_some()) + usize::from(outro.is_some()),
+    );
+    if let Some(seg) = intro {
+        all.push(seg);
+    }
+    all.extend(timeline.segments.iter().cloned());
+    if let Some(seg) = outro {
+        all.push(seg);
+    }
+    build_srt_window(&all, 0, u64::MAX)
 }
 
 /// Subtitle times relative to a clip window. Cues crossing a clip boundary are split,
@@ -472,6 +547,13 @@ pub fn build_srt_window(segments: &[TimelineSegment], window_start: u64, window_
     out
 }
 
+pub fn write_chapter_srt_segments(render_dir: &Path, segments: &[TimelineSegment]) -> Result<PathBuf> {
+    let srt_path = render_dir.join("subs.srt");
+    let content = build_srt_window(segments, 0, u64::MAX);
+    write_atomic(&srt_path, content.as_bytes())?;
+    Ok(srt_path)
+}
+
 pub fn write_chapter_srt(render_dir: &Path, timeline: &TimelineDocument) -> Result<PathBuf> {
     let srt_path = render_dir.join("subs.srt");
     let content = build_srt_content(timeline);
@@ -506,5 +588,53 @@ mod tests {
     #[test]
     fn defaults_to_static_without_auto_scroll() {
         assert_eq!(default_clip_motion(), MotionPreset::Static);
+    }
+
+    #[test]
+    fn build_srt_content_includes_intro_and_outro_when_active() {
+        let base = TimelineDocument {
+            chapter_id: "ch1".into(),
+            fps: 30,
+            width: 1920,
+            height: 1080,
+            bgm_path: None,
+            bgm_volume: 0.12,
+            burn_subtitles: true,
+            logo_path: None,
+            logo_position: crate::models::LogoPosition::TopRight,
+            logo_opacity: 0.85,
+            intro: VideoCard::default(),
+            outro: VideoCard::default(),
+            segments: vec![TimelineSegment {
+                segment_id: "s1".into(),
+                idx: 0,
+                text: "Nội dung chính.".into(),
+                audio_abs_path: None,
+                duration_ms: 2000,
+                pause_ms: 0,
+                motion: MotionPreset::Static,
+                clips: Vec::new(),
+            }],
+        };
+        let without_cards = build_srt_content(&base);
+        assert!(without_cards.starts_with("1\n00:00:00,000 --> 00:00:02,000\nNội dung chính."));
+
+        let mut with_cards = base.clone();
+        with_cards.intro = VideoCard {
+            enabled: true,
+            text: String::new(),
+            image_path: Some("intro.png".into()),
+            pause_ms: 1500,
+        };
+        with_cards.outro = VideoCard {
+            enabled: true,
+            text: "Cảm ơn bạn đã xem!".into(),
+            image_path: None,
+            pause_ms: 500,
+        };
+        let shifted = build_srt_content(&with_cards);
+        assert!(shifted.contains("00:00:01,500 --> 00:00:03,500\nNội dung chính."));
+        assert!(shifted.contains("00:00:03,500 -->"));
+        assert!(shifted.contains("Cảm ơn bạn đã xem!"));
     }
 }

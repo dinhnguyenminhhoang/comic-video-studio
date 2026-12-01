@@ -1,5 +1,9 @@
 import { defaultAutomationSettings } from "./automation";
-import type { CharacterProfile, LanguageStyle, ProjectSettings, TtsBackend, TtsConfig } from "./tauriApi";
+import type { CharacterProfile, LanguageStyle, ProjectSettings, TtsBackend, TtsConfig, VideoCard } from "./tauriApi";
+
+export function defaultVideoCard(): VideoCard {
+  return { enabled: false, text: "", image_path: null, pause_ms: 500 };
+}
 
 export const inputClass = "w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none";
 export const buttonClass = "rounded-md bg-indigo-600 px-3 py-2 text-sm text-white hover:bg-indigo-500 disabled:opacity-40";
@@ -15,7 +19,8 @@ export function backendDefaults(backend: TtsBackend): Pick<TtsConfig, "backend" 
 export function defaultProjectSettings(): ProjectSettings {
   return { genre: "", setting: "", plot_summary: "", style_preset: "dramatic", emotion_level: 3,
     word_choice: "balanced", allow_slang: false, sample_lines: "", tts: { ...defaultTtsConfig }, pronunciations: [],
-    automation: defaultAutomationSettings(), language: defaultLanguageStyle() };
+    automation: defaultAutomationSettings(), language: defaultLanguageStyle(),
+    intro: defaultVideoCard(), outro: defaultVideoCard() };
 }
 export function defaultLanguageStyle(): LanguageStyle {
   return { region: "standard", trend_slang: false, teencode: false, cheeky: false, profanity: 0, phrases: [], avoid: "" };

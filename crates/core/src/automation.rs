@@ -385,6 +385,26 @@ async fn prepare_timeline(
     timeline.burn_subtitles = automation.burn_subtitles;
     timeline.logo_position = automation.logo_position;
     timeline.logo_opacity = automation.logo_opacity;
+    for (card, label) in [
+        (&mut timeline.intro, "ảnh mở đầu"),
+        (&mut timeline.outro, "ảnh kết thúc"),
+    ] {
+        if card.enabled
+            && let Some(path) = card
+                .image_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            && !Path::new(path).is_file()
+        {
+            progress
+                .warn(format!(
+                    "Không tìm thấy {label} “{path}”, sẽ dùng khung truyện mặc định."
+                ))
+                .await?;
+            card.image_path = None;
+        }
+    }
     save_chapter_timeline(pool, ws, &timeline).await?;
     Ok(())
 }

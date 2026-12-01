@@ -47,6 +47,18 @@ pub fn validate_automation(settings: &AutomationSettings) -> Result<()> {
     Ok(())
 }
 
+pub fn validate_video_card(label: &str, card: &VideoCard) -> Result<()> {
+    ensure!(
+        card.pause_ms <= 60_000,
+        "{label}: thời gian chờ/giữ ảnh phải từ 0 đến 60000 ms."
+    );
+    ensure!(
+        card.text.chars().count() <= 1_000,
+        "{label}: lời thoại không được vượt quá 1000 ký tự."
+    );
+    Ok(())
+}
+
 pub async fn save_project(
     pool: &SqlitePool,
     series_id: &str,
@@ -67,6 +79,8 @@ pub async fn save_project(
     );
     validate_tts(&settings.tts)?;
     validate_automation(&settings.automation)?;
+    validate_video_card("Mở đầu video", &settings.intro)?;
+    validate_video_card("Kết thúc video", &settings.outro)?;
     crate::language::validate(&settings.language)?;
     let previous = db::get_series_by_id(pool, series_id)
         .await?
