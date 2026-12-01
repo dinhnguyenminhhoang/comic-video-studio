@@ -131,3 +131,78 @@ def test_vieneu_preset_id_reaches_inference_and_audio_identity(tmp_path, monkeyp
     assert result["engine"] == "vieneu_tts"
     with pytest.raises(RuntimeError, match="không có trong bản SDK"):
         synthesize_local_tts("Text", tmp_path / "invalid.wav", voice="vieneu:Missing")
+
+
+def test_clean_text_for_tts_normalizes_punctuation() -> None:
+    raw = "**Trác Phàm** — 'Không thể nào...' hắn hét lên!! [cười]??"
+    cleaned = tts_local._clean_text_for_tts(raw)
+    assert cleaned == "Trác Phàm , 'Không thể nào, ' hắn hét lên! cười ?"
+
+
+def test_vieneu_uses_stable_sampling_and_retries_crackly_or_silent_audio(tmp_path, monkeypatch) -> None:
+    import numpy as np
+
+    calls: list[dict] = []
+    saved_peaks: list[float] = []
+    sr = 48_000
+    t = np.linspace(0.0, 1.5, int(sr * 1.5), endpoint=False, dtype=np.float32)
+    clean_wave = 1.2 * np.sin(2.0 * np.pi * 220.0 * t).astype(np.float32)  # peak > 0.95 to test normalization
+
+    # Take 1: NaN/Inf corrupted; Take 2: crackly impulse jumps; Take 3: clean wave
+    nan_wave = np.array([np.nan, 0.1, 0.2] * 1000, dtype=np.float32)
+    crackly_wave = np.zeros(sr, dtype=np.float32)
+    crackly_wave[::10] = 0.85
+    crackly_wave[1::10] = -0.85
+    takes = [nan_wave, crackly_wave, clean_wave]
+
+    class FakeVieneu:
+        sample_rate = sr
+
+        def list_preset_voices(self):
+            return [("Ngọc Huyền", "Ngọc Huyền")]
+
+        def infer(self, **kwargs):
+            calls.append(kwargs)
+            return takes.pop(0)
+
+        def save(self, audio, path):
+            arr = np.asarray(audio, dtype=np.float32)
+            saved_peaks.append(float(np.max(np.abs(arr))))
+            pcm = (np.clip(arr, -1.0, 1.0) * 32767.0).astype(np.int16)
+            with wave.open(str(path), "wb") as output:
+                output.setnchannels(1)
+                output.setsampwidth(2)
+                output.setframerate(sr)
+                output.writeframes(pcm.tobytes())
+
+    monkeypatch.setitem(sys.modules, "vieneu", SimpleNamespace(Vieneu=FakeVieneu))
+    monkeypatch.setattr(tts_local, "_VIENEU_INSTANCE", FakeVieneu())
+
+    res = synthesize_local_tts("Trác Phàm gầm lên một tiếng.", tmp_path / "stable.wav", voice="vieneu:Ngọc Huyền")
+    assert res["engine"] == "vieneu_tts"
+    assert len(calls) == 3
+    assert [c["temperature"] for c in calls] == [0.55, 0.45, 0.35]
+    assert all(c["top_k"] == 15 and c["top_p"] == 0.88 and c["repetition_penalty"] == 1.15 for c in calls)
+    assert len(saved_peaks) == 1 and saved_peaks[0] <= 0.951
+
+
+def test_vieneu_raises_when_all_attempts_produce_silent_audio(tmp_path, monkeypatch) -> None:
+    import numpy as np
+
+    class SilentVieneu:
+        sample_rate = 48_000
+
+        def list_preset_voices(self):
+            return [("Ngọc Huyền", "Ngọc Huyền")]
+
+        def infer(self, **kwargs):
+            return np.zeros(24_000, dtype=np.float32)
+
+        def save(self, audio, path):
+            pytest.fail("must not save silent audio")
+
+    monkeypatch.setitem(sys.modules, "vieneu", SimpleNamespace(Vieneu=SilentVieneu))
+    monkeypatch.setattr(tts_local, "_VIENEU_INSTANCE", SilentVieneu())
+
+    with pytest.raises(RuntimeError, match="audio quá nhỏ hoặc câm"):
+        synthesize_local_tts("Kiểm tra im lặng", tmp_path / "silent.wav", voice="vieneu:Ngọc Huyền")

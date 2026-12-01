@@ -1,24 +1,24 @@
 use crate::ai::batch::{
-    MAX_OUTPUT_TOKENS, RecordingProvider, SCRIPT_PANELS_PER_REQUEST, TRANSLATE_LINES_PER_REQUEST,
-    VISION_PANELS_PER_REQUEST, assign_panel_coverage, assign_region_panel, generate_split,
-    page_units, relative_box,
+    MAX_OUTPUT_TOKENS, PageUnit, RecordingProvider, SCRIPT_PANELS_PER_REQUEST,
+    TRANSLATE_LINES_PER_REQUEST, VISION_PANELS_PER_REQUEST, assign_panel_coverage,
+    assign_region_panel, generate_split_checked, narration_word_budget, pack_missing_units,
+    page_units, proportional_words, relative_box,
 };
 use crate::ai::pricing::estimate_cost_usd;
 use crate::ai::prompts::load_prompt;
 use crate::ai::providers::{
-    HttpLlmProvider, InvalidOutput, generate_validated_json, prepare_image_jpeg_base64,
+    HttpLlmProvider, InvalidOutput, generate_validated_json, generate_validated_json_with_check,
+    prepare_image_jpeg_base64,
 };
+use crate::ai::vietnamese::{is_ocr_noise, validate_vietnamese_text};
 use crate::ai::{ChatMessage, ContentPart, UnifiedRequest};
 use crate::db::{
     SqlitePool, VisionPanelDialogues, apply_ai_translations, apply_vision_dialogues,
     assign_text_region_panels, get_chapter_by_id, get_series_by_id, list_chapter_panels,
-    list_chapter_text_regions, list_pages,
-    list_script_segments, record_api_call, save_generated_script, slugify,
-    update_script_segment,
+    list_chapter_text_regions, list_characters, list_pages, list_script_segments, record_api_call,
+    save_generated_script, slugify, update_script_segment,
 };
-use crate::job::{
-    JobEngine, JobError, ResourceKind, is_connection_error, is_transient_error,
-};
+use crate::job::{JobEngine, JobError, ResourceKind, is_connection_error, is_transient_error};
 use crate::language::{WritingTask, system_prompt};
 use crate::models::{
     AudioMode, BudgetConfig, ChapterMetadataSuggestion, FilterPanelsResult, FilteredPanelReason,
@@ -56,6 +56,14 @@ const RECONNECT_DELAY_SECS: u64 = 10;
 
 pub(crate) fn classify_llm_error(err: anyhow::Error) -> JobError {
     let msg = err.to_string();
+    if let Some(failure) = err.downcast_ref::<crate::ai::rate_limit::HttpFailure>()
+        && (failure.status == 429 || failure.status >= 500)
+    {
+        return JobError::Retryable {
+            message: msg,
+            retry_after_secs: failure.retry_after_secs,
+        };
+    }
     // It quotes the model, whose words must not be mistaken for a network error.
     if err.downcast_ref::<InvalidOutput>().is_some() {
         return JobError::Permanent(msg);
@@ -151,9 +159,27 @@ fn is_usable(region: &TextRegionRecord, item: &TranslateItem) -> bool {
         && has_text(region, item)
 }
 
-fn usable_scene(is_story: bool, skip_reason: &str, emotion: &str, dialogues: &[crate::models::SceneDialogue]) -> bool {
-    (is_story || !skip_reason.trim().is_empty()) && dialogues.iter().all(|d|
-        (!d.emotion.trim().is_empty() || !emotion.trim().is_empty()) && ["dialogue","narration","sfx"].contains(&d.text_kind.as_str()))
+fn usable_scene(
+    is_story: bool,
+    skip_reason: &str,
+    emotion: &str,
+    dialogues: &[crate::models::SceneDialogue],
+) -> bool {
+    (is_story || !skip_reason.trim().is_empty())
+        && dialogues.iter().all(|d| {
+            (!d.emotion.trim().is_empty() || !emotion.trim().is_empty())
+                && ["dialogue", "narration", "sfx"].contains(&d.text_kind.as_str())
+        })
+}
+
+/// Strips Step 5's unrefined dialogue drafts so downstream steps rely on refined/edited text_regions.
+fn lean_scene(s: &ScenePanelSummary) -> serde_json::Value {
+    json!({
+        "panel_id": s.panel_id,
+        "scene_summary": s.scene_summary,
+        "characters": s.characters,
+        "emotion": s.emotion,
+    })
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -214,6 +240,32 @@ async fn reusable_outputs(
     Ok(found)
 }
 
+type UnitPlan<T> = (Vec<PageUnit<T>>, Vec<(String, String)>, Vec<Option<String>>);
+
+/// Reuse old per-page checkpoints before packing unfinished pages. A changed batching
+/// strategy must not turn a resumed chapter into a full paid rerun.
+async fn prepare_units<T: Clone>(
+    engine: &JobEngine,
+    chapter_id: &str,
+    step: PipelineStep,
+    mode: RunMode,
+    units: Vec<PageUnit<T>>,
+    limits: (usize, usize),
+    hash: impl Fn(&PageUnit<T>) -> String,
+) -> Result<UnitPlan<T>> {
+    let keys = units.iter().map(|u| (u.key(), hash(u))).collect::<Vec<_>>();
+    let cached = reusable_outputs(engine, chapter_id, step, &keys, mode).await?;
+    let units = pack_missing_units(
+        units,
+        &cached.iter().map(Option::is_some).collect::<Vec<_>>(),
+        limits.0,
+        limits.1,
+    );
+    let keys = units.iter().map(|u| (u.key(), hash(u))).collect::<Vec<_>>();
+    let cached = reusable_outputs(engine, chapter_id, step, &keys, mode).await?;
+    Ok((units, keys, cached))
+}
+
 /// Runs one unit as its own job, unless `reused` already holds its output.
 #[allow(clippy::too_many_arguments)]
 async fn run_unit<F, Fut>(
@@ -224,6 +276,7 @@ async fn run_unit<F, Fut>(
     key: &str,
     input_hash: &str,
     reused: Option<String>,
+    mode: RunMode,
     task: F,
 ) -> std::result::Result<UnitOutput, String>
 where
@@ -231,6 +284,21 @@ where
     Fut: Future<Output = std::result::Result<String, JobError>>,
 {
     if let Some(json) = reused {
+        return Ok(UnitOutput { json, job_id: None });
+    }
+    let _writer = engine
+        .lock_cache(&format!(
+            "ai:{chapter_id}:{}:{key}:{input_hash}",
+            step.as_str()
+        ))
+        .await
+        .map_err(|e| e.to_string())?;
+    if mode != RunMode::All
+        && let Some(json) = engine
+            .latest_succeeded_output(chapter_id, step, key, input_hash)
+            .await
+            .map_err(|e| e.to_string())?
+    {
         return Ok(UnitOutput { json, job_id: None });
     }
     let job_id = engine
@@ -319,7 +387,7 @@ struct VisionItem {
 }
 
 /// Step 5: Vision scene understanding (+ direct multilingual dialogue reading when local OCR is empty).
-/// Sends at most one page (6 panels) per request. Each finished request is saved immediately to
+/// Packs up to four small pages (six panels) per request. Each finished request is saved immediately to
 /// `text_regions` and `ai/scenes.json`, so one failing page does not lose the others.
 pub async fn run_vision_scene_chapter(
     pool: &SqlitePool,
@@ -367,8 +435,11 @@ async fn vision_chapter(
 
     let panels = list_chapter_panels(pool, chapter_id).await?;
     let memory_hints = crate::story_memory::chapter_hints(pool, ws, chapter_id).await?;
-    let continuity = crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
-    let cache_context = crate::story_memory::cache_context(pool, &series, chapter_id).await?.to_string();
+    let continuity =
+        crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
+    let cache_context = crate::story_memory::cache_context(pool, &series, chapter_id)
+        .await?
+        .to_string();
     let prompt = load_prompt("vision_scene");
 
     // Text detection may have run before the panels were split, so link regions to panels here.
@@ -522,31 +593,36 @@ async fn vision_chapter(
         "required": ["panels"]
     });
 
-    let keys: Vec<(String, String)> = units
-        .iter()
-        .map(|u| {
-            let identity = u
-                .items
-                .iter()
-                .map(|i| i.identity.as_str())
-                .collect::<Vec<_>>()
-                .join("|");
-            let hash = sha256_hex(
-                format!(
-                    "vision-cache.v2|{}|{}|{}|{}|{}|{cache_context}|{identity}",
-                    provider.cache_identity(),
-                    profile.model,
-                    profile.temperature,
-                    prompt.text,
-                    series.glossary_json
-                )
-                .as_bytes(),
-            );
-            (u.key(), hash)
-        })
-        .collect();
-    let reused =
-        reusable_outputs(engine, chapter_id, PipelineStep::VisionScene, &keys, mode).await?;
+    let hash = |u: &PageUnit<VisionItem>| {
+        let identity = u
+            .items
+            .iter()
+            .map(|i| i.identity.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
+        let hash = sha256_hex(
+            format!(
+                "vision-cache.v2|{}|{}|{}|{}|{}|{cache_context}|{identity}",
+                provider.cache_identity(),
+                profile.model,
+                profile.temperature,
+                prompt.text,
+                series.glossary_json
+            )
+            .as_bytes(),
+        );
+        hash
+    };
+    let (units, keys, reused) = prepare_units(
+        engine,
+        chapter_id,
+        PipelineStep::VisionScene,
+        mode,
+        units,
+        (VISION_PANELS_PER_REQUEST, 4),
+        hash,
+    )
+    .await?;
 
     let scenes_path = chapter_dir.join("ai").join("scenes.json");
     let mut scenes: HashMap<String, ScenePanelSummary> = std::fs::read_to_string(&scenes_path)
@@ -566,8 +642,13 @@ async fn vision_chapter(
     // A page is handed on once every request that covers it has been saved.
     let mut open_units: HashMap<String, (usize, bool)> = HashMap::new();
     for unit in &units {
-        if let Some(item) = unit.items.first() {
-            open_units.entry(item.page_id.clone()).or_default().0 += 1;
+        for page_id in unit
+            .items
+            .iter()
+            .map(|i| &i.page_id)
+            .collect::<std::collections::HashSet<_>>()
+        {
+            open_units.entry(page_id.clone()).or_default().0 += 1;
         }
     }
 
@@ -583,7 +664,7 @@ async fn vision_chapter(
                     job_id: &job_id,
                     prompt_version: &prompt.version,
                 };
-                let outputs = generate_split::<VisionItem, VisionBatchOutput>(
+                let outputs = generate_split_checked::<VisionItem, VisionBatchOutput>(
                     &recorder,
                     unit.items.clone(),
                     |chunk, _done| {
@@ -626,6 +707,17 @@ async fn vision_chapter(
                             .cloned()
                             .collect()
                     },
+                    |_chunk, output| {
+                        for p in &output.panels {
+                            validate_vietnamese_text(&p.scene_summary)?;
+                            for d in &p.dialogues {
+                                if d.text_kind != "sfx" {
+                                    validate_vietnamese_text(&d.text_vi)?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
                 )
                 .await
                 .map_err(classify_llm_error)?;
@@ -652,7 +744,8 @@ async fn vision_chapter(
                 key,
                 input_hash,
                 reused,
-                task,
+                mode,
+            task,
             )
             .await;
             (unit, outcome)
@@ -674,8 +767,15 @@ async fn vision_chapter(
         });
         match parsed {
             Ok((unit_scenes, job_id)) => {
-                let unit_scenes = unit_scenes.into_iter().filter(|p| usable_scene(p.is_story,&p.skip_reason,&p.emotion,&p.dialogues)).collect::<Vec<_>>();
-                let complete = unit.items.iter().all(|item| unit_scenes.iter().any(|scene| scene.panel_id == item.panel_id));
+                let unit_scenes = unit_scenes
+                    .into_iter()
+                    .filter(|p| usable_scene(p.is_story, &p.skip_reason, &p.emotion, &p.dialogues))
+                    .collect::<Vec<_>>();
+                let complete = unit.items.iter().all(|item| {
+                    unit_scenes
+                        .iter()
+                        .any(|scene| scene.panel_id == item.panel_id)
+                });
                 let _writing = match &feed {
                     Some(feed) => Some(feed.apply.lock().await),
                     None => None,
@@ -751,8 +851,18 @@ async fn vision_chapter(
                 )?;
                 if !complete {
                     let reason = "AI chưa trả đủ khung hợp lệ; các khung đã đọc được đã lưu. Bấm Chạy phần thiếu để làm tiếp.";
-                    if let Some((_,hash)) = keys.iter().find(|(k,_)| k == &key) { engine.reject_cached_output(chapter_id,PipelineStep::VisionScene,&key,hash,reason).await?; }
-                    failures.push(unit_failure(&label,reason));
+                    if let Some((_, hash)) = keys.iter().find(|(k, _)| k == &key) {
+                        engine
+                            .reject_cached_output(
+                                chapter_id,
+                                PipelineStep::VisionScene,
+                                &key,
+                                hash,
+                                reason,
+                            )
+                            .await?;
+                    }
+                    failures.push(unit_failure(&label, reason));
                     continue;
                 }
                 done += 1;
@@ -765,14 +875,21 @@ async fn vision_chapter(
                     done,
                     total,
                 );
-                if let (Some(feed), Some(item)) = (&feed, unit.items.first())
-                    && let Some((left, fresh)) = open_units.get_mut(&item.page_id)
-                {
-                    *left -= 1;
-                    *fresh |= job_id.is_some();
-                    if *left == 0 {
-                        // The follower only stops listening when it is cancelled with us.
-                        let _ = feed.ready.send((item.page_id.clone(), *fresh));
+                if let Some(feed) = &feed {
+                    let mut page_ids = unit
+                        .items
+                        .iter()
+                        .map(|i| i.page_id.clone())
+                        .collect::<Vec<_>>();
+                    page_ids.dedup();
+                    for page_id in page_ids {
+                        if let Some((left, fresh)) = open_units.get_mut(&page_id) {
+                            *left -= 1;
+                            *fresh |= job_id.is_some();
+                            if *left == 0 {
+                                let _ = feed.ready.send((page_id, *fresh));
+                            }
+                        }
                     }
                 }
             }
@@ -832,8 +949,14 @@ pub async fn run_vision_translate_chapter(
         while open || !running.is_empty() {
             tokio::select! {
                 next = pages.recv(), if open => match next {
-                    Some((page_id, fresh)) => {
-                        let page = OnePage { page_id, fresh, apply: &apply, changed: &changed };
+                    Some((page_id, mut fresh)) => {
+                        let mut page_ids = vec![page_id];
+                        while page_ids.len() < 4 {
+                            let Ok((id, new)) = pages.try_recv() else { break; };
+                            page_ids.push(id);
+                            fresh |= new;
+                        }
+                        let page = OnePage { page_ids, fresh, apply: &apply, changed: &changed };
                         running.push(translate_chapter(
                             pool, ws, engine, chapter_id, mode, Some(page),
                         ));
@@ -880,9 +1003,9 @@ pub async fn run_vision_translate_chapter(
     Ok(updated)
 }
 
-/// A translation limited to one page, made while Vision is still running.
+/// Translation of a small ready batch, made while Vision is still running.
 struct OnePage<'a> {
-    page_id: String,
+    page_ids: Vec<String>,
     fresh: bool,
     apply: &'a Mutex<()>,
     changed: &'a AtomicBool,
@@ -944,7 +1067,8 @@ async fn translate_chapter(
     let pages = story.pages;
     let regions = story.regions;
     let memory_hints = crate::story_memory::chapter_hints(pool, ws, chapter_id).await?;
-    let continuity = crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
+    let continuity =
+        crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
     let cache_context = crate::story_memory::cache_context(pool, &series, chapter_id).await?;
     let chapter_dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
     let scenes: Vec<ScenePanelSummary> =
@@ -961,15 +1085,24 @@ async fn translate_chapter(
     let page_lines: Vec<(usize, Vec<TextRegionRecord>)> = pages
         .iter()
         .enumerate()
-        .filter(|(_, page)| only.as_ref().is_none_or(|one| one.page_id == page.id))
+        .filter(|(_, page)| {
+            only.as_ref()
+                .is_none_or(|one| one.page_ids.contains(&page.id))
+        })
         .map(|(pos, page)| {
-            let pos = all_pages.iter().position(|p| p.id == page.id).unwrap_or(pos);
+            let pos = all_pages
+                .iter()
+                .position(|p| p.id == page.id)
+                .unwrap_or(pos);
             let lines = regions
                 .iter()
                 .filter(|r| {
                     r.page_id == page.id
                         && (!r.edited || !r.delivery_edited)
                         && !r.src_text.trim().is_empty()
+                        && (r.edited
+                            || !r.translation.trim().is_empty()
+                            || !is_ocr_noise(&r.src_text))
                 })
                 .cloned()
                 .collect();
@@ -1020,7 +1153,11 @@ async fn translate_chapter(
         json!({
             "project": crate::project::ai_context(&series),
             "continuity": if for_cache { &cache_context } else { &continuity },
-            "scenes": scenes.iter().filter(|s| panel_ids.contains(&&s.panel_id) || page_ids.contains(&&s.panel_id)).collect::<Vec<_>>(),
+            "scenes": scenes
+                .iter()
+                .filter(|s| panel_ids.contains(&&s.panel_id) || page_ids.contains(&&s.panel_id))
+                .map(lean_scene)
+                .collect::<Vec<_>>(),
             "nearby_dialogues": regions.iter().filter(|r| page_ids.contains(&&r.page_id)).map(|r| json!({"region_id": r.id, "source": r.src_text, "speaker_id": r.delivery_edited.then_some(&r.speaker_id), "emotion": r.delivery_edited.then_some(&r.emotion)})).collect::<Vec<_>>(),
             "items": lines
                 .iter()
@@ -1033,26 +1170,36 @@ async fn translate_chapter(
         .to_string()
     };
 
-    let keys: Vec<(String, String)> = units
-        .iter()
-        .map(|u| {
-            let hash = sha256_hex(
-                format!(
-                    "{}|{}|{}|{}|{}|{}",
-                    provider.cache_identity(),
-                    profile.model,
-                    profile.temperature,
-                    system,
-                    "See continuity context",
-                    payload(&u.items, true)
-                )
-                .as_bytes(),
-            );
-            (u.key(), hash)
-        })
-        .collect();
-    let translation_mode = if only.as_ref().is_some_and(|one| one.fresh) { RunMode::All } else { mode };
-    let reused = reusable_outputs(engine, chapter_id, PipelineStep::Translate, &keys, translation_mode).await?;
+    let hash = |u: &PageUnit<TextRegionRecord>| {
+        let hash = sha256_hex(
+            format!(
+                "{}|{}|{}|{}|{}|{}",
+                provider.cache_identity(),
+                profile.model,
+                profile.temperature,
+                system,
+                "See continuity context",
+                payload(&u.items, true)
+            )
+            .as_bytes(),
+        );
+        hash
+    };
+    let translation_mode = if only.as_ref().is_some_and(|one| one.fresh) {
+        RunMode::All
+    } else {
+        mode
+    };
+    let (units, keys, reused) = prepare_units(
+        engine,
+        chapter_id,
+        PipelineStep::Translate,
+        translation_mode,
+        units,
+        (TRANSLATE_LINES_PER_REQUEST, 4),
+        hash,
+    )
+    .await?;
 
     let mut jobs = Vec::with_capacity(units.len());
     for ((unit, (key, input_hash)), reused) in units.iter().zip(&keys).zip(reused) {
@@ -1067,7 +1214,7 @@ async fn translate_chapter(
                     job_id: &job_id,
                     prompt_version: &prompt.version,
                 };
-                let outputs = generate_split::<TextRegionRecord, TranslateBatchOutput>(
+                let outputs = generate_split_checked::<TextRegionRecord, TranslateBatchOutput>(
                     &recorder,
                     unit.items.clone(),
                     |chunk, _done| UnifiedRequest {
@@ -1096,6 +1243,18 @@ async fn translate_chapter(
                             .filter(|r| !output.translations.iter().any(|t| is_usable(r, t)))
                             .cloned()
                             .collect()
+                    },
+                    |chunk, output| {
+                        for t in &output.translations {
+                            if t.text_kind == "sfx" {
+                                continue;
+                            }
+                            let is_edited = chunk.iter().any(|r| r.id == t.region_id && r.edited);
+                            if !is_edited {
+                                validate_vietnamese_text(&t.translation)?;
+                            }
+                        }
+                        Ok(())
                     },
                 )
                 .await
@@ -1126,7 +1285,8 @@ async fn translate_chapter(
                 key,
                 input_hash,
                 reused,
-                task,
+                translation_mode,
+            task,
             )
             .await;
             (unit, unit.label(), unit.key(), outcome)
@@ -1149,8 +1309,14 @@ async fn translate_chapter(
                         continue;
                     }
                 };
-                let rows = rows.into_iter().filter(|t| unit.items.iter().any(|r| is_usable(r,t))).collect::<Vec<_>>();
-                let complete = unit.items.iter().all(|r| rows.iter().any(|t| is_usable(r,t)));
+                let rows = rows
+                    .into_iter()
+                    .filter(|t| unit.items.iter().any(|r| is_usable(r, t)))
+                    .collect::<Vec<_>>();
+                let complete = unit
+                    .items
+                    .iter()
+                    .all(|r| rows.iter().any(|t| is_usable(r, t)));
                 let applied = {
                     let _writing = match &only {
                         Some(one) => Some(one.apply.lock().await),
@@ -1164,8 +1330,18 @@ async fn translate_chapter(
                 }
                 if !complete {
                     let reason = "AI chưa dịch/phân tích đủ các câu; phần hợp lệ đã lưu. Bấm Dịch phần thiếu để làm tiếp.";
-                    if let Some((_,hash)) = keys.iter().find(|(k,_)| k == &key) { engine.reject_cached_output(chapter_id,PipelineStep::Translate,&key,hash,reason).await?; }
-                    failures.push(unit_failure(&label,reason));
+                    if let Some((_, hash)) = keys.iter().find(|(k, _)| k == &key) {
+                        engine
+                            .reject_cached_output(
+                                chapter_id,
+                                PipelineStep::Translate,
+                                &key,
+                                hash,
+                                reason,
+                            )
+                            .await?;
+                    }
+                    failures.push(unit_failure(&label, reason));
                     continue;
                 }
                 done += 1;
@@ -1211,7 +1387,7 @@ async fn translate_chapter(
 }
 
 /// Step 7: Generates Vietnamese narration script segments + chapter continuity summary.
-/// Writes one page per request, in reading order, so every page is narrated and saved on its own.
+/// Writes a few adjacent pages per request, preserving reading order and completed checkpoints.
 pub async fn run_generate_script_chapter(
     pool: &SqlitePool,
     ws: &Workspace,
@@ -1232,6 +1408,30 @@ pub async fn run_generate_script_confirmed(
     mode: RunMode,
     confirm_mode_change: bool,
 ) -> Result<Vec<ScriptSegmentRecord>> {
+    run_generate_script_configured(
+        pool,
+        ws,
+        engine,
+        chapter_id,
+        target_minutes,
+        mode,
+        confirm_mode_change,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_generate_script_configured(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    target_minutes: f32,
+    mode: RunMode,
+    confirm_mode_change: bool,
+    speech_config: Option<&crate::models::TtsConfig>,
+) -> Result<Vec<ScriptSegmentRecord>> {
     let chapter = get_chapter_by_id(pool, chapter_id)
         .await?
         .ok_or_else(|| anyhow!("Không tìm thấy chương."))?;
@@ -1242,7 +1442,9 @@ pub async fn run_generate_script_confirmed(
     let existing = list_script_segments(pool, chapter_id).await?;
     let mode_changed = chapter.script_audio_mode != audio_mode;
     let selection_changed = chapter.story_revision != chapter.script_story_revision;
-    if crate::project::script_replacement_needs_confirmation(&chapter, audio_mode, &existing) && !confirm_mode_change {
+    if crate::project::script_replacement_needs_confirmation(&chapter, audio_mode, &existing)
+        && !confirm_mode_change
+    {
         return Err(anyhow!(
             "Chế độ audio hoặc phần nội dung giữ/bỏ đã thay đổi. Cần xác nhận tạo lại kịch bản và audio, kể cả các đoạn sửa tay."
         ));
@@ -1318,8 +1520,21 @@ pub async fn run_generate_script_confirmed(
     let pages = story.pages;
     let regions = story.regions;
     let panels = story.panels;
+    let characters = list_characters(pool, &series.id).await?;
+    let speaker_names: HashMap<String, String> = characters
+        .iter()
+        .filter_map(|c| {
+            let name = if !c.profile.vietnamese_name.trim().is_empty() {
+                c.profile.vietnamese_name.trim()
+            } else {
+                c.name.trim()
+            };
+            (!name.is_empty()).then(|| (c.id.clone(), name.to_string()))
+        })
+        .collect();
     let memory_hints = crate::story_memory::chapter_hints(pool, ws, chapter_id).await?;
-    let continuity = crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
+    let continuity =
+        crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
 
     // Include split panels per page, or whole-page ID for any unsplit page
     let page_panel_ids: Vec<(usize, Vec<String>)> = pages
@@ -1351,7 +1566,39 @@ pub async fn run_generate_script_confirmed(
     // Context budget guard: keep glossary intact, trim older summaries first if large
     let prev_text = continuity["story_memory"].to_string();
     let characters_json = continuity.to_string();
-    let total_words = (target_minutes * 155.0).round().max(1.0) as usize;
+    // Vietnamese whitespace words are mostly syllables; estimate from real voice samples
+    // when available, otherwise use a natural 260 syllables/minute before speed adjustment.
+    let speech_config = speech_config.unwrap_or(&series.project_settings.tts);
+    let budget_identity = sha256_hex(
+        json!({"minutes": target_minutes, "tts": speech_config, "story": chapter.story_revision})
+            .to_string()
+            .as_bytes(),
+    );
+    let budget_path = chapter_dir.join("ai/narration_budget.json");
+    let stored_budget = if mode == RunMode::All {
+        None
+    } else {
+        std::fs::read_to_string(&budget_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .filter(|value| value["identity"].as_str() == Some(budget_identity.as_str()))
+            .and_then(|value| value["words"].as_u64())
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+    };
+    let total_words = match stored_budget {
+        Some(words) => words,
+        None => {
+            let words = narration_word_budget(pool, speech_config, target_minutes).await?;
+            write_atomic(
+                &budget_path,
+                json!({"identity": budget_identity, "words": words})
+                    .to_string()
+                    .as_bytes(),
+            )?;
+            words
+        }
+    };
 
     let prompt = load_prompt("script");
     let system = system_prompt(
@@ -1381,59 +1628,106 @@ pub async fn run_generate_script_confirmed(
 
     // Scenes and dialogue belonging to one batch of panels.
     let material = |page_no: usize,
+                    end_page_no: usize,
                     part: usize,
                     ids: &[String]|
      -> (
-        Vec<ScenePanelSummary>,
+        Vec<serde_json::Value>,
         Vec<(Option<String>, serde_json::Value)>,
     ) {
-        let page = &pages[page_no - 1];
-        let page_panels: Vec<PanelRecord> = panels
-            .iter()
-            .filter(|p| p.page_id == page.id)
-            .cloned()
-            .collect();
         let unit_scenes = scenes
             .iter()
             .filter(|s| ids.contains(&s.panel_id))
-            .cloned()
-            .collect();
-        let lines = regions
-            .iter()
-            .filter(|r| {
-                r.page_id == page.id
-                    && !(r.src_text.trim().is_empty() && r.translation.trim().is_empty())
-            })
-            .filter_map(|r| {
-                let panel_id = if page_panels.is_empty() {
-                    Some(page.id.clone())
+            .map(|s| {
+                if regions.is_empty() {
+                    json!(s)
                 } else {
-                    r.panel_id
-                        .clone()
-                        .or_else(|| assign_region_panel(&r.polygon, &page_panels))
-                };
-                // Lines that cannot be placed go with the first part of their page.
-                let belongs = panel_id
-                    .as_ref()
-                    .map(|p| ids.contains(p))
-                    .unwrap_or(part == 1);
-                belongs.then(|| {
-                    let line =
-                        json!({ "panel_id": panel_id, "src": r.src_text, "vi": r.translation, "speaker_id": r.speaker_id, "emotion": r.emotion, "text_kind": r.text_kind });
-                    (panel_id, line)
-                })
+                    lean_scene(s)
+                }
             })
             .collect();
+        let mut lines = Vec::new();
+        for page in &pages[page_no - 1..end_page_no] {
+            let page_panels = panels
+                .iter()
+                .filter(|p| p.page_id == page.id)
+                .cloned()
+                .collect::<Vec<_>>();
+            lines.extend(
+                regions
+                    .iter()
+                    .filter(|r| {
+                        if r.page_id != page.id {
+                            return false;
+                        }
+                        if !r.translation.trim().is_empty() {
+                            !is_ocr_noise(&r.translation)
+                        } else {
+                            !is_ocr_noise(&r.src_text)
+                        }
+                    })
+                    .filter_map(|r| {
+                        let panel_id = if page_panels.is_empty() {
+                            Some(page.id.clone())
+                        } else {
+                            r.panel_id
+                                .clone()
+                                .or_else(|| assign_region_panel(&r.polygon, &page_panels))
+                        };
+                        let belongs = panel_id
+                            .as_ref()
+                            .map(|p| ids.contains(p))
+                            .unwrap_or(part == 1);
+                        belongs.then(|| {
+                            let speaker = r
+                                .speaker_id
+                                .as_deref()
+                                .and_then(|id| speaker_names.get(id).cloned())
+                                .or_else(|| r.speaker_id.clone());
+                            let item = if !r.translation.trim().is_empty() {
+                                json!({
+                                    "panel_id": panel_id,
+                                    "vi": r.translation.trim(),
+                                    "speaker": speaker,
+                                    "emotion": r.emotion,
+                                    "text_kind": r.text_kind,
+                                })
+                            } else {
+                                json!({
+                                    "panel_id": panel_id,
+                                    "src": r.src_text.trim(),
+                                    "vi": "",
+                                    "speaker": speaker,
+                                    "emotion": r.emotion,
+                                    "text_kind": r.text_kind,
+                                })
+                            };
+                            (panel_id.clone(), item)
+                        })
+                    }),
+            );
+        }
         (unit_scenes, lines)
     };
 
-    let words_for = |count: usize| (total_words * count / chapter_panel_ids.len()).max(30);
-
-    let keys: Vec<(String, String)> = units
+    let word_positions = chapter_panel_ids
         .iter()
-        .map(|u| {
-            let (unit_scenes, lines) = material(u.page_no, u.part, &u.items);
-            let identity = json!({
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect::<HashMap<_, _>>();
+    let words_for = |ids: &[String]| {
+        proportional_words(
+            total_words,
+            ids.iter()
+                .filter_map(|id| word_positions.get(id.as_str()).copied()),
+            chapter_panel_ids.len(),
+        )
+        .max(1)
+    };
+
+    let hash = |u: &PageUnit<String>| {
+        let (unit_scenes, lines) = material(u.page_no, u.end_page_no, u.part, &u.items);
+        let identity = json!({
                 "provider": provider.cache_identity(),
                 "model": profile.model,
                 "prompt": system,
@@ -1444,7 +1738,10 @@ pub async fn run_generate_script_confirmed(
                 "glossary": continuity["glossary"],
                 "characters": characters_json,
                 "previous": prev_text,
-                "words": words_for(u.items.len()),
+                // Preserve old per-page cache identities when resuming pre-batching work.
+                "words": if u.end_page_no == u.page_no {
+                    ((target_minutes * 155.0).round().max(1.0) as usize * u.items.len() / chapter_panel_ids.len()).max(30)
+                } else { words_for(&u.items) },
                 "panels": u.items,
                 "first": u.items.first() == chapter_panel_ids.first(),
                 "last": u.items.last() == chapter_panel_ids.last(),
@@ -1452,10 +1749,18 @@ pub async fn run_generate_script_confirmed(
                 "lines": lines.iter().map(|(_, l)| l).collect::<Vec<_>>(),
             })
             .to_string();
-            (u.key(), sha256_hex(identity.as_bytes()))
-        })
-        .collect();
-    let reused = reusable_outputs(engine, chapter_id, PipelineStep::Script, &keys, mode).await?;
+        sha256_hex(identity.as_bytes())
+    };
+    let (units, keys, reused) = prepare_units(
+        engine,
+        chapter_id,
+        PipelineStep::Script,
+        mode,
+        units,
+        (SCRIPT_PANELS_PER_REQUEST, 4),
+        hash,
+    )
+    .await?;
 
     let total = units.len();
     let mut done = 0usize;
@@ -1464,9 +1769,9 @@ pub async fn run_generate_script_confirmed(
     let mut generated: Vec<ScriptGenOutput> = Vec::new();
     let mut replace_mode = mode_changed || selection_changed;
 
-    // Sequential on purpose: each page continues from the narration before it.
+    // Batches remain sequential so each continues from the narration before it.
     for ((unit, (key, input_hash)), reused) in units.iter().zip(&keys).zip(reused) {
-        let (unit_scenes, lines) = material(unit.page_no, unit.part, &unit.items);
+        let (unit_scenes, lines) = material(unit.page_no, unit.end_page_no, unit.part, &unit.items);
         if unit_scenes.is_empty() && lines.is_empty() {
             failures.push(unit_failure(
                 &unit.label(),
@@ -1508,11 +1813,11 @@ pub async fn run_generate_script_confirmed(
                     job_id: &job_id,
                     prompt_version: &prompt.version,
                 };
-                let outputs = generate_split::<String, ScriptGenOutput>(
+                let outputs = generate_split_checked::<String, ScriptGenOutput>(
                     &recorder,
                     unit.items.clone(),
                     |chunk, previous_parts| {
-                        let (chunk_scenes, chunk_lines) = material(unit.page_no, unit.part, chunk);
+                        let (chunk_scenes, chunk_lines) = material(unit.page_no, unit.end_page_no, unit.part, chunk);
                         let narrated = previous_parts
                             .iter()
                             .flat_map(|o| o.segments.iter().map(|s| s.text.as_str()))
@@ -1520,24 +1825,27 @@ pub async fn run_generate_script_confirmed(
                             .unwrap_or(tail.as_str());
                         let opening = if chunk.first() == chapter_panel_ids.first() {
                             if direct_opening {
-                                "START DIRECTLY with the first actual story event. Non-story intro/credit/title cards have been excluded. Ignore the hook rule: no greeting, no intro, no recap, no invented teaser, and do not mention excluded material."
-                            } else { "This part OPENS the chapter: the first segment is the hook." }
+                                "BẮT ĐẦU TRỰC TIẾP bằng diễn biến truyện đầu tiên. Các khung giới thiệu/credit đã bị bỏ. Bỏ quy tắc Hook: không chào, không mở bài, không tóm tắt lại, không bịa câu mở đầu và không nhắc phần đã bỏ."
+                            } else {
+                                "MỞ ĐẦU CHƯƠNG: đoạn đầu là Hook ngắn gọn, kịch tính."
+                            }
                         } else {
-                            "This part is NOT the opening: ignore the hook rule, no greeting, no re-introduction, continue the story seamlessly."
+                            "KHÔNG PHẢI MỞ ĐẦU: bỏ quy tắc Hook, không chào, không giới thiệu lại, kể nối tiếp liền mạch."
                         };
                         let ending = if chunk.last() == chapter_panel_ids.last() {
-                            "This part ends the chapter."
+                            "KẾT THÚC CHƯƠNG: đây là phần cuối của chương."
                         } else {
-                            "The chapter continues after this part: do not conclude it."
+                            "Chương vẫn tiếp tục sau phần này: chưa kết thúc chương."
                         };
                         let payload = format!(
-                            "Series: {} (Chapter {}). You are narrating page {} of {}, one part of the chapter.\n{opening} {ending}\nStyle prompt: {}\nTarget length for this part: ~{} Vietnamese words\nIMPORTANT COVERAGE RULE: assign EVERY panel_id listed below, exactly once and in reading order, across your segments (group consecutive panel_ids when there are many).\n`chapter_summary` must summarize only this part in 1-2 sentences.\nContext (JSON with project, characters, glossary, story_memory of previous chapters): {}\nNarration just before this part (continue from it, do not repeat it): {}\nPanel IDs of this part in reading order: {}\nVision scenes: {}\nTranslated dialogues: {}",
+                            "Bộ truyện: {} (Chương {}). Bạn đang viết lời kể cho trang {}–{} trên tổng {} trang.\n{opening} {ending}\nPhong cách riêng: {}\nĐộ dài mục tiêu cho phần này: khoảng {} từ tiếng Việt. Giữ sát mức độ dài này; gộp các khung liên tiếp vào cùng một đoạn thay vì tách thành nhiều đoạn dài lê thê. Không kéo dài các tình tiết ngắn.\nQUY TẮC PHỦ KHUNG BẮT BUỘC: gán ĐẦY ĐỦ mọi panel_id trong danh sách bên dưới, mỗi ID xuất hiện đúng một lần và đúng thứ tự đọc, xuyên suốt các phần tử `segments` (gộp các panel_id liền nhau khi cần).\n`chapter_summary` chỉ tóm tắt diễn biến của riêng phần này trong 1–2 câu tiếng Việt có dấu đầy đủ.\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory của các chương trước): {}\nLời kể ngay trước phần này (kể nối tiếp, không lặp lại): {}\nDanh sách panel_id của phần này theo thứ tự đọc: {}\nMô tả cảnh (Vision scenes): {}\nThoại đã dịch chuẩn (Translated dialogues): {}",
                             series.name,
                             chapter.number,
                             unit.page_no,
+                            unit.end_page_no,
                             pages.len(),
                             series.style_prompt,
-                            words_for(chunk.len()),
+                            words_for(chunk),
                             characters_json,
                             narrated,
                             json!(chunk),
@@ -1565,6 +1873,13 @@ pub async fn run_generate_script_confirmed(
                         } else {
                             Vec::new()
                         }
+                    },
+                    |_chunk, output| {
+                        validate_vietnamese_text(&output.chapter_summary)?;
+                        for seg in &output.segments {
+                            validate_vietnamese_text(&seg.text)?;
+                        }
+                        Ok(())
                     },
                 )
                 .await
@@ -1619,6 +1934,7 @@ pub async fn run_generate_script_confirmed(
             key,
             input_hash,
             reused,
+            mode,
             task,
         )
         .await
@@ -1751,7 +2067,7 @@ pub async fn rewrite_script_segment(
     let req = UnifiedRequest {
         model: profile.model.clone(),
         system: system_prompt(
-            "You are a Vietnamese YouTube comic narration editor. Rewrite only the provided segment according to the user's instruction. Return JSON `{ \"text\": \"...\" }`.",
+            "Bạn là biên tập viên lời kể review truyện tranh tiếng Việt. Chỉ viết lại ĐÚNG đoạn lời kể được cung cấp theo yêu cầu của người dùng. Bắt buộc viết tiếng Việt có dấu đầy đủ, đúng chính tả, không viết dính chữ, không gõ lỗi Telex. Trả về JSON `{ \"text\": \"...\" }`.",
             &series.project_settings.language,
             WritingTask::Narration,
         ),
@@ -1759,7 +2075,7 @@ pub async fn rewrite_script_segment(
             role: "user".into(),
             parts: vec![ContentPart {
                 text: Some(format!(
-                    "Current narration segment:\n{}\n\nInstruction:\n{}",
+                    "Đoạn lời kể hiện tại:\n{}\n\nYêu cầu chỉnh sửa:\n{}",
                     target.text, instruction
                 )),
                 image_path: None,
@@ -1790,10 +2106,14 @@ pub async fn rewrite_script_segment(
                 let jid = jid.clone();
                 async move {
                     let t0 = Instant::now();
-                    let (parsed, resp) =
-                        generate_validated_json::<RewriteSegmentOutput>(&provider, req)
-                            .await
-                            .map_err(classify_llm_error)?;
+                    let (parsed, resp) = generate_validated_json_with_check::<
+                        RewriteSegmentOutput,
+                        _,
+                    >(&provider, req, |out| {
+                        validate_vietnamese_text(&out.text)
+                    })
+                    .await
+                    .map_err(classify_llm_error)?;
                     let cost = estimate_cost_usd(profile.provider, &model_name, &resp.usage);
                     let _ = record_api_call(
                         &pool,
@@ -1926,7 +2246,9 @@ pub async fn generate_chapter_metadata(
         .await
         .map_err(|e| anyhow!(e.to_string()))?;
 
-    Ok(crate::youtube::fit_metadata(serde_json::from_str(&out_str)?))
+    Ok(crate::youtube::fit_metadata(serde_json::from_str(
+        &out_str,
+    )?))
 }
 
 /// Reuse the complete Vision pass so non-story cards are found anywhere in a chapter.
@@ -1976,5 +2298,63 @@ mod story_classification_tests {
         let output =
             serde_json::from_value::<VisionBatchOutput>(json!({"panels":[classified]})).unwrap();
         assert!(!output.panels[0].is_story);
+    }
+}
+
+#[cfg(test)]
+mod batching_checkpoint_tests {
+    use super::*;
+    #[tokio::test]
+    async fn legacy_completed_page_stays_cached_when_neighbors_are_batched() {
+        let root = std::env::temp_dir().join(format!("batch-checkpoint-{}", uuid::Uuid::new_v4()));
+        let ws = Workspace::new(&root);
+        ws.ensure_initialized().unwrap();
+        let pool = crate::db::connect_and_migrate(&ws.db_path()).await.unwrap();
+        let series = crate::db::create_series(
+            &pool,
+            "Cache fixture",
+            "vi",
+            crate::models::ReadingDirection::Ltr,
+            "",
+        )
+        .await
+        .unwrap();
+        let chapter = crate::db::upsert_chapter(&pool, &series.id, "1", "")
+            .await
+            .unwrap();
+        let engine = JobEngine::new(pool.clone(), Default::default());
+        let job = engine
+            .enqueue_job(&chapter.id, PipelineStep::VisionScene, "page_001_1", "[1]")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE jobs SET status='succeeded',output_ref='cached-page' WHERE id=?")
+            .bind(job)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let units = page_units(vec![(1, vec![1]), (2, vec![2]), (3, vec![3])], 6);
+        let (units, _, reused) = prepare_units(
+            &engine,
+            &chapter.id,
+            PipelineStep::VisionScene,
+            RunMode::MissingOnly,
+            units,
+            (6, 4),
+            |unit| format!("{:?}", unit.items),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            units.iter().map(|unit| unit.key()).collect::<Vec<_>>(),
+            ["page_001_1", "pages_002_003"]
+        );
+        assert_eq!(reused, vec![Some("cached-page".into()), None]);
+        pool.close().await;
+        let path = root.canonicalize().unwrap();
+        assert_eq!(
+            path.parent(),
+            Some(std::env::temp_dir().canonicalize().unwrap().as_path())
+        );
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

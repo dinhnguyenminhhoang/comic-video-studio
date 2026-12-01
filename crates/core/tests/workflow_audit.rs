@@ -172,15 +172,18 @@ impl Mock {
                             .unwrap()
                         }
                         _ => {
-                            let ids: Value = serde_json::from_str(
-                                text.split("Panel IDs of this part in reading order: ")
-                                    .nth(1)
-                                    .unwrap()
-                                    .lines()
-                                    .next()
-                                    .unwrap(),
-                            )
-                            .unwrap();
+                            let panel_line = text
+                                .split("Danh sách panel_id của phần này theo thứ tự đọc: ")
+                                .nth(1)
+                                .or_else(|| {
+                                    text.split("Panel IDs of this part in reading order: ")
+                                        .nth(1)
+                                })
+                                .unwrap()
+                                .lines()
+                                .next()
+                                .unwrap();
+                            let ids: Value = serde_json::from_str(panel_line).unwrap();
                             json!({"chapter_summary":"Tóm tắt cảnh kiểm thử.","segments":[{"text":format!("Đây là lời kể kiểm thử cho {}.",ids[0].as_str().unwrap()),"panel_ids":ids,"emotion":"trung tính"}]})
                         }
                     };
@@ -425,8 +428,8 @@ async fn combined_missing_only_is_a_noop_after_all_pages_succeeded() {
         .unwrap()
         .unwrap();
     }
-    assert_eq!(server.count("vision"), 2);
-    assert_eq!(server.count("translate"), 2);
+    assert_eq!(server.count("vision"), 1, "two small pages share one request and resume makes no extra call");
+    assert_eq!(server.count("translate"), 1);
     f.close().await;
 }
 
@@ -548,10 +551,11 @@ async fn a_fresh_library_reaches_a_real_video_with_mocked_ai_and_speech() {
     assert!(coverage.unnarrated_pages.is_empty());
     assert_eq!(coverage.segments_without_audio, 0);
     assert!(!coverage.timeline_outdated);
-    assert_eq!(server.count("vision"), 2);
-    assert_eq!(server.count("translate"), 2);
+    assert_eq!(server.count("vision"), 1);
+    assert_eq!(server.count("translate"), 1);
     assert_eq!(server.count("memory"), 1);
-    assert_eq!(server.count("tts"), 2);
+    assert_eq!(server.count("script"), 1);
+    assert_eq!(server.count("tts"), 1, "one narration batch can cover both pages");
     f.close().await;
 }
 

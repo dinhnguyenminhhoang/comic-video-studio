@@ -1,12 +1,15 @@
-use crate::db::{get_chapter_by_id, get_series_by_id, list_pages, slugify, upsert_chapter, SqlitePool};
+use crate::db::{
+    SqlitePool, get_chapter_by_id, get_series_by_id, list_pages, slugify, upsert_chapter,
+};
 use crate::models::ImportChapterResult;
-use crate::workspace::{sha256_hex, write_atomic, Workspace};
-use anyhow::{anyhow, Context, Result};
+use crate::workspace::{Workspace, sha256_hex, write_atomic};
+use anyhow::{Context, Result, anyhow};
 use image::ImageFormat;
-use reqwest::header::{ACCEPT, REFERER, USER_AGENT};
 use reqwest::Client;
+use reqwest::header::{ACCEPT, REFERER, USER_AGENT};
 use std::collections::HashSet;
 use std::io::Cursor;
+use std::sync::OnceLock;
 use std::time::Duration;
 use url::Url;
 
@@ -58,7 +61,8 @@ pub fn is_antibot_challenge_html(status: u16, body: &str) -> bool {
     {
         return true;
     }
-    lower.contains("cf-challenge-running") || lower.contains("enable javascript and cookies to continue")
+    lower.contains("cf-challenge-running")
+        || lower.contains("enable javascript and cookies to continue")
 }
 
 fn looks_like_non_comic_asset(url: &str) -> bool {
@@ -115,7 +119,76 @@ pub(crate) fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
     None
 }
 
-/// Extracts candidate comic page image URLs from raw HTML in document reading order.
+fn normalize_image_url(raw: &str, base: &Url, filter: Option<&str>) -> Option<String> {
+    let url = base.join(&raw.trim().replace("&amp;", "&")).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let url = url.to_string();
+    if looks_like_non_comic_asset(&url)
+        || filter.is_some_and(|filter| !url.to_ascii_lowercase().contains(filter))
+    {
+        return None;
+    }
+    Some(url)
+}
+
+/// MangaReader puts the actual ordered pages in an inline JSON config instead of img tags.
+/// Read only the literal JSON; never evaluate page JavaScript or follow unlock mechanisms.
+fn reader_image_urls(html: &str, base: &Url, filter: Option<&str>) -> Option<Vec<String>> {
+    static SCRIPTS: OnceLock<regex::Regex> = OnceLock::new();
+    static CALL: OnceLock<regex::Regex> = OnceLock::new();
+    let scripts = SCRIPTS
+        .get_or_init(|| regex::Regex::new(r"(?is)<script\b[^>]*>(.*?)</script\s*>").unwrap());
+    let call = CALL.get_or_init(|| regex::Regex::new(r"\bts_reader\s*\.\s*run\s*\(").unwrap());
+    for script in scripts.captures_iter(html) {
+        let body = &script[1];
+        for marker in call.find_iter(body) {
+            let Some(Ok(config)) = serde_json::Deserializer::from_str(&body[marker.end()..])
+                .into_iter::<serde_json::Value>()
+                .next()
+            else {
+                continue;
+            };
+            let Some(sources) = config.get("sources").and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            if config.get("protected").and_then(serde_json::Value::as_bool) == Some(true) {
+                return Some(Vec::new());
+            }
+            let default = config
+                .get("defaultSource")
+                .and_then(serde_json::Value::as_str);
+            let mut servers = sources.iter().collect::<Vec<_>>();
+            if let Some(default) = default {
+                servers.sort_by_key(|server| {
+                    server.get("source").and_then(serde_json::Value::as_str) != Some(default)
+                });
+            }
+            for server in servers {
+                let Some(images) = server.get("images").and_then(serde_json::Value::as_array)
+                else {
+                    continue;
+                };
+                let mut seen = HashSet::new();
+                let urls = images
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter_map(|raw| normalize_image_url(raw, base, filter))
+                    .filter(|url| seen.insert(url.clone()))
+                    .collect::<Vec<_>>();
+                if !urls.is_empty() {
+                    return Some(urls);
+                }
+            }
+            // A recognized reader with no usable pages must not import covers or advertisements.
+            return Some(Vec::new());
+        }
+    }
+    None
+}
+
+/// Extracts ordered comic pages from MangaReader JSON or ordinary HTML img tags.
 /// Prefers lazy-loading attributes (`data-original`, `data-src`, `data-lazy-src`, `data-cdn`) over `src`.
 pub fn extract_image_urls_from_html(
     html: &str,
@@ -125,6 +198,10 @@ pub fn extract_image_urls_from_html(
     let filter_lower = url_filter
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
+
+    if let Some(urls) = reader_image_urls(html, base_url, filter_lower.as_deref()) {
+        return urls;
+    }
 
     let mut urls = Vec::new();
     let mut seen = HashSet::new();
@@ -151,24 +228,9 @@ pub fn extract_image_urls_from_html(
         let Some(raw_url) = candidate else {
             continue;
         };
-        let normalized = if raw_url.starts_with("//") {
-            format!("{}:{}", base_url.scheme(), raw_url)
-        } else {
-            raw_url
-        };
-        let Ok(resolved) = base_url.join(&normalized) else {
+        let Some(abs) = normalize_image_url(&raw_url, base_url, filter_lower.as_deref()) else {
             continue;
         };
-        let abs = resolved.to_string();
-
-        if looks_like_non_comic_asset(&abs) {
-            continue;
-        }
-        if let Some(ref flt) = filter_lower {
-            if !abs.to_ascii_lowercase().contains(flt) {
-                continue;
-            }
-        }
         if seen.insert(abs.clone()) {
             urls.push(abs);
         }
@@ -259,7 +321,11 @@ pub async fn import_chapter_from_url(
                 ));
             }
             let bytes = resp.bytes().await?;
-            let ext = if path_part.ends_with(".cbz") { "cbz" } else { "zip" };
+            let ext = if path_part.ends_with(".cbz") {
+                "cbz"
+            } else {
+                "zip"
+            };
             let tmp_archive = ws
                 .cache_dir()
                 .join(format!("download_{}.{ext}", uuid::Uuid::new_v4()));
@@ -294,6 +360,7 @@ pub async fn import_chapter_from_url(
             .with_context(|| format!("Không kết nối được tới {}", page_url))?;
 
         let status = resp.status();
+        let final_url = resp.url().clone();
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -303,7 +370,7 @@ pub async fn import_chapter_from_url(
 
         // Single direct image URL
         if status.is_success() && content_type.starts_with("image/") {
-            (page_url.to_string(), vec![page_url.to_string()])
+            (final_url.to_string(), vec![final_url.to_string()])
         } else {
             let html = resp.text().await.unwrap_or_default();
             if is_antibot_challenge_html(status.as_u16(), &html) {
@@ -319,13 +386,13 @@ pub async fn import_chapter_from_url(
                 ));
             }
 
-            let extracted = extract_image_urls_from_html(&html, &page_url, url_filter);
+            let extracted = extract_image_urls_from_html(&html, &final_url, url_filter);
             if extracted.is_empty() {
                 return Err(anyhow!(
                     "Không tìm thấy ảnh truyện nào trong HTML trang này (có thể trang tải ảnh động bằng JavaScript hoặc bộ lọc URL quá hẹp)."
                 ));
             }
-            (page_url.to_string(), extracted)
+            (final_url.to_string(), extracted)
         }
     };
 
@@ -493,6 +560,85 @@ mod tests {
             403,
             "<title>Just a moment...</title><div class='cf-turnstile'></div>"
         ));
-        assert!(!is_antibot_challenge_html(200, "<html><body><img src='1.jpg'></body></html>"));
+        assert!(!is_antibot_challenge_html(
+            200,
+            "<html><body><img src='1.jpg'></body></html>"
+        ));
+    }
+
+    #[test]
+    fn extracts_mangareader_script_images_instead_of_surrounding_thumbnails() {
+        let html = r#"
+            <img src="/covers/another-series.jpg">
+            <div id="readerarea"></div>
+            <script>
+              ts_reader.run({"sources":[{"source":"Server 1","images":[
+                "https:\/\/cdn.example.com\/588\/0001.webp",
+                "https:\/\/cdn.example.com\/588\/0002.webp"
+              ]}],"defaultSource":"Server 1","protected":false});
+            </script>
+        "#;
+        let urls = extract_image_urls_from_html(
+            html,
+            &Url::parse("https://reader.example/chapter-588/").unwrap(),
+            None,
+        );
+        assert_eq!(
+            urls,
+            [
+                "https://cdn.example.com/588/0001.webp",
+                "https://cdn.example.com/588/0002.webp"
+            ]
+        );
+    }
+
+    #[test]
+    fn reader_uses_default_server_deduplicates_and_applies_url_filter() {
+        let html = r#"<script>ts_reader . run (
+          {"defaultSource":"B","sources":[
+            {"source":"A","images":["/old/one.jpg"]},
+            {"source":"B","images":["../pages/002.webp?x=1&amp;q=90","//cdn.example/001.webp","../pages/002.webp?x=1&amp;q=90","file:///private.jpg","javascript:alert(1)"]}
+          ]}); throw new Error("this must never run");</script>"#;
+        let base = Url::parse("https://reader.example/read/588/").unwrap();
+        assert_eq!(
+            extract_image_urls_from_html(html, &base, None),
+            [
+                "https://reader.example/read/pages/002.webp?x=1&q=90",
+                "https://cdn.example/001.webp",
+            ]
+        );
+        assert_eq!(
+            extract_image_urls_from_html(html, &base, Some("/PAGES/")),
+            ["https://reader.example/read/pages/002.webp?x=1&q=90"]
+        );
+        assert!(extract_image_urls_from_html(html, &base, Some("no-match")).is_empty());
+    }
+
+    #[test]
+    fn empty_or_protected_reader_never_falls_back_to_covers() {
+        let base = Url::parse("https://reader.example/588/").unwrap();
+        for config in [
+            r#"{"sources":[{"images":[]}]}"#,
+            r#"{"protected":true,"sources":[{"images":["/private/001.jpg"]}]}"#,
+        ] {
+            let html = format!(
+                r#"<img src="/covers/cover.jpg"><script>ts_reader.run({config});</script>"#
+            );
+            assert!(extract_image_urls_from_html(&html, &base, None).is_empty());
+        }
+    }
+
+    #[test]
+    fn malformed_script_does_not_break_an_ordinary_static_reader() {
+        let html =
+            r#"<script>ts_reader.run(dynamic_config);</script><img data-src="/pages/001.png">"#;
+        assert_eq!(
+            extract_image_urls_from_html(
+                html,
+                &Url::parse("https://reader.example/588/").unwrap(),
+                None
+            ),
+            ["https://reader.example/pages/001.png"]
+        );
     }
 }

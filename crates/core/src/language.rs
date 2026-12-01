@@ -131,7 +131,7 @@ pub fn instructions(style: &LanguageStyle, task: WritingTask) -> Option<String> 
         rules.push("Giọng điệu láo cá, cà khịa, tưng tửng: trêu chọc, mỉa mai, ví von bựa về hành động của nhân vật, như đang kể cho bạn thân nghe.".into());
     }
     if style.trend_slang {
-        rules.push("Chêm tiếng lóng, câu trend của giới trẻ Việt đúng ngữ cảnh (ví dụ: u là trời, xỉu ngang, ét o ét, ô dề, flex, out trình, toang, gét gô, hết nước chấm). Không dùng quá một cụm trend mỗi một đến hai câu, không dùng sai nghĩa.".into());
+        rules.push("Chêm tiếng lóng, câu trend của giới trẻ Việt đúng ngữ cảnh (ví dụ: u là trời, xỉu ngang, ét o ét, ô dề, flex, out trình, toang, gét gô, hết nước chấm). Không dùng quá một cụm trend mỗi một đến hai câu, không dùng sai nghĩa (ví dụ: hết nước chấm chỉ để khen hay/tuyệt vời, không dùng cho cảnh hoảng sợ).".into());
     }
     rules.push(profanity_rule(style.profanity).to_string());
     rules.push(if style.teencode {
@@ -142,7 +142,7 @@ pub fn instructions(style: &LanguageStyle, task: WritingTask) -> Option<String> 
             .map(|(short, _)| *short)
             .collect::<Vec<_>>()
             .join(", ");
-        format!("Viết kiểu teencode vừa phải để phụ đề có chất mạng. Chỉ dùng các chữ viết tắt sau để giọng đọc phát âm đúng: {allowed}. Không viết tắt tên nhân vật và thuật ngữ.")
+        format!("Viết kiểu teencode vừa phải để phụ đề có chất mạng. Chỉ dùng các chữ viết tắt sau để giọng đọc phát âm đúng: {allowed}. Không viết tắt tên nhân vật và thuật ngữ. Mọi từ khác vẫn bắt buộc viết tiếng Việt có dấu đầy đủ và đúng chính tả; tuyệt đối không viết tiếng Việt không dấu hoặc gõ lỗi Telex.")
     } else {
         "Viết đầy đủ chữ để giọng đọc phát âm đúng, không teencode, không viết tắt kiểu vl, đm, ko, đc.".into()
     });

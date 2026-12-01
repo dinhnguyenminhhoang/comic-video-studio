@@ -181,6 +181,7 @@ pub struct JobEngine {
     events_tx: broadcast::Sender<JobProgressEvent>,
     chapter_operations: Arc<Mutex<HashMap<String, String>>>,
     cache_locks: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+    pub(crate) speech_workers: crate::worker::WorkerPool,
 }
 
 /// Ownership spans an entire manual workflow or automatic chapter, not individual requests.
@@ -233,6 +234,7 @@ impl JobEngine {
             events_tx,
             chapter_operations: Arc::new(Mutex::new(HashMap::new())),
             cache_locks: Arc::new(Mutex::new(HashMap::new())),
+            speech_workers: crate::worker::WorkerPool::default(),
         }
     }
 
@@ -595,6 +597,9 @@ impl JobEngine {
                         .retry_policy
                         .delay_for_attempt(attempt, retry_after_secs);
                     let clean_msg = redact_secrets(&message);
+                    self.emit_progress(job_id, chapter_id, step.as_str(), item_key,
+                        JobStatus::Running, 10,
+                        Some(format!("Chờ {:.1} giây rồi thử lại: {clean_msg}", delay.as_secs_f64())), true);
                     tracing::warn!(
                         job_id,
                         attempt,

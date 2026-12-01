@@ -2,7 +2,7 @@
 //! can outgrow the model's output limit.
 
 use crate::ai::pricing::estimate_cost_usd;
-use crate::ai::providers::{InvalidOutput, generate_validated_json};
+use crate::ai::providers::{InvalidOutput, generate_validated_json_with_check};
 use crate::ai::{LlmProvider, ModelInfo, ProviderCaps, UnifiedRequest, UnifiedResponse};
 use crate::db::{SqlitePool, record_api_call};
 use crate::models::{PanelBbox, PanelRecord, ProviderId};
@@ -21,11 +21,12 @@ pub const SCRIPT_PANELS_PER_REQUEST: usize = 12;
 pub const TRANSLATE_LINES_PER_REQUEST: usize = 30;
 pub const MAX_OUTPUT_TOKENS: u32 = 16_384;
 
-/// One request's worth of work, never crossing a page boundary.
+/// A bounded request covering one page shard or a few adjacent pages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageUnit<T> {
     /// 1-based page number.
     pub page_no: usize,
+    pub end_page_no: usize,
     /// 1-based part within the page.
     pub part: usize,
     pub parts: usize,
@@ -35,11 +36,17 @@ pub struct PageUnit<T> {
 impl<T> PageUnit<T> {
     /// Stable job `item_key`.
     pub fn key(&self) -> String {
+        if self.end_page_no != self.page_no {
+            return format!("pages_{:03}_{:03}", self.page_no, self.end_page_no);
+        }
         format!("page_{:03}_{}", self.page_no, self.part)
     }
 
     /// Human readable name used in progress and error messages.
     pub fn label(&self) -> String {
+        if self.end_page_no != self.page_no {
+            return format!("trang {}–{}", self.page_no, self.end_page_no);
+        }
         if self.parts > 1 {
             format!("trang {} (phần {}/{})", self.page_no, self.part, self.parts)
         } else {
@@ -57,6 +64,7 @@ pub fn page_units<T: Clone>(pages: Vec<(usize, Vec<T>)>, max: usize) -> Vec<Page
         for (i, chunk) in items.chunks(max).enumerate() {
             units.push(PageUnit {
                 page_no,
+                end_page_no: page_no,
                 part: i + 1,
                 parts,
                 items: chunk.to_vec(),
@@ -64,6 +72,86 @@ pub fn page_units<T: Clone>(pages: Vec<(usize, Vec<T>)>, max: usize) -> Vec<Page
         }
     }
     units
+}
+
+/// Pack small, unfinished pages into bounded requests. Cached pages and split pages
+/// remain separate, preserving their existing job identities and manual checkpoints.
+pub fn pack_missing_units<T: Clone>(
+    units: Vec<PageUnit<T>>,
+    cached: &[bool],
+    max_items: usize,
+    max_pages: usize,
+) -> Vec<PageUnit<T>> {
+    let mut packed: Vec<PageUnit<T>> = Vec::new();
+    let mut can_merge = false;
+    for (i, unit) in units.into_iter().enumerate() {
+        let cached = cached.get(i).copied().unwrap_or(false);
+        let small = !cached && unit.parts == 1;
+        if small
+            && can_merge
+            && let Some(last) = packed.last_mut()
+            && unit.page_no == last.end_page_no + 1
+            && unit.page_no - last.page_no < max_pages.max(1)
+            && last.items.len() + unit.items.len() <= max_items.max(1)
+        {
+            last.end_page_no = unit.end_page_no;
+            last.items.extend(unit.items);
+            continue;
+        }
+        can_merge = small;
+        packed.push(unit);
+    }
+    packed
+}
+
+/// Integer allocation preserves the chapter budget even for hundreds of short pages.
+pub fn proportional_words(
+    total: usize,
+    positions: impl IntoIterator<Item = usize>,
+    count: usize,
+) -> usize {
+    let count = count.max(1);
+    positions
+        .into_iter()
+        .map(|i| total * (i + 1) / count - total * i / count)
+        .sum()
+}
+
+/// Calibrate Vietnamese whitespace words (mostly syllables) against this voice's saved
+/// audio. Without samples, 260 syllables/minute is a conservative natural reading rate.
+pub async fn narration_word_budget(
+    pool: &SqlitePool,
+    cfg: &crate::models::TtsConfig,
+    minutes: f32,
+) -> Result<usize> {
+    anyhow::ensure!(
+        minutes.is_finite() && minutes > 0.0,
+        "Thời lượng mục tiêu phải lớn hơn 0."
+    );
+    let samples: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT text, duration_ms, audio_config_json FROM script_segments WHERE audio_voice = ? AND audio_file IS NOT NULL AND duration_ms BETWEEN 2000 AND 60000 ORDER BY rowid DESC LIMIT 60"
+    ).bind(&cfg.voice).fetch_all(pool).await?;
+    let mut rates = samples
+        .into_iter()
+        .filter_map(|(text, ms, config)| {
+            let old: crate::models::TtsConfig = serde_json::from_str(config.as_deref()?).ok()?;
+            if old.backend != cfg.backend || !old.speed.is_finite() || old.speed <= 0.0 {
+                return None;
+            }
+            let rate =
+                text.split_whitespace().count() as f64 * 60_000.0 / ms as f64 / old.speed as f64;
+            (80.0..=500.0).contains(&rate).then_some(rate)
+        })
+        .collect::<Vec<_>>();
+    rates.sort_by(f64::total_cmp);
+    let rate = if rates.len() >= 5 {
+        rates[rates.len() / 2]
+    } else {
+        260.0
+    };
+    Ok((minutes as f64 * rate * cfg.speed.clamp(0.5, 2.0) as f64)
+        .round()
+        .max(1.0) as usize)
 }
 
 /// Runs one unit of work. When the response is cut off or unreadable the items are halved and
@@ -82,6 +170,21 @@ where
     I: Send + Sync,
     T: DeserializeOwned + Send + Sync,
 {
+    generate_split_checked(provider, items, build, missing, |_, _| Ok(())).await
+}
+
+/// Same as `generate_split`, plus a semantic/quality check on each parsed chunk response.
+pub async fn generate_split_checked<I, T>(
+    provider: &dyn LlmProvider,
+    items: Vec<I>,
+    build: impl Fn(&[I], &[T]) -> UnifiedRequest + Send + Sync,
+    missing: impl Fn(&[I], &T) -> Vec<I> + Send + Sync,
+    check: impl Fn(&[I], &T) -> std::result::Result<(), String> + Send + Sync,
+) -> Result<Vec<T>>
+where
+    I: Send + Sync,
+    T: DeserializeOwned + Send + Sync,
+{
     let requested = items.len();
     let mut outputs: Vec<T> = Vec::new();
     let mut pending: Vec<Vec<I>> = vec![items];
@@ -90,7 +193,11 @@ where
             continue;
         }
         let req = build(&chunk, &outputs);
-        match generate_validated_json::<T>(provider, req).await {
+        match generate_validated_json_with_check::<T, _>(provider, req, |parsed| {
+            check(&chunk, parsed)
+        })
+        .await
+        {
             Ok((parsed, _)) => {
                 let rest = missing(&chunk, &parsed);
                 if rest.len() >= chunk.len() {

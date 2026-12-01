@@ -1,7 +1,7 @@
 //! End-to-end production of a chapter from the saved project settings, and its persistent queue.
 use crate::Workspace;
 use crate::ai::pipeline::{
-    RunMode, run_generate_script_confirmed, run_translate_chapter, run_vision_scene_chapter,
+    RunMode, run_vision_translate_chapter,
 };
 use crate::compilation::{self, Compilation, Readiness};
 use crate::db::{self, SqlitePool};
@@ -405,17 +405,14 @@ async fn produce_chapter(
 
     prepare_pages(ws, engine, &chapter, &series, progress).await?;
 
-    progress.step("vision", "AI hiểu ảnh").await?;
-    run_vision_scene_chapter(pool, ws, engine, chapter_id, RunMode::MissingOnly).await?;
+    progress.step("vision", "AI hiểu ảnh và dịch theo từng lô").await?;
+    run_vision_translate_chapter(pool, ws, engine, chapter_id, RunMode::MissingOnly).await?;
 
-    progress.step("translate", "Dịch thoại").await?;
-    run_translate_chapter(pool, ws, engine, chapter_id, RunMode::MissingOnly).await?;
-
-    progress.step("script", "Tạo kịch bản").await?;
+    progress.step("script", "Viết kịch bản và tạo giọng song song").await?;
     if narration_is_complete(pool, ws, chapter_id).await? {
         progress.warn("Giữ kịch bản đã có.").await?;
     } else {
-        run_generate_script_confirmed(
+        crate::flow::generate_script_with_speech(
             pool,
             ws,
             engine,
@@ -425,6 +422,7 @@ async fn produce_chapter(
                 .unwrap_or(project.automation.target_minutes),
             RunMode::MissingOnly,
             confirm_overwrite,
+            &project.tts,
         )
         .await?;
     }

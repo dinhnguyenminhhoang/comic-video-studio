@@ -4,14 +4,14 @@ use crate::ai::{
 };
 use crate::models::{AppSettings, PanelBbox, ProviderId, TaskProfile, TokenUsage};
 use crate::secrets::{get_provider_api_key, redact_secrets};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use base64::Engine as _;
-use image::imageops::FilterType;
 use image::ImageFormat;
+use image::imageops::FilterType;
 use reqwest::Client;
 use serde::de::DeserializeOwned;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::Cursor;
 use std::path::Path;
 use std::time::Duration;
@@ -19,9 +19,14 @@ use std::time::Duration;
 /// Bound connection establishment only. Model inference and response reading have no total
 /// application deadline; provider errors and explicit cancellation terminate the request.
 pub(crate) fn model_http_client() -> Result<Client> {
-    Ok(Client::builder()
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .build()?)
+        .build()?;
+    Ok(CLIENT.get_or_init(|| client).clone())
 }
 
 /// Crops an optional panel bounding box from `image_path`, resizes longest edge <= 1024 px,
@@ -109,12 +114,25 @@ pub fn resolve_gemini_generate_url(custom_base: Option<&str>, model: &str) -> St
     }
 }
 
+fn http_failure(label: &str, status: u16, header: Option<&str>, body: &str) -> anyhow::Error {
+    crate::ai::rate_limit::HttpFailure {
+        status,
+        retry_after_secs: crate::ai::rate_limit::retry_after(header, body),
+        message: format!(
+            "{label} HTTP {status}: {}",
+            redact_secrets(&body.chars().take(400).collect::<String>())
+        ),
+    }
+    .into()
+}
+
 #[derive(Debug, Clone)]
 pub struct HttpLlmProvider {
     provider: ProviderId,
     custom_provider_id: Option<String>,
     api_key: String,
     base_url: Option<String>,
+    max_concurrency: usize,
 }
 
 impl HttpLlmProvider {
@@ -129,11 +147,13 @@ impl HttpLlmProvider {
 
     pub fn from_profile(settings: &AppSettings, profile: &TaskProfile) -> Result<Self> {
         let connection = settings.task_connection(profile)?;
-        Self::from_keyring_with_base_and_id(
+        let mut provider = Self::from_keyring_with_base_and_id(
             connection.provider,
             connection.base_url,
             connection.custom_provider_id,
-        )
+        )?;
+        provider.max_concurrency = settings.api_concurrency.max(1);
+        Ok(provider)
     }
 
     pub fn from_keyring(provider: ProviderId) -> Result<Self> {
@@ -162,6 +182,7 @@ impl HttpLlmProvider {
             custom_provider_id: custom_provider_id.map(String::from),
             api_key,
             base_url: cleaned_base,
+            max_concurrency: 4,
         })
     }
 
@@ -175,6 +196,7 @@ impl HttpLlmProvider {
             custom_provider_id: None,
             api_key: api_key.into(),
             base_url,
+            max_concurrency: 4,
         }
     }
 
@@ -236,6 +258,11 @@ impl HttpLlmProvider {
             .send()
             .await?;
         let mut status = resp.status();
+        let mut retry_header = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|h| h.to_str().ok())
+            .map(String::from);
         let mut text = resp.text().await.unwrap_or_default();
 
         // Compatibility fallback for custom OpenAI-compatible proxies that reject `json_schema`
@@ -252,15 +279,20 @@ impl HttpLlmProvider {
                 .send()
                 .await?;
             status = resp.status();
+            retry_header = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|h| h.to_str().ok())
+                .map(String::from);
             text = resp.text().await.unwrap_or_default();
         }
 
         if !status.is_success() {
-            return Err(anyhow!(
-                "{} HTTP {}: {}",
+            return Err(http_failure(
                 if is_custom { "Custom Proxy" } else { "OpenAI" },
                 status.as_u16(),
-                redact_secrets(&text.chars().take(400).collect::<String>())
+                retry_header.as_deref(),
+                &text,
             ));
         }
 
@@ -284,9 +316,7 @@ impl HttpLlmProvider {
             .and_then(|m| m.get("content"))
             .and_then(Value::as_str)
             .map(String::from);
-        let parsed_json = raw_text
-            .as_deref()
-            .and_then(|s| parse_json_lenient(s).ok());
+        let parsed_json = raw_text.as_deref().and_then(|s| parse_json_lenient(s).ok());
         let usage = TokenUsage {
             input_tokens: val
                 .get("usage")
@@ -361,12 +391,18 @@ impl HttpLlmProvider {
             .send()
             .await?;
         let status = resp.status();
+        let retry_header = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|h| h.to_str().ok())
+            .map(String::from);
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(anyhow!(
-                "Anthropic HTTP {}: {}",
+            return Err(http_failure(
+                "Anthropic",
                 status.as_u16(),
-                redact_secrets(&text.chars().take(400).collect::<String>())
+                retry_header.as_deref(),
+                &text,
             ));
         }
 
@@ -432,7 +468,11 @@ impl HttpLlmProvider {
 
         let mut contents = Vec::new();
         for msg in &req.messages {
-            let role = if msg.role == "assistant" { "model" } else { "user" };
+            let role = if msg.role == "assistant" {
+                "model"
+            } else {
+                "user"
+            };
             let mut parts = Vec::new();
             for part in &msg.parts {
                 if let Some(t) = &part.text {
@@ -476,12 +516,18 @@ impl HttpLlmProvider {
             .send()
             .await?;
         let status = resp.status();
+        let retry_header = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|h| h.to_str().ok())
+            .map(String::from);
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(anyhow!(
-                "Gemini HTTP {}: {}",
+            return Err(http_failure(
+                "Gemini",
                 status.as_u16(),
-                redact_secrets(&text.chars().take(400).collect::<String>())
+                retry_header.as_deref(),
+                &text,
             ));
         }
 
@@ -515,9 +561,7 @@ impl HttpLlmProvider {
                     .collect::<Vec<_>>()
                     .join("\n")
             });
-        let parsed_json = raw_text
-            .as_deref()
-            .and_then(|s| parse_json_lenient(s).ok());
+        let parsed_json = raw_text.as_deref().and_then(|s| parse_json_lenient(s).ok());
 
         let usage = TokenUsage {
             input_tokens: val
@@ -537,7 +581,10 @@ impl HttpLlmProvider {
             json: parsed_json,
             usage,
             finish_reason,
-            raw_id: val.get("responseId").and_then(Value::as_str).map(String::from),
+            raw_id: val
+                .get("responseId")
+                .and_then(Value::as_str)
+                .map(String::from),
         })
     }
 }
@@ -580,12 +627,27 @@ impl LlmProvider for HttpLlmProvider {
     }
 
     async fn generate(&self, req: UnifiedRequest) -> Result<UnifiedResponse> {
-        match self.provider {
+        let identity = crate::workspace::sha256_hex(
+            format!("{}|{}", self.cache_identity(), self.api_key).as_bytes(),
+        );
+        let gate = crate::ai::rate_limit::ProviderGate::shared(&identity);
+        let permit = gate.acquire(self.max_concurrency).await;
+        let result = match self.provider {
             ProviderId::OpenAi => self.generate_openai_compatible(&req, false).await,
             ProviderId::Custom => self.generate_openai_compatible(&req, true).await,
             ProviderId::Anthropic => self.generate_anthropic(&req).await,
             ProviderId::Gemini => self.generate_gemini(&req).await,
+        };
+        if let Err(error) = &result {
+            if let Some(failure) = error.downcast_ref::<crate::ai::rate_limit::HttpFailure>()
+                && failure.status == 429
+            {
+                permit.rate_limited(failure.retry_after_secs);
+            }
+        } else {
+            permit.succeeded();
         }
+        result
     }
 }
 
@@ -715,6 +777,17 @@ fn answer_text(response: &UnifiedResponse) -> Option<String> {
         .or_else(|| response.json.as_ref().map(Value::to_string))
 }
 
+fn response_preview(response: &UnifiedResponse) -> String {
+    answer_text(response)
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect()
+}
+
 /// Calls `provider.generate` and deserializes into `T`.
 /// The expected shape is also written in the prompt, because some proxies drop the schema.
 /// Plan Section 6: an invalid answer is sent back ONCE with the problem and the shape, and the
@@ -722,8 +795,22 @@ fn answer_text(response: &UnifiedResponse) -> Option<String> {
 /// A truncated response is not retried unchanged because it would be cut off again.
 pub async fn generate_validated_json<T: DeserializeOwned>(
     provider: &dyn LlmProvider,
-    mut req: UnifiedRequest,
+    req: UnifiedRequest,
 ) -> Result<(T, UnifiedResponse)> {
+    generate_validated_json_with_check(provider, req, |_| Ok(())).await
+}
+
+/// Same as `generate_validated_json`, plus a semantic/quality check on the parsed output.
+/// When `check` returns `Err(problem)`, the model is asked once to fix it before failing.
+pub async fn generate_validated_json_with_check<T, F>(
+    provider: &dyn LlmProvider,
+    mut req: UnifiedRequest,
+    check: F,
+) -> Result<(T, UnifiedResponse)>
+where
+    T: DeserializeOwned,
+    F: Fn(&T) -> std::result::Result<(), String>,
+{
     let schema = req.json_schema.clone();
     if let Some(schema) = &schema {
         req.system = format!(
@@ -735,7 +822,10 @@ pub async fn generate_validated_json<T: DeserializeOwned>(
 
     let first = provider.generate(req.clone()).await?;
     let problem = match read_answer::<T>(&first, schema.as_ref()) {
-        Ok(parsed) => return Ok((parsed, first)),
+        Ok(parsed) => match check(&parsed) {
+            Ok(()) => return Ok((parsed, first)),
+            Err(problem) => problem,
+        },
         Err(_) if is_truncated(&first.finish_reason) => return Err(truncated_error()),
         Err((problem, _)) => problem,
     };
@@ -758,24 +848,26 @@ pub async fn generate_validated_json<T: DeserializeOwned>(
 
     let second = provider.generate(req).await?;
     match read_answer::<T>(&second, schema.as_ref()) {
-        Ok(parsed) => Ok((parsed, second)),
-        Err(_) if is_truncated(&second.finish_reason) => Err(truncated_error()),
-        Err((_, reason)) => {
-            // The start of the answer shows what the model actually did.
-            let preview: String = answer_text(&second)
-                .unwrap_or_default()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(120)
-                .collect();
-            Err(InvalidOutput {
+        Ok(parsed) => match check(&parsed) {
+            Ok(()) => Ok((parsed, second)),
+            Err(reason) => Err(InvalidOutput {
                 truncated: false,
-                detail: format!("JSON validation failed twice: {reason} | AI trả về: {preview}"),
+                detail: format!(
+                    "Output quality validation failed twice: {reason} | AI trả về: {}",
+                    response_preview(&second)
+                ),
             }
-            .into())
+            .into()),
+        },
+        Err(_) if is_truncated(&second.finish_reason) => Err(truncated_error()),
+        Err((_, reason)) => Err(InvalidOutput {
+            truncated: false,
+            detail: format!(
+                "JSON validation failed twice: {reason} | AI trả về: {}",
+                response_preview(&second)
+            ),
         }
+        .into()),
     }
 }
 
@@ -802,7 +894,10 @@ mod tests {
             "https://oxy.portfolio-platform.store/api-proxy/v1/chat/completions"
         );
         assert_eq!(
-            resolve_openai_chat_url(Some("https://oxy.portfolio-platform.store/api-proxy/v1/"), true),
+            resolve_openai_chat_url(
+                Some("https://oxy.portfolio-platform.store/api-proxy/v1/"),
+                true
+            ),
             "https://oxy.portfolio-platform.store/api-proxy/v1/chat/completions"
         );
     }

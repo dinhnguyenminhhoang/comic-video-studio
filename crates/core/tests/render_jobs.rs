@@ -5,6 +5,7 @@ use pipeline_core::job::{JobEngine, ResourceLimits};
 use pipeline_core::models::{
     LogoPosition, MotionPreset, ReadingDirection, TimelineClip, TimelineDocument, TimelineSegment,
 };
+use pipeline_core::process_group::HideWindow;
 use pipeline_core::render::render_chapter_video;
 use pipeline_core::timeline::{chapter_render_dir, save_chapter_timeline};
 use std::path::PathBuf;
@@ -149,8 +150,234 @@ async fn final_and_preview_jobs_finish_after_the_output_is_written() {
 }
 
 #[tokio::test]
+#[ignore = "Requires FFmpeg; renders multi-clip segments and verifies completed-part caching"]
+async fn multi_clip_segments_finish_after_all_clips_and_audio_are_written() {
+    let mut fixture = Fixture::new().await;
+    fixture.timeline.segments[0].duration_ms = 1200;
+    fixture.timeline.segments[0].clips[0].duration_ms = 600;
+    let mut second_clip = fixture.timeline.segments[0].clips[0].clone();
+    second_clip.panel_id = "second-visual".into();
+    fixture.timeline.segments[0].clips.push(second_clip);
+
+    for preview in [false, true] {
+        save_chapter_timeline(&fixture.pool, &fixture.ws, &fixture.timeline)
+            .await
+            .unwrap();
+        let output = render_chapter_video(
+            &fixture.pool,
+            &fixture.ws,
+            &fixture.engine,
+            &fixture.timeline.chapter_id,
+            preview,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.segments_rendered, 1);
+        assert_eq!(output.segments_reused_from_cache, 0);
+        let (status, attempts, output_ref, error, finished_at) =
+            fixture.latest_job("part_0001").await;
+        assert_eq!(status, "succeeded");
+        assert_eq!(attempts, 1);
+        assert!(error.is_none());
+        assert!(finished_at.is_some());
+        let part_path = PathBuf::from(output_ref.unwrap());
+        assert!(part_path.starts_with(fixture.render_dir.join("parts")));
+        assert!(std::fs::metadata(part_path).unwrap().len() > 1024);
+        assert!(std::fs::metadata(&output.output_abs_path).unwrap().len() > 1024);
+
+        let cached = render_chapter_video(
+            &fixture.pool,
+            &fixture.ws,
+            &fixture.engine,
+            &fixture.timeline.chapter_id,
+            preview,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached.segments_rendered, 0);
+        assert_eq!(cached.segments_reused_from_cache, 1);
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "Requires FFmpeg; verifies clip-local subtitle timing, logo pixels and stream-copy assembly"]
+async fn decorations_are_encoded_once_with_correct_times_for_static_zoom_and_scroll() {
+    let mut fixture = Fixture::new().await;
+    let logo = fixture.ws.root().join("logo.png");
+    image::RgbaImage::from_pixel(80, 40, image::Rgba([255, 0, 0, 255]))
+        .save(&logo)
+        .unwrap();
+    fixture.timeline.logo_path = Some(logo.display().to_string());
+    fixture.timeline.logo_opacity = 1.0;
+    fixture.timeline.burn_subtitles = true;
+    fixture.timeline.segments[0].duration_ms = 1200;
+    fixture.timeline.segments[0].clips[0].duration_ms = 600;
+    let second = fixture.timeline.segments[0].clips[0].clone();
+    fixture.timeline.segments[0].clips.push(second);
+    let (ffmpeg, ffprobe) = pipeline_core::render::resolve_ffmpeg_binaries();
+    let ffmpeg = ffmpeg.unwrap();
+    let ffprobe = ffprobe.unwrap();
+    for motion in [
+        MotionPreset::Static,
+        MotionPreset::ZoomIn,
+        MotionPreset::ScrollDown,
+    ] {
+        for clip in &mut fixture.timeline.segments[0].clips {
+            clip.motion = motion;
+        }
+        let image_path = PathBuf::from(&fixture.timeline.segments[0].clips[0].image_abs_path);
+        if motion == MotionPreset::ScrollDown {
+            image::RgbImage::from_pixel(128, 1000, image::Rgb([40, 80, 140]))
+                .save(image_path)
+                .unwrap();
+        }
+        save_chapter_timeline(&fixture.pool, &fixture.ws, &fixture.timeline)
+            .await
+            .unwrap();
+        let output = render_chapter_video(
+            &fixture.pool,
+            &fixture.ws,
+            &fixture.engine,
+            &fixture.timeline.chapter_id,
+            false,
+        )
+        .await
+        .unwrap();
+        let (file, timing) = if motion == MotionPreset::Static {
+            (
+                "frames/seg_0001_static.srt",
+                "00:00:00,000 --> 00:00:01,200",
+            )
+        } else {
+            (
+                "frames/seg_0001_clip_01.srt",
+                "00:00:00,000 --> 00:00:00,600",
+            )
+        };
+        let subtitle = std::fs::read_to_string(fixture.render_dir.join(file)).unwrap();
+        assert!(subtitle.contains(timing), "{subtitle}");
+        let decoded = std::process::Command::new(&ffmpeg)
+            .hide_window()
+            .args([
+                "-v",
+                "error",
+                "-ss",
+                "0.2",
+                "-i",
+                &output.output_abs_path,
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "rgb24",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(decoded.status.success());
+        let pixel = (40 * 320 + 160) * 3;
+        assert!(
+            decoded.stdout[pixel] > 180
+                && decoded.stdout[pixel + 1] < 80
+                && decoded.stdout[pixel + 2] < 80,
+            "logo missing for {motion:?}"
+        );
+        let part = fixture.latest_job("part_0001").await.2.unwrap();
+        let hashes = |path: &str| {
+            let result = std::process::Command::new(&ffprobe)
+                .hide_window()
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_packets",
+                    "-show_data_hash",
+                    "sha256",
+                    "-show_entries",
+                    "packet=data_hash",
+                    "-of",
+                    "json",
+                    path,
+                ])
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            let value: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            value["packets"].clone()
+        };
+        assert_eq!(
+            hashes(&part),
+            hashes(&output.output_abs_path),
+            "final assembly must preserve encoded video packets"
+        );
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "Requires FFmpeg; checks audio mux failures and retry of only unfinished parts"]
+async fn segment_mux_failures_are_recorded_and_finished_parts_survive_retry() {
+    let mut fixture = Fixture::new().await;
+    let invalid_audio = fixture.ws.root().join("invalid-audio.wav");
+    std::fs::write(&invalid_audio, b"invalid audio").unwrap();
+    sqlx::query("INSERT INTO script_segments (id, chapter_id, idx, text, audio_file) VALUES ('second-segment', ?, 1, 'Second segment.', 'invalid-audio.wav')")
+        .bind(&fixture.timeline.chapter_id).execute(&fixture.pool).await.unwrap();
+    let mut second_segment = fixture.timeline.segments[0].clone();
+    second_segment.segment_id = "second-segment".into();
+    second_segment.idx = 1;
+    second_segment.text = "Second segment.".into();
+    second_segment.audio_abs_path = Some(invalid_audio.display().to_string());
+    fixture.timeline.segments.push(second_segment);
+    save_chapter_timeline(&fixture.pool, &fixture.ws, &fixture.timeline)
+        .await
+        .unwrap();
+
+    let failure = render_chapter_video(
+        &fixture.pool,
+        &fixture.ws,
+        &fixture.engine,
+        &fixture.timeline.chapter_id,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(failure.to_string().contains("FFmpeg exited"));
+    let (status, _, output_ref, error, finished_at) = fixture.latest_job("part_0002").await;
+    assert_eq!(status, "failed");
+    assert!(output_ref.is_none());
+    assert!(error.unwrap().contains("FFmpeg exited"));
+    assert!(finished_at.is_some());
+    assert_eq!(fixture.latest_job("part_0001").await.0, "succeeded");
+
+    fixture.timeline.segments[1].audio_abs_path = None;
+    sqlx::query("UPDATE script_segments SET audio_file = NULL WHERE id = 'second-segment'")
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    save_chapter_timeline(&fixture.pool, &fixture.ws, &fixture.timeline)
+        .await
+        .unwrap();
+    let output = render_chapter_video(
+        &fixture.pool,
+        &fixture.ws,
+        &fixture.engine,
+        &fixture.timeline.chapter_id,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(output.segments_rendered, 1);
+    assert_eq!(output.segments_reused_from_cache, 1);
+    assert_eq!(fixture.latest_job("part_0002").await.0, "succeeded");
+    fixture.close().await;
+}
+
+#[tokio::test]
 #[ignore = "Requires FFmpeg; tests failed final concatenation and postprocessing locally"]
-async fn failed_final_concat_and_postprocessing_are_saved_as_failed() {
+async fn failed_segment_decorations_and_final_concat_are_saved_as_failed() {
     let mut fixture = Fixture::new().await;
     render_chapter_video(
         &fixture.pool,
@@ -178,7 +405,7 @@ async fn failed_final_concat_and_postprocessing_are_saved_as_failed() {
         .await
         .is_err()
     );
-    let (status, attempts, _, error, finished_at) = fixture.latest_job("final_1080p.mp4").await;
+    let (status, attempts, _, error, finished_at) = fixture.latest_job("part_0001").await;
     assert_eq!(status, "failed");
     assert_eq!(attempts, 1);
     assert!(error.unwrap().contains("FFmpeg exited"));

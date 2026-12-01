@@ -3,8 +3,10 @@ pub mod pipeline;
 pub mod pricing;
 pub mod prompts;
 pub mod providers;
+pub mod rate_limit;
 pub mod shape;
 pub mod verify;
+pub mod vietnamese;
 
 use crate::models::{ProviderId, TokenUsage};
 use anyhow::Result;

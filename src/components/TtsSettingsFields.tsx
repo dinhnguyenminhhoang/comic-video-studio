@@ -78,7 +78,7 @@ export function TtsSettingsFields({ value, onChange, disabled = false, onAvailab
       <textarea className={inputClass} rows={2} value={value.instructions} onChange={e => update({ instructions: e.target.value })} placeholder="Đọc rõ, ngắt nhịp tự nhiên; hạ giọng ở đoạn hồi hộp…" />
     </label>
     <p className="text-xs leading-relaxed text-zinc-500 sm:col-span-2">
-      {value.backend === "local" ? (engine === "vieneu" ? "VieNeu-TTS dùng kho giọng riêng của bản SDK đang cài. Model được tải ở lần tạo audio đầu tiên; chọn giọng ở danh sách phía trên."
+      {value.backend === "local" ? (engine === "vieneu" ? "VieNeu-TTS giữ nguyên 1 chất giọng ổn định theo tốc độ, cao độ và âm lượng đã chọn (không bẻ giọng theo cảm xúc để tránh rè/méo tiếng). Model được tải ở lần tạo audio đầu tiên."
         : "Nam Minh và Hoài My dùng Edge TTS miễn phí, cần Internet và không cần API key. Nếu Edge lỗi, app sẽ báo lỗi và giữ đúng lựa chọn giọng của bạn.")
         : value.backend === "custom" ? "App gửi chỉ dẫn và cảm xúc tới proxy. Khả năng biểu cảm còn phụ thuộc model và việc proxy chuyển tiếp chỉ dẫn."
         : value.backend === "open_ai" ? "gpt-4o-mini-tts nhận chỉ dẫn cảm xúc. tts-1/tts-1-hd chỉ hỗ trợ giọng và tốc độ."

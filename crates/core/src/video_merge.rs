@@ -122,8 +122,8 @@ async fn reencode_args(parts: &[MergePart], first: &Probe, output: &Path) -> Vec
     filters.push_str(&format!("{inputs}concat=n={}:v=1:a=1[v][a]", parts.len()));
     args.extend(["-filter_complex".into(), filters]);
     args.extend(["-map", "[v]", "-map", "[a]"].map(String::from));
-    let nvenc = detect_ffmpeg_capabilities().await.has_nvenc;
-    args.extend(video_codec_args(nvenc, false).into_iter().map(String::from));
+    let encoder = detect_ffmpeg_capabilities().await.recommended_encoder;
+    args.extend(video_codec_args(&encoder, false).into_iter().map(String::from));
     args.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
     args.push(output.display().to_string());
     args

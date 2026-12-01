@@ -122,7 +122,7 @@ export function ImportView() {
       setSelectedChapterId(res.chapter.id);
       setPages(res.pages);
       setStatusMsg(
-        `Đã tải & nhập chương ${res.chapter.number} từ web: ${res.imported_count} trang mới, bỏ qua ${res.skipped_duplicates} trang trùng.`
+        `Đã tải & nhập chương ${res.chapter.number} từ web: ${res.imported_count} trang mới, bỏ qua ${res.skipped_duplicates} trang trùng.${res.failed_downloads ? ` Còn ${res.failed_downloads} ảnh tải lỗi; nhập lại cùng link để tải tiếp phần thiếu.` : ""}`
       );
     } catch (err) {
       setStatusMsg(`Lỗi tải từ link web: ${String(err)}`);

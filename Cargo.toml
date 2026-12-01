@@ -19,6 +19,7 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
 futures-util = "0.3"
+httpdate = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 keyring = { version = "3", features = ["windows-native"] }
 regex = "1"

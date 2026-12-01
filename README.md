@@ -144,7 +144,7 @@ cargo run -p pipeline-cli -- --help
 ## Giới hạn hiện tại
 
 - Tự động hóa chỉ chạy khi ứng dụng đang mở.
-- Không vượt CAPTCHA/chống bot, không đọc trang dựng nội dung bằng JavaScript.
+- Không vượt CAPTCHA/chống bot. Đọc được ảnh HTML và danh sách ảnh MangaReader nhúng trong `ts_reader.run(...)`; các trang cần chạy JavaScript khác chưa được hỗ trợ.
 - Đăng YouTube phải bấm tay ở bước 10; tạo video tự động không tự đăng. Chưa tải phụ đề SRT lên YouTube.
 - Video gộp chưa đăng được ở Bước 10, chưa tự tạo thumbnail và chưa tự đẩy Google Drive.
 - Bộ nhớ tự động cần số chương dạng số (ví dụ `12`, `12.5`); chương đặc biệt có tên không được dùng làm ngữ cảnh chương khác. AI dùng model Dịch; kết quả cần được kiểm tra khi thiếu dữ liệu hoặc có suy luận sai.
@@ -156,6 +156,7 @@ Chỉ sử dụng nội dung bạn có quyền khai thác. Truyện và video đ
 
 ## Tài liệu
 
+- [Tối ưu tốc độ, đo thực tế và các kiểm tra](docs/PERFORMANCE_2026-11-30.md)
 - [Kế hoạch và kiến trúc](docs/PLAN.md)
 - [Cài đặt dự án và hành vi chi tiết](docs/PROJECT_SETTINGS.md)
 - [Bộ nhớ truyện và cách tạo bù](docs/STORY_MEMORY.md)

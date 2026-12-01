@@ -29,7 +29,7 @@ pub fn tts_cache_key(text: &str, cfg: &TtsConfig) -> String {
         let mut canonical = cfg.clone();
         canonical.voice = normalized_local_voice(&cfg.voice);
         return sha256_hex(
-            json!({"version": if is_vieneu_voice(&canonical.voice) { 5 } else { 3 }, "policy": "strict-v1", "text": text.trim(), "config": canonical})
+            json!({"version": if is_vieneu_voice(&canonical.voice) { 6 } else { 3 }, "policy": "strict-v1", "text": text.trim(), "config": canonical})
                 .to_string()
                 .as_bytes(),
         );
@@ -191,7 +191,7 @@ pub fn delivery_config(base: &TtsConfig, emotion: &str, level: u8) -> TtsConfig 
             level
         );
     }
-    if cfg.backend == TtsBackend::Local {
+    if cfg.backend == TtsBackend::Local && !is_vieneu_voice(&cfg.voice) {
         let emotion = emotion.to_lowercase();
         let (speed, pitch, volume) = match emotion.as_str() {
             "hồi hộp" | "suspense" | "tense" | "fear" | "sợ" => (0.92, -0.4, 0.96),
@@ -434,11 +434,10 @@ async fn synthesize_gemini_tts(
     }
 }
 
-async fn synthesize_local_worker(text: &str, cfg: &TtsConfig, out_path: &Path) -> Result<()> {
+async fn synthesize_local_worker(engine: &JobEngine, text: &str, cfg: &TtsConfig, out_path: &Path) -> Result<()> {
     let python = resolve_worker_python()?;
-    let mut client = WorkerClient::spawn(&python, &["-m", "comic_worker"]).await?;
-    let evt = client
-        .call(WorkerRequest {
+    let evt = engine.speech_workers
+        .call(&python, &["-m", "comic_worker"], WorkerRequest {
             id: uuid::Uuid::new_v4().to_string(),
             method: "tts_synthesize".into(),
             params: json!({
@@ -452,7 +451,6 @@ async fn synthesize_local_worker(text: &str, cfg: &TtsConfig, out_path: &Path) -
             }),
         })
         .await?;
-    let _ = client.shutdown().await;
     match evt {
         WorkerEvent::Result { ok: true, data, .. } => validate_local_identity(&data, cfg),
         WorkerEvent::Error { msg, .. } => Err(anyhow!("Local TTS worker error: {msg}")),
@@ -473,10 +471,10 @@ fn is_transient_tts_error(message: &str) -> bool {
             .any(|marker| lower.contains(marker))
 }
 
-async fn synthesize_local_with_retry(text: &str, cfg: &TtsConfig, out_path: &Path) -> Result<()> {
+async fn synthesize_local_with_retry(engine: &JobEngine, text: &str, cfg: &TtsConfig, out_path: &Path) -> Result<()> {
     let mut attempt = 1;
     loop {
-        match synthesize_local_worker(text, cfg, out_path).await {
+        match synthesize_local_worker(engine, text, cfg, out_path).await {
             Err(error)
                 if attempt < LOCAL_TTS_TRIES && is_transient_tts_error(&format!("{error:#}")) =>
             {
@@ -488,6 +486,47 @@ async fn synthesize_local_with_retry(text: &str, cfg: &TtsConfig, out_path: &Pat
             result => return result,
         }
     }
+}
+
+/// Builds the FFmpeg audio filter graph:
+/// 48 kHz cleanup + optional single-pass pitch/speed adjustment -> loudnorm (-16 LUFS) -> volume/limiter.
+pub(crate) fn build_ffmpeg_audio_filter(cfg: &TtsConfig) -> String {
+    let local_vieneu = cfg.backend == TtsBackend::Local && is_vieneu_voice(&cfg.voice);
+    let mut filter = "aresample=48000,highpass=f=60,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-50dB,areverse,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-50dB,areverse".to_string();
+
+    if cfg.backend != TtsBackend::Local || local_vieneu {
+        let has_pitch = cfg.pitch.abs() > 1e-4;
+        let ratio = 2.0_f32.powf(cfg.pitch / 12.0);
+        if has_pitch {
+            filter.push_str(&format!(",asetrate=48000*{ratio},aresample=48000"));
+        }
+        let mut tempo = if has_pitch { 1.0 / ratio } else { 1.0 };
+        if cfg.backend == TtsBackend::Gemini || local_vieneu {
+            tempo *= cfg.speed;
+        }
+        if (tempo - 1.0).abs() > 0.005 {
+            while tempo > 2.0 {
+                filter.push_str(",atempo=2.0");
+                tempo /= 2.0;
+            }
+            while tempo < 0.5 {
+                filter.push_str(",atempo=0.5");
+                tempo /= 0.5;
+            }
+            filter.push_str(&format!(",atempo={tempo}"));
+        }
+    }
+
+    // Normalize loudness AFTER pitch/tempo warping so peaks and perceived loudness stay uniform.
+    filter.push_str(",loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000");
+
+    if (cfg.volume - 1.0).abs() > 0.001 {
+        filter.push_str(&format!(",volume={}", cfg.volume));
+        if cfg.volume > 1.0 {
+            filter.push_str(",alimiter=limit=0.95:attack=5:release=50");
+        }
+    }
+    filter
 }
 
 /// Post-processes raw WAV with FFmpeg: 48 kHz mono, silence trim, loudnorm (-16 LUFS).
@@ -519,23 +558,7 @@ async fn postprocess_wav_with_ffmpeg(
         std::fs::create_dir_all(parent)?;
     }
 
-    // loudnorm's dynamic mode internally upsamples to 192 kHz. Restore 48 kHz BEFORE
-    // asetrate, otherwise the pitch filter reinterprets 192 kHz PCM at 48 kHz (4x slow).
-    let mut filter = "aresample=48000,silenceremove=start_periods=1:start_silence=0.15:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_silence=0.15:start_threshold=-45dB,areverse,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000".to_string();
-    if cfg.backend != TtsBackend::Local || local_vieneu {
-        let ratio = 2.0_f32.powf(cfg.pitch / 12.0);
-        if cfg.pitch != 0.0 {
-            filter.push_str(&format!(
-                ",asetrate=48000*{ratio},aresample=48000,atempo={}",
-                1.0 / ratio
-            ));
-        }
-        if cfg.backend == TtsBackend::Gemini || local_vieneu {
-            filter.push_str(&format!(",atempo={}", cfg.speed));
-        }
-    }
-    // Keep relative delivery volume after loudness normalization, including Edge output.
-    filter.push_str(&format!(",volume={}", cfg.volume));
+    let filter = build_ffmpeg_audio_filter(cfg);
     let mut cmd = Command::new(&ffmpeg);
     cmd.hide_window();
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
@@ -839,7 +862,7 @@ pub async fn synthesize_segment_tts(
                                     .map_err(|e| JobError::Permanent(e.to_string()))?;
                             }
                             TtsBackend::Local => {
-                                synthesize_local_with_retry(&text, &cfg, &raw_tmp)
+                                synthesize_local_with_retry(engine, &text, &cfg, &raw_tmp)
                                     .await
                                     .map_err(|e| JobError::Permanent(e.to_string()))?;
                             }
@@ -1074,6 +1097,62 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn vieneu_delivery_config_keeps_consistent_voice_across_emotions() {
+        let base = TtsConfig {
+            backend: TtsBackend::Local,
+            voice: "vieneu:Ngọc Huyền".into(),
+            speed: 1.25,
+            pitch: 0.0,
+            volume: 1.0,
+            ..Default::default()
+        };
+        for emotion in ["giận", "hồi hộp", "kinh ngạc", "buồn", "dịu dàng"] {
+            let out = delivery_config(&base, emotion, 5);
+            assert_eq!(out.speed, 1.25, "emotion {emotion} changed speed");
+            assert_eq!(out.pitch, 0.0, "emotion {emotion} changed pitch");
+            assert_eq!(out.volume, 1.0, "emotion {emotion} changed volume");
+        }
+        // Edge TTS continues to use prosody variation.
+        let edge = delivery_config(&TtsConfig::default(), "buồn", 5);
+        assert!(edge.speed < TtsConfig::default().speed);
+        assert!(edge.pitch < 0.0);
+    }
+
+    #[test]
+    fn ffmpeg_filter_avoids_double_atempo_and_normalizes_after_tempo() {
+        let normal = TtsConfig {
+            backend: TtsBackend::Local,
+            voice: "vieneu:Ngọc Huyền".into(),
+            speed: 1.25,
+            pitch: 0.0,
+            volume: 1.0,
+            ..Default::default()
+        };
+        let f1 = build_ffmpeg_audio_filter(&normal);
+        assert!(f1.contains("highpass=f=60"), "{f1}");
+        assert!(!f1.contains("asetrate"), "{f1}");
+        assert_eq!(f1.matches("atempo=").count(), 1, "{f1}");
+        assert!(f1.contains("atempo=1.25"), "{f1}");
+        assert!(f1.find("atempo=").unwrap() < f1.find("loudnorm=").unwrap(), "{f1}");
+        assert!(!f1.contains("volume="), "{f1}");
+
+        let pitched = TtsConfig {
+            backend: TtsBackend::Local,
+            voice: "vieneu:Ngọc Huyền".into(),
+            speed: 1.25,
+            pitch: 1.0,
+            volume: 1.1,
+            ..Default::default()
+        };
+        let f2 = build_ffmpeg_audio_filter(&pitched);
+        assert!(f2.contains("asetrate=48000*"), "{f2}");
+        assert_eq!(f2.matches("atempo=").count(), 1, "{f2}");
+        assert!(f2.find("atempo=").unwrap() < f2.find("loudnorm=").unwrap(), "{f2}");
+        assert!(f2.find("loudnorm=").unwrap() < f2.find("volume=1.1").unwrap(), "{f2}");
+        assert!(f2.contains("alimiter="), "{f2}");
     }
 
     #[tokio::test]

@@ -424,11 +424,17 @@ pub fn split_into_subtitle_cues(text: &str, max_chars: usize, max_lines: usize) 
 /// Generates an SRT subtitle file from a TimelineDocument, allocating timing proportionally
 /// by character length across each segment's actual spoken `duration_ms`.
 pub fn build_srt_content(timeline: &TimelineDocument) -> String {
+    build_srt_window(&timeline.segments, 0, u64::MAX)
+}
+
+/// Subtitle times relative to a clip window. Cues crossing a clip boundary are split,
+/// preserving the same chapter timing when each rendered clip is concatenated.
+pub fn build_srt_window(segments: &[TimelineSegment], window_start: u64, window_end: u64) -> String {
     let mut out = String::new();
     let mut cue_index = 1usize;
     let mut cursor_ms: u64 = 0;
 
-    for seg in &timeline.segments {
+    for seg in segments {
         let cues = split_into_subtitle_cues(&seg.text, 42, 2);
         let seg_speech_ms = seg.duration_ms.max(400);
 
@@ -446,12 +452,16 @@ pub fn build_srt_content(timeline: &TimelineDocument) -> String {
                         .min(cursor_ms + seg_speech_ms)
                 };
 
-                out.push_str(&format!(
-                    "{cue_index}\n{} --> {}\n{cue}\n\n",
-                    format_srt_timestamp(local_start),
-                    format_srt_timestamp(local_end.max(local_start + 100))
-                ));
-                cue_index += 1;
+                let start = local_start.max(window_start);
+                let end = local_end.max(local_start + 100).min(window_end);
+                if start < end {
+                    out.push_str(&format!(
+                        "{cue_index}\n{} --> {}\n{cue}\n\n",
+                        format_srt_timestamp(start - window_start),
+                        format_srt_timestamp(end - window_start)
+                    ));
+                    cue_index += 1;
+                }
                 local_start = local_end;
             }
         }

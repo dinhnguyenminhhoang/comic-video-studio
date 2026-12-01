@@ -1,7 +1,7 @@
 //! Runs the script and its speech side by side: they use different resources, as the script is
 //! written by a remote model while speech is made by its own engine.
 use crate::Workspace;
-use crate::ai::pipeline::{RunMode, run_generate_script_confirmed};
+use crate::ai::pipeline::{RunMode, run_generate_script_configured};
 use crate::db::{SqlitePool, list_script_segments};
 use crate::job::JobEngine;
 use crate::models::{ScriptSegmentRecord, TtsConfig};
@@ -47,7 +47,7 @@ pub async fn generate_script_with_speech(
         .collect();
     let writing = Writing::default();
     let script = async {
-        let result = run_generate_script_confirmed(
+        let result = run_generate_script_configured(
             pool,
             ws,
             engine,
@@ -55,6 +55,7 @@ pub async fn generate_script_with_speech(
             target_minutes,
             mode,
             confirm_mode_change,
+            Some(tts),
         )
         .await;
         writing.succeeded.store(result.is_ok(), Ordering::Relaxed);

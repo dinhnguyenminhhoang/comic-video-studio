@@ -1,12 +1,14 @@
 use crate::job::{JobEngine, JobError, ResourceKind};
 use crate::models::{
     FfmpegCapabilities, JobStatus, LogoPosition, MotionPreset, PanelBbox, PipelineStep,
-    RenderResult, TimelineClip, TimelineDocument,
+    RenderResult, TimelineClip, TimelineDocument, TimelineSegment,
 };
 use crate::process_group::{HideWindow, ProcessGroup};
-use crate::timeline::{chapter_render_dir, load_chapter_timeline, write_chapter_srt, validate_timeline_sources};
-use crate::workspace::{sha256_hex, Workspace};
-use anyhow::{anyhow, Context, Result};
+use crate::timeline::{
+    chapter_render_dir, load_chapter_timeline, validate_timeline_sources, write_chapter_srt,
+};
+use crate::workspace::{Workspace, sha256_hex};
+use anyhow::{Context, Result, anyhow};
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, GenericImageView, RgbaImage};
 use sqlx::SqlitePool;
@@ -36,7 +38,11 @@ pub fn resolve_ffmpeg_binaries() -> (Option<PathBuf>, Option<PathBuf>) {
         }
         // Check PATH via `where` on Windows or `which` on Unix
         let finder = if cfg!(windows) { "where" } else { "which" };
-        if let Ok(out) = std::process::Command::new(finder).hide_window().arg(exe_name).output() {
+        if let Ok(out) = std::process::Command::new(finder)
+            .hide_window()
+            .arg(exe_name)
+            .output()
+        {
             if out.status.success() {
                 let first = String::from_utf8_lossy(&out.stdout)
                     .lines()
@@ -66,45 +72,42 @@ pub fn resolve_ffmpeg_binaries() -> (Option<PathBuf>, Option<PathBuf>) {
 
 pub async fn detect_ffmpeg_capabilities() -> FfmpegCapabilities {
     let (ffmpeg, ffprobe) = resolve_ffmpeg_binaries();
-    let mut has_nvenc = false;
-
-    if let Some(ref ff) = ffmpeg {
-        // Actually probe opening h264_nvenc on a 1-frame dummy input so incompatible
-        // NVIDIA driver / NVENC API versions automatically fall back to libx264.
-        if let Ok(out) = Command::new(ff)
-            .hide_window()
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=black:s=256x256:d=0.04",
-                "-frames:v",
-                "1",
-                "-c:v",
-                "h264_nvenc",
-                "-f",
-                "null",
-                "-",
-            ])
-            .output()
-            .await
-        {
-            has_nvenc = out.status.success();
+    let mut encoder = "libx264";
+    if let Some(ff) = &ffmpeg {
+        // Probe actual encoding; an advertised encoder can still reject the installed driver.
+        for candidate in ["h264_nvenc", "h264_qsv"] {
+            if let Ok(out) = Command::new(ff)
+                .hide_window()
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=256x256:d=0.04",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    candidate,
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .output()
+                .await
+                && out.status.success()
+            {
+                encoder = candidate;
+                break;
+            }
         }
     }
-
     FfmpegCapabilities {
         ffmpeg_path: ffmpeg.map(|p| p.display().to_string()),
         ffprobe_path: ffprobe.map(|p| p.display().to_string()),
-        has_nvenc,
-        recommended_encoder: if has_nvenc {
-            "h264_nvenc".into()
-        } else {
-            "libx264".into()
-        },
+        has_nvenc: encoder == "h264_nvenc",
+        recommended_encoder: encoder.into(),
     }
 }
 
@@ -135,7 +138,11 @@ fn compose_blurred_frame(
     out_path: &Path,
 ) -> Result<()> {
     let bg_small = src
-        .resize_to_fill((out_w / 4).max(16), (out_h / 4).max(16), FilterType::Triangle)
+        .resize_to_fill(
+            (out_w / 4).max(16),
+            (out_h / 4).max(16),
+            FilterType::Triangle,
+        )
         .blur(8.0)
         .brighten(-32);
     let mut canvas: RgbaImage = bg_small
@@ -188,7 +195,11 @@ fn prepare_scroll_assets(
 
     // 1. Blurred dark backdrop
     let bg = src
-        .resize_to_fill((out_w / 4).max(16), (out_h / 4).max(16), FilterType::Triangle)
+        .resize_to_fill(
+            (out_w / 4).max(16),
+            (out_h / 4).max(16),
+            FilterType::Triangle,
+        )
         .blur(10.0)
         .brighten(-44)
         .resize_exact(out_w, out_h, FilterType::Triangle);
@@ -233,8 +244,17 @@ fn motion_vf_filter(motion: MotionPreset, out_w: u32, out_h: u32, fps: u32, fram
     }
 }
 
-pub(crate) fn video_codec_args(has_nvenc: bool, preview_540p: bool) -> Vec<&'static str> {
-    if has_nvenc {
+pub(crate) fn video_codec_args(encoder: &str, preview_540p: bool) -> Vec<&'static str> {
+    if encoder == "h264_qsv" {
+        vec![
+            "-c:v",
+            "h264_qsv",
+            "-preset",
+            "veryfast",
+            "-global_quality",
+            if preview_540p { "26" } else { "20" },
+        ]
+    } else if encoder == "h264_nvenc" {
         if preview_540p {
             vec!["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "26"]
         } else {
@@ -256,6 +276,170 @@ fn escape_ffmpeg_subtitle_path(path: &Path) -> String {
         .replace('\'', "\\'")
 }
 
+/// Apply decorations before the clip's only video encode. Input ordering matters:
+/// a logo must be inserted before output options such as -t and -vf.
+fn decorate_clip_args(
+    args: &mut Vec<String>,
+    subtitles: Option<&Path>,
+    timeline: &TimelineDocument,
+    width: u32,
+    preview: bool,
+) {
+    let logo = timeline
+        .logo_path
+        .as_deref()
+        .filter(|p| !p.is_empty() && Path::new(p).is_file());
+    if subtitles.is_none() && logo.is_none() {
+        return;
+    }
+    fn take(args: &mut Vec<String>, flag: &str) -> Option<String> {
+        let index = args.iter().position(|a| a == flag)?;
+        args.remove(index);
+        Some(args.remove(index))
+    }
+    let (mut graph, mut label) = if let Some(graph) = take(args, "-filter_complex") {
+        let label = take(args, "-map").unwrap_or_else(|| "[vout]".into());
+        (graph, label.trim_matches(['[', ']']).to_string())
+    } else {
+        let filter = take(args, "-vf").unwrap_or_else(|| "null".into());
+        (format!("[0:v]{filter}[vbase]"), "vbase".into())
+    };
+    if let Some(path) = subtitles {
+        graph.push_str(&format!(";[{label}]subtitles='{}':force_style='FontName=Arial,FontSize=22,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2'[vsub]", escape_ffmpeg_subtitle_path(path)));
+        label = "vsub".into();
+    }
+    if let Some(logo) = logo {
+        let input = args.iter().filter(|a| a.as_str() == "-i").count();
+        let index = args.iter().rposition(|a| a == "-i").unwrap() + 2;
+        args.splice(index..index, ["-i".into(), logo.into()]);
+        let margin = if preview { 14 } else { 24 };
+        let pos = match timeline.logo_position {
+            LogoPosition::TopLeft => format!("{margin}:{margin}"),
+            LogoPosition::TopRight => format!("W-w-{margin}:{margin}"),
+            LogoPosition::BottomLeft => format!("{margin}:H-h-{margin}"),
+            LogoPosition::BottomRight => format!("W-w-{margin}:H-h-{margin}"),
+        };
+        graph.push_str(&format!(";[{input}:v]scale={}:-1,format=rgba,colorchannelmixer=aa={:.2}[lg];[{label}][lg]overlay={pos}[vlogo]", (width / 5).max(160), timeline.logo_opacity.clamp(0.1, 1.0)));
+        label = "vlogo".into();
+    }
+    args.extend([
+        "-filter_complex".into(),
+        graph,
+        "-map".into(),
+        format!("[{label}]"),
+    ]);
+}
+
+/// Static panels share an encoder session and audio mux. Limit simultaneous inputs
+/// so unusually large segments retain the bounded-memory clip-by-clip fallback.
+fn static_segment_args(
+    seg: &TimelineSegment,
+    timeline: &TimelineDocument,
+    format: (u32, u32, u32),
+    encoder: &str,
+    preview: bool,
+    frames_dir: &Path,
+    output: &Path,
+) -> Result<Option<Vec<String>>> {
+    if seg.clips.is_empty()
+        || seg.clips.len() > 8
+        || seg.clips.iter().any(|c| c.motion != MotionPreset::Static)
+    {
+        return Ok(None);
+    }
+    let (width, height, fps) = format;
+    let mut args = Vec::new();
+    let mut graph = Vec::new();
+    let mut labels = String::new();
+    for (i, clip) in seg.clips.iter().enumerate() {
+        let source = load_cropped_source(Path::new(&clip.image_abs_path), clip.bbox.as_ref())?;
+        let frame = frames_dir.join(format!("seg_{:04}_clip_{i:02}.jpg", seg.idx + 1));
+        compose_blurred_frame(&source, width, height, &frame)?;
+        args.extend([
+            "-loop".into(),
+            "1".into(),
+            "-framerate".into(),
+            fps.to_string(),
+            "-t".into(),
+            format!("{:.3}", (clip.duration_ms as f64 / 1000.0).max(0.4)),
+            "-i".into(),
+            frame.display().to_string(),
+        ]);
+        graph.push(format!(
+            "[{i}:v]setpts=PTS-STARTPTS,setsar=1,format=yuv420p[vs{i}]"
+        ));
+        labels.push_str(&format!("[vs{i}]"));
+    }
+    graph.push(format!(
+        "{labels}concat=n={}:v=1:a=0[vout]",
+        seg.clips.len()
+    ));
+    args.extend([
+        "-filter_complex".into(),
+        graph.join(";"),
+        "-map".into(),
+        "[vout]".into(),
+    ]);
+    let total_ms = seg.duration_ms + seg.pause_ms;
+    let subtitles = if timeline.burn_subtitles {
+        let content = crate::timeline::build_srt_window(std::slice::from_ref(seg), 0, total_ms);
+        if content.is_empty() {
+            None
+        } else {
+            let path = frames_dir.join(format!("seg_{:04}_static.srt", seg.idx + 1));
+            std::fs::write(&path, content)?;
+            Some(path)
+        }
+    } else {
+        None
+    };
+    decorate_clip_args(&mut args, subtitles.as_deref(), timeline, width, preview);
+    let audio_index = args.iter().filter(|a| a.as_str() == "-i").count();
+    let index = args.iter().rposition(|a| a == "-i").unwrap() + 2;
+    let audio = match seg
+        .audio_abs_path
+        .as_deref()
+        .filter(|p| Path::new(p).is_file())
+    {
+        Some(path) => vec!["-i".into(), path.into()],
+        None => vec![
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            "anullsrc=channel_layout=stereo:sample_rate=48000".into(),
+        ],
+    };
+    args.splice(index..index, audio);
+    let seconds = format!("{:.3}", total_ms as f64 / 1000.0);
+    args.extend([
+        "-map".into(),
+        format!("{audio_index}:a"),
+        "-af".into(),
+        format!("apad=whole_dur={seconds}"),
+    ]);
+    args.extend(
+        video_codec_args(encoder, preview)
+            .into_iter()
+            .map(String::from),
+    );
+    args.extend([
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-ar".into(),
+        "48000".into(),
+        "-ac".into(),
+        "2".into(),
+        "-b:a".into(),
+        "192k".into(),
+        "-t".into(),
+        seconds,
+        output.display().to_string(),
+    ]);
+    Ok(Some(args))
+}
+
 async fn run_ffmpeg_with_progress(
     ffmpeg: &Path,
     args: &[String],
@@ -267,11 +451,18 @@ async fn run_ffmpeg_with_progress(
 ) -> Result<()> {
     let mut cmd = Command::new(ffmpeg);
     cmd.hide_window();
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1"])
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-progress",
+        "pipe:1",
+    ])
+    .args(args)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
 
     let mut child = cmd.spawn().context("Failed to spawn FFmpeg")?;
     let _pg = ProcessGroup::new().ok().inspect(|pg| {
@@ -308,7 +499,11 @@ async fn run_ffmpeg_with_progress(
     let output = child.wait_with_output().await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!("FFmpeg exited with {}: {}", output.status, stderr.trim()));
+        return Err(anyhow!(
+            "FFmpeg exited with {}: {}",
+            output.status,
+            stderr.trim()
+        ));
     }
     Ok(())
 }
@@ -321,9 +516,10 @@ fn segment_render_hash(
     h: u32,
     fps: u32,
     encoder: &str,
+    decorations: &serde_json::Value,
 ) -> String {
     let payload = serde_json::json!({
-        "renderer": "v3_smooth",
+        "renderer": "v4_decorated",
         "clips": clips,
         "audio": audio_path,
         "total_ms": total_ms,
@@ -331,6 +527,7 @@ fn segment_render_hash(
         "h": h,
         "fps": fps,
         "encoder": encoder,
+        "decorations": decorations,
     });
     sha256_hex(payload.to_string().as_bytes())[..12].to_string()
 }
@@ -370,6 +567,12 @@ pub async fn render_chapter_video(
     };
     let fps = timeline.fps.max(24);
     let encoder_label = caps.recommended_encoder.clone();
+    let logo_identity = timeline
+        .logo_path
+        .as_ref()
+        .filter(|p| Path::new(p).is_file())
+        .map(|path| std::fs::read(path).map(|bytes| sha256_hex(&bytes)))
+        .transpose()?;
 
     let mut part_files: Vec<PathBuf> = Vec::with_capacity(timeline.segments.len());
     let mut rendered_count = 0usize;
@@ -388,9 +591,18 @@ pub async fn render_chapter_video(
             out_h,
             fps,
             &encoder_label,
+            &serde_json::json!({
+                "subtitles": timeline.burn_subtitles.then_some(&seg.text),
+                "logo": logo_identity, "position": timeline.logo_position, "opacity": timeline.logo_opacity,
+            }),
         );
         let part_path = parts_dir.join(format!("seg_{:04}_{part_hash}.mp4", seg.idx + 1));
-        if part_path.exists() && part_path.metadata().map(|m| m.len() > 1024).unwrap_or(false) {
+        if part_path.exists()
+            && part_path
+                .metadata()
+                .map(|m| m.len() > 1024)
+                .unwrap_or(false)
+        {
             reused_count += 1;
             part_files.push(part_path);
             continue;
@@ -398,220 +610,241 @@ pub async fn render_chapter_video(
 
         let item_key = format!("part_{:04}", seg.idx + 1);
         let job_id = engine
-            .enqueue_job(chapter_id, PipelineStep::TimelineRender, &item_key, &part_hash)
+            .enqueue_job(
+                chapter_id,
+                PipelineStep::TimelineRender,
+                &item_key,
+                &part_hash,
+            )
             .await?;
 
-        // Render each clip in the segment (usually 1-3 panels), then concat if >1
-        let mut clip_mp4s: Vec<PathBuf> = Vec::new();
-        for (ci, clip) in seg.clips.iter().enumerate() {
-            let src_img = load_cropped_source(Path::new(&clip.image_abs_path), clip.bbox.as_ref())?;
-            let clip_secs = (clip.duration_ms as f64 / 1000.0).max(0.4);
-            let clip_secs_str = format!("{clip_secs:.3}");
-            let clip_mp4 = parts_dir.join(format!("tmp_seg_{:04}_c{:02}.mp4", seg.idx + 1, ci));
-
-            // ScrollDown is strictly opt-in — never force scroll when user chooses Static/Zoom/Pan
-            let wants_scroll = matches!(clip.motion, MotionPreset::ScrollDown);
-
-            let bg_jpg = frames_dir.join(format!("seg_{:04}_clip_{:02}_bg.jpg", seg.idx + 1, ci));
-            let fg_jpg = frames_dir.join(format!("seg_{:04}_clip_{:02}_fg.jpg", seg.idx + 1, ci));
-            let use_scroll = wants_scroll
-                && prepare_scroll_assets(&src_img, out_w, out_h, &bg_jpg, &fg_jpg)?;
-
-            let mut args: Vec<String> = if use_scroll {
-                vec![
-                    "-loop".into(),
-                    "1".into(),
-                    "-framerate".into(),
-                    fps.to_string(),
-                    "-t".into(),
-                    clip_secs_str.clone(),
-                    "-i".into(),
-                    bg_jpg.display().to_string(),
-                    "-loop".into(),
-                    "1".into(),
-                    "-framerate".into(),
-                    fps.to_string(),
-                    "-t".into(),
-                    clip_secs_str.clone(),
-                    "-i".into(),
-                    fg_jpg.display().to_string(),
-                    "-filter_complex".into(),
-                    format!(
-                        "[0:v][1:v]overlay=x=(W-w)/2:y='max(H-h\\,-(h-H)*t/{clip_secs_str})':shortest=1,format=yuv420p[vout]"
-                    ),
-                    "-map".into(),
-                    "[vout]".into(),
-                    "-an".into(),
-                ]
-            } else if matches!(clip.motion, MotionPreset::Static) {
-                // Rock-solid static frame: zero zoompan, zero vibration, super fast encode
-                let frame_jpg =
-                    frames_dir.join(format!("seg_{:04}_clip_{:02}.jpg", seg.idx + 1, ci));
-                compose_blurred_frame(&src_img, out_w, out_h, &frame_jpg)?;
-                vec![
-                    "-loop".into(),
-                    "1".into(),
-                    "-framerate".into(),
-                    fps.to_string(),
-                    "-i".into(),
-                    frame_jpg.display().to_string(),
-                    "-t".into(),
-                    clip_secs_str,
-                    "-vf".into(),
-                    "format=yuv420p".into(),
-                    "-r".into(),
-                    fps.to_string(),
-                    "-an".into(),
-                ]
-            } else {
-                // Single-frame input (NO `-loop 1`) into supersampled zoompan for jitter-free motion
-                let frame_jpg =
-                    frames_dir.join(format!("seg_{:04}_clip_{:02}.jpg", seg.idx + 1, ci));
-                compose_blurred_frame(&src_img, out_w, out_h, &frame_jpg)?;
-                let clip_frames = (clip_secs * fps as f64).round().max(2.0) as u64;
-                let vf = motion_vf_filter(clip.motion, out_w, out_h, fps, clip_frames);
-                vec![
-                    "-i".into(),
-                    frame_jpg.display().to_string(),
-                    "-vf".into(),
-                    vf,
-                    "-t".into(),
-                    clip_secs_str,
-                    "-an".into(),
-                ]
-            };
-
-            for a in video_codec_args(caps.has_nvenc, preview_540p) {
-                args.push(a.to_string());
-            }
-            args.push("-pix_fmt".to_string());
-            args.push("yuv420p".to_string());
-            args.push(clip_mp4.display().to_string());
-
-            let ff_clone = ffmpeg.clone();
-            let engine_clone = engine.clone();
-            let jid = job_id.clone();
-            let cid = chapter_id.to_string();
-            let ik = item_key.clone();
-            let dur_us = clip.duration_ms * 1000;
-
-            engine
-                .execute_job(
-                    &job_id,
-                    chapter_id,
-                    PipelineStep::TimelineRender,
-                    &item_key,
-                    ResourceKind::Ffmpeg,
-                    move |_token| {
-                        let ff = ff_clone.clone();
-                        let args = args.clone();
-                        let eng = engine_clone.clone();
-                        let jid = jid.clone();
-                        let cid = cid.clone();
-                        let ik = ik.clone();
-                        async move {
-                            run_ffmpeg_with_progress(&ff, &args, dur_us, &eng, &jid, &cid, &ik)
-                                .await
-                                .map_err(|e| JobError::Permanent(e.to_string()))?;
-                            Ok("ok".into())
+        // One job owns every clip, concatenation and audio mux for this segment.
+        // Completing it after the first clip makes a second clip look like a cancelled job.
+        engine
+            .execute_job(
+                &job_id,
+                chapter_id,
+                PipelineStep::TimelineRender,
+                &item_key,
+                ResourceKind::Ffmpeg,
+                |_token| async {
+                    let result: Result<String> = async {
+                        let tmp_part = part_path.with_extension("tmp.mp4");
+                        if let Some(args) = static_segment_args(seg, &timeline, (out_w, out_h, fps), &encoder_label, preview_540p, &frames_dir, &tmp_part)? {
+                            run_ffmpeg_with_progress(&ffmpeg, &args, seg_total_ms * 1000, engine, &job_id, chapter_id, &item_key).await?;
+                            std::fs::rename(&tmp_part, &part_path)?;
+                            return Ok(part_path.display().to_string());
                         }
-                    },
-                )
-                .await
-                .map_err(|e| anyhow!(e.to_string()))?;
+                        // Render each clip in the segment (usually 1-3 panels), then concat if >1
+                        let mut clip_mp4s: Vec<PathBuf> = Vec::new();
+                        let mut clip_start_ms = 0;
+                        for (ci, clip) in seg.clips.iter().enumerate() {
+                            let src_img = load_cropped_source(Path::new(&clip.image_abs_path), clip.bbox.as_ref())?;
+                            let clip_secs = (clip.duration_ms as f64 / 1000.0).max(0.4);
+                            let clip_secs_str = format!("{clip_secs:.3}");
+                            let clip_mp4 = parts_dir.join(format!("tmp_seg_{:04}_c{:02}.mp4", seg.idx + 1, ci));
 
-            clip_mp4s.push(clip_mp4);
-        }
+                            // ScrollDown is strictly opt-in — never force scroll when user chooses Static/Zoom/Pan
+                            let wants_scroll = matches!(clip.motion, MotionPreset::ScrollDown);
 
-        // Combine clip video(s) + segment audio (or silence if no TTS yet) into final part_path
-        let video_only = if clip_mp4s.len() == 1 {
-            clip_mp4s[0].clone()
-        } else {
-            let list_txt = parts_dir.join(format!("tmp_seg_{:04}_clips.txt", seg.idx + 1));
-            let list_body = clip_mp4s
-                .iter()
-                .map(|p| format!("file '{}'", p.display().to_string().replace('\'', "'\\''")))
-                .collect::<Vec<_>>()
-                .join("\n");
-            std::fs::write(&list_txt, list_body)?;
-            let merged = parts_dir.join(format!("tmp_seg_{:04}_v.mp4", seg.idx + 1));
-            let args = vec![
-                "-f".into(),
-                "concat".into(),
-                "-safe".into(),
-                "0".into(),
-                "-i".into(),
-                list_txt.display().to_string(),
-                "-c".into(),
-                "copy".into(),
-                merged.display().to_string(),
-            ];
-            run_ffmpeg_with_progress(&ffmpeg, &args, seg_total_ms * 1000, engine, &job_id, chapter_id, &item_key).await?;
-            let _ = std::fs::remove_file(&list_txt);
-            merged
-        };
+                            let bg_jpg = frames_dir.join(format!("seg_{:04}_clip_{:02}_bg.jpg", seg.idx + 1, ci));
+                            let fg_jpg = frames_dir.join(format!("seg_{:04}_clip_{:02}_fg.jpg", seg.idx + 1, ci));
+                            let use_scroll = wants_scroll
+                                && prepare_scroll_assets(&src_img, out_w, out_h, &bg_jpg, &fg_jpg)?;
 
-        let tmp_part = part_path.with_extension("tmp.mp4");
-        let seg_secs = format!("{:.3}", seg_total_ms as f64 / 1000.0);
-        let mux_args: Vec<String> = match &seg.audio_abs_path {
-            Some(audio_p) if Path::new(audio_p).exists() => vec![
-                "-i".into(),
-                video_only.display().to_string(),
-                "-i".into(),
-                audio_p.clone(),
-                "-c:v".into(),
-                "copy".into(),
-                "-af".into(),
-                format!("apad=whole_dur={seg_secs}"),
-                "-c:a".into(),
-                "aac".into(),
-                "-ar".into(),
-                "48000".into(),
-                "-ac".into(),
-                "2".into(),
-                "-b:a".into(),
-                "192k".into(),
-                "-t".into(),
-                seg_secs,
-                tmp_part.display().to_string(),
-            ],
-            _ => vec![
-                "-i".into(),
-                video_only.display().to_string(),
-                "-f".into(),
-                "lavfi".into(),
-                "-i".into(),
-                "anullsrc=channel_layout=stereo:sample_rate=48000".into(),
-                "-c:v".into(),
-                "copy".into(),
-                "-c:a".into(),
-                "aac".into(),
-                "-b:a".into(),
-                "192k".into(),
-                "-t".into(),
-                seg_secs,
-                tmp_part.display().to_string(),
-            ],
-        };
+                            let mut args: Vec<String> = if use_scroll {
+                                vec![
+                                    "-loop".into(),
+                                    "1".into(),
+                                    "-framerate".into(),
+                                    fps.to_string(),
+                                    "-t".into(),
+                                    clip_secs_str.clone(),
+                                    "-i".into(),
+                                    bg_jpg.display().to_string(),
+                                    "-loop".into(),
+                                    "1".into(),
+                                    "-framerate".into(),
+                                    fps.to_string(),
+                                    "-t".into(),
+                                    clip_secs_str.clone(),
+                                    "-i".into(),
+                                    fg_jpg.display().to_string(),
+                                    "-filter_complex".into(),
+                                    format!(
+                                        "[0:v][1:v]overlay=x=(W-w)/2:y='max(H-h\\,-(h-H)*t/{clip_secs_str})':shortest=1,format=yuv420p[vout]"
+                                    ),
+                                    "-map".into(),
+                                    "[vout]".into(),
+                                    "-an".into(),
+                                ]
+                            } else if matches!(clip.motion, MotionPreset::Static) {
+                                // Rock-solid static frame: zero zoompan, zero vibration, super fast encode
+                                let frame_jpg =
+                                    frames_dir.join(format!("seg_{:04}_clip_{:02}.jpg", seg.idx + 1, ci));
+                                compose_blurred_frame(&src_img, out_w, out_h, &frame_jpg)?;
+                                vec![
+                                    "-loop".into(),
+                                    "1".into(),
+                                    "-framerate".into(),
+                                    fps.to_string(),
+                                    "-i".into(),
+                                    frame_jpg.display().to_string(),
+                                    "-t".into(),
+                                    clip_secs_str,
+                                    "-vf".into(),
+                                    "format=yuv420p".into(),
+                                    "-r".into(),
+                                    fps.to_string(),
+                                    "-an".into(),
+                                ]
+                            } else {
+                                // Single-frame input (NO `-loop 1`) into supersampled zoompan for jitter-free motion
+                                let frame_jpg =
+                                    frames_dir.join(format!("seg_{:04}_clip_{:02}.jpg", seg.idx + 1, ci));
+                                compose_blurred_frame(&src_img, out_w, out_h, &frame_jpg)?;
+                                let clip_frames = (clip_secs * fps as f64).round().max(2.0) as u64;
+                                let vf = motion_vf_filter(clip.motion, out_w, out_h, fps, clip_frames);
+                                vec![
+                                    "-i".into(),
+                                    frame_jpg.display().to_string(),
+                                    "-vf".into(),
+                                    vf,
+                                    "-t".into(),
+                                    clip_secs_str,
+                                    "-an".into(),
+                                ]
+                            };
 
-        run_ffmpeg_with_progress(
-            &ffmpeg,
-            &mux_args,
-            seg_total_ms * 1000,
-            engine,
-            &job_id,
-            chapter_id,
-            &item_key,
-        )
-        .await?;
-        std::fs::rename(&tmp_part, &part_path)?;
+                            let clip_srt = if timeline.burn_subtitles {
+                                let content = crate::timeline::build_srt_window(std::slice::from_ref(seg), clip_start_ms, clip_start_ms + clip.duration_ms);
+                                if content.is_empty() { None } else {
+                                    let path = frames_dir.join(format!("seg_{:04}_clip_{ci:02}.srt", seg.idx + 1));
+                                    std::fs::write(&path, content)?;
+                                    Some(path)
+                                }
+                            } else { None };
+                            decorate_clip_args(&mut args, clip_srt.as_deref(), &timeline, out_w, preview_540p);
+                            clip_start_ms += clip.duration_ms;
+                            for a in video_codec_args(&encoder_label, preview_540p) {
+                                args.push(a.to_string());
+                            }
+                            args.push("-pix_fmt".to_string());
+                            args.push("yuv420p".to_string());
+                            args.push(clip_mp4.display().to_string());
 
-        for c in clip_mp4s {
-            let _ = std::fs::remove_file(c);
-        }
-        if video_only.exists() && video_only != part_path {
-            let _ = std::fs::remove_file(video_only);
-        }
+                            run_ffmpeg_with_progress(
+                                &ffmpeg,
+                                &args,
+                                clip.duration_ms * 1000,
+                                engine,
+                                &job_id,
+                                chapter_id,
+                                &item_key,
+                            )
+                            .await?;
+
+                            clip_mp4s.push(clip_mp4);
+                        }
+
+                        // Combine clip video(s) + segment audio (or silence if no TTS yet) into final part_path
+                        let video_only = if clip_mp4s.len() == 1 {
+                            clip_mp4s[0].clone()
+                        } else {
+                            let list_txt = parts_dir.join(format!("tmp_seg_{:04}_clips.txt", seg.idx + 1));
+                            let list_body = clip_mp4s
+                                .iter()
+                                .map(|p| format!("file '{}'", p.display().to_string().replace('\'', "'\\''")))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            std::fs::write(&list_txt, list_body)?;
+                            let merged = parts_dir.join(format!("tmp_seg_{:04}_v.mp4", seg.idx + 1));
+                            let args = vec![
+                                "-f".into(),
+                                "concat".into(),
+                                "-safe".into(),
+                                "0".into(),
+                                "-i".into(),
+                                list_txt.display().to_string(),
+                                "-c".into(),
+                                "copy".into(),
+                                merged.display().to_string(),
+                            ];
+                            run_ffmpeg_with_progress(&ffmpeg, &args, seg_total_ms * 1000, engine, &job_id, chapter_id, &item_key).await?;
+                            let _ = std::fs::remove_file(&list_txt);
+                            merged
+                        };
+
+                        let tmp_part = part_path.with_extension("tmp.mp4");
+                        let seg_secs = format!("{:.3}", seg_total_ms as f64 / 1000.0);
+                        let mux_args: Vec<String> = match &seg.audio_abs_path {
+                            Some(audio_p) if Path::new(audio_p).exists() => vec![
+                                "-i".into(),
+                                video_only.display().to_string(),
+                                "-i".into(),
+                                audio_p.clone(),
+                                "-c:v".into(),
+                                "copy".into(),
+                                "-af".into(),
+                                format!("apad=whole_dur={seg_secs}"),
+                                "-c:a".into(),
+                                "aac".into(),
+                                "-ar".into(),
+                                "48000".into(),
+                                "-ac".into(),
+                                "2".into(),
+                                "-b:a".into(),
+                                "192k".into(),
+                                "-t".into(),
+                                seg_secs,
+                                tmp_part.display().to_string(),
+                            ],
+                            _ => vec![
+                                "-i".into(),
+                                video_only.display().to_string(),
+                                "-f".into(),
+                                "lavfi".into(),
+                                "-i".into(),
+                                "anullsrc=channel_layout=stereo:sample_rate=48000".into(),
+                                "-c:v".into(),
+                                "copy".into(),
+                                "-c:a".into(),
+                                "aac".into(),
+                                "-b:a".into(),
+                                "192k".into(),
+                                "-t".into(),
+                                seg_secs,
+                                tmp_part.display().to_string(),
+                            ],
+                        };
+
+                        run_ffmpeg_with_progress(
+                            &ffmpeg,
+                            &mux_args,
+                            seg_total_ms * 1000,
+                            engine,
+                            &job_id,
+                            chapter_id,
+                            &item_key,
+                        )
+                        .await?;
+                        std::fs::rename(&tmp_part, &part_path)?;
+
+                        for c in clip_mp4s {
+                            let _ = std::fs::remove_file(c);
+                        }
+                        if video_only.exists() && video_only != part_path {
+                            let _ = std::fs::remove_file(video_only);
+                        }
+
+                        Ok(part_path.display().to_string())
+                    }
+                    .await;
+                    result.map_err(|error| JobError::Permanent(error.to_string()))
+                },
+            )
+            .await
+            .map_err(|error| anyhow!(error.to_string()))?;
 
         rendered_count += 1;
         part_files.push(part_path);
@@ -680,130 +913,22 @@ pub async fn render_chapter_video(
                         .as_deref()
                         .map(|p| !p.trim().is_empty() && Path::new(p).exists())
                         .unwrap_or(false);
-                    let has_logo = timeline
-                        .logo_path
-                        .as_deref()
-                        .map(|p| !p.trim().is_empty() && Path::new(p).exists())
-                        .unwrap_or(false);
-                    let need_burn = timeline.burn_subtitles
-                        && srt_path.exists()
-                        && std::fs::metadata(&srt_path)
-                            .map(|m| m.len() > 0)
-                            .unwrap_or(false);
-
-                    if !has_bgm && !need_burn && !has_logo {
+                    if !has_bgm {
                         std::fs::rename(&joined_mp4, &final_output)?;
                     } else {
+                        // Only the audio is mixed here. Logo and subtitles are already in the
+                        // cached parts, so the complete chapter never needs a second video encode.
                         let tmp_final = final_output.with_extension("tmp.mp4");
-                        let mut final_args = vec!["-i".to_string(), joined_mp4.display().to_string()];
-                        let mut next_input_idx = 1usize;
-
-                        let bgm_idx = if has_bgm {
-                            final_args.push("-stream_loop".into());
-                            final_args.push("-1".into());
-                            final_args.push("-i".into());
-                            final_args.push(timeline.bgm_path.clone().unwrap_or_default());
-                            let idx = next_input_idx;
-                            next_input_idx += 1;
-                            Some(idx)
-                        } else {
-                            None
-                        };
-
-                        let logo_idx = if has_logo {
-                            final_args.push("-i".into());
-                            final_args.push(timeline.logo_path.clone().unwrap_or_default());
-                            let idx = next_input_idx;
-                            Some(idx)
-                        } else {
-                            None
-                        };
-
-                        let mut filter_parts: Vec<String> = Vec::new();
-                        let mut v_label = "0:v".to_string();
-
-                        if need_burn {
-                            let escaped_srt = escape_ffmpeg_subtitle_path(&srt_path);
-                            filter_parts.push(format!(
-                                "[{v_label}]subtitles='{escaped_srt}':force_style='FontName=Arial,FontSize=22,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2'[vsub]"
-                            ));
-                            v_label = "vsub".to_string();
-                        }
-
-                        if let Some(l_idx) = logo_idx {
-                            let logo_w = (out_w / 5).max(160);
-                            let alpha = timeline.logo_opacity.clamp(0.1, 1.0);
-                            let margin = if preview_540p { 14 } else { 24 };
-                            let pos = match timeline.logo_position {
-                                LogoPosition::TopLeft => format!("{margin}:{margin}"),
-                                LogoPosition::TopRight => format!("W-w-{margin}:{margin}"),
-                                LogoPosition::BottomLeft => format!("{margin}:H-h-{margin}"),
-                                LogoPosition::BottomRight => format!("W-w-{margin}:H-h-{margin}"),
-                            };
-                            filter_parts.push(format!(
-                                "[{l_idx}:v]scale={logo_w}:-1,format=rgba,colorchannelmixer=aa={alpha:.2}[lg];[{v_label}][lg]overlay={pos}[vlogo]"
-                            ));
-                            v_label = "vlogo".to_string();
-                        }
-
-                        let a_label = if let Some(b_idx) = bgm_idx {
-                            let vol = timeline.bgm_volume.clamp(0.0, 1.0);
-                            filter_parts.push(format!(
-                                "[{b_idx}:a]volume={vol:.2}[bgm];[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-                            ));
-                            Some("aout".to_string())
-                        } else {
-                            None
-                        };
-
-                        if !filter_parts.is_empty() {
-                            final_args.push("-filter_complex".into());
-                            final_args.push(filter_parts.join(";"));
-                        }
-
-                        if v_label != "0:v" {
-                            final_args.push("-map".into());
-                            final_args.push(format!("[{v_label}]"));
-                            for a in video_codec_args(caps.has_nvenc, preview_540p) {
-                                final_args.push(a.to_string());
-                            }
-                            final_args.push("-pix_fmt".into());
-                            final_args.push("yuv420p".into());
-                        } else {
-                            final_args.push("-map".into());
-                            final_args.push("0:v".into());
-                            final_args.push("-c:v".into());
-                            final_args.push("copy".into());
-                        }
-
-                        if let Some(al) = a_label {
-                            final_args.push("-map".into());
-                            final_args.push(format!("[{al}]"));
-                            final_args.push("-c:a".into());
-                            final_args.push("aac".into());
-                            final_args.push("-b:a".into());
-                            final_args.push("192k".into());
-                        } else {
-                            final_args.push("-map".into());
-                            final_args.push("0:a".into());
-                            final_args.push("-c:a".into());
-                            final_args.push("copy".into());
-                        }
-
-                        final_args.push("-movflags".into());
-                        final_args.push("+faststart".into());
-                        final_args.push(tmp_final.display().to_string());
-
-                        run_ffmpeg_with_progress(
-                            &ffmpeg,
-                            &final_args,
-                            total_duration_ms * 1000,
-                            engine,
-                            &final_job,
-                            chapter_id,
-                            final_name,
-                        )
-                        .await?;
+                        let args = vec![
+                            "-i".into(), joined_mp4.display().to_string(),
+                            "-stream_loop".into(), "-1".into(), "-i".into(), timeline.bgm_path.clone().unwrap(),
+                            "-filter_complex".into(), format!("[1:a]volume={:.2}[bgm];[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]", timeline.bgm_volume.clamp(0.0, 1.0)),
+                            "-map".into(), "0:v".into(), "-map".into(), "[aout]".into(),
+                            "-c:v".into(), "copy".into(), "-c:a".into(), "aac".into(),
+                            "-b:a".into(), "192k".into(), "-movflags".into(), "+faststart".into(),
+                            tmp_final.display().to_string(),
+                        ];
+                        run_ffmpeg_with_progress(&ffmpeg, &args, total_duration_ms * 1000, engine, &final_job, chapter_id, final_name).await?;
                         std::fs::rename(&tmp_final, &final_output)?;
                         let _ = std::fs::remove_file(&joined_mp4);
                     }
@@ -822,7 +947,9 @@ pub async fn render_chapter_video(
         None
     } else {
         crate::thumbnails::ensure_chapter_thumbnails(pool, ws, engine, chapter_id)
-            .await.err().map(|error| format!("Video đã xuất, nhưng chưa tạo được thumbnail: {error}"))
+            .await
+            .err()
+            .map(|error| format!("Video đã xuất, nhưng chưa tạo được thumbnail: {error}"))
     };
     Ok(RenderResult {
         output_abs_path: final_output.display().to_string(),

@@ -1,8 +1,10 @@
 use crate::models::{WorkerEvent, WorkerRequest};
 use crate::process_group::{HideWindow, ProcessGroup};
 use anyhow::{Context, Result, anyhow};
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -16,6 +18,41 @@ pub struct WorkerClient {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     pub ready_info: WorkerEvent,
+}
+
+/// Reuse model weights between requests. A checked-out process belongs to the request:
+/// dropping a cancelled request kills it rather than leaving an unread response in the pool.
+#[derive(Clone, Default)]
+pub struct WorkerPool {
+    slots: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<WorkerClient>>>>>>,
+}
+
+impl WorkerPool {
+    pub async fn call(
+        &self,
+        program: &Path,
+        args: &[&str],
+        req: WorkerRequest,
+    ) -> Result<WorkerEvent> {
+        let key = format!("{}|{:?}", program.display(), args);
+        let slot = self.slots.lock().unwrap().entry(key).or_default().clone();
+        let mut idle = slot.lock().await;
+        let mut client = match idle.take() {
+            Some(mut client) => {
+                if client.child.try_wait()?.is_none() {
+                    client
+                } else {
+                    WorkerClient::spawn(program, args).await?
+                }
+            }
+            None => WorkerClient::spawn(program, args).await?,
+        };
+        let result = client.call(req).await;
+        if result.is_ok() {
+            *idle = Some(client);
+        }
+        result
+    }
 }
 
 impl WorkerClient {
@@ -124,7 +161,15 @@ impl WorkerClient {
             let evt = self.read_event().await?;
             match evt {
                 WorkerEvent::Progress { .. } | WorkerEvent::Ready { .. } => continue,
-                WorkerEvent::Result { .. } | WorkerEvent::Error { .. } => return Ok(evt),
+                WorkerEvent::Result { ref id, .. } if id == &req.id => return Ok(evt),
+                WorkerEvent::Error { ref id, .. } if id.as_deref() == Some(req.id.as_str()) => {
+                    return Ok(evt);
+                }
+                _ => {
+                    return Err(anyhow!(
+                        "Worker trả kết quả không đúng mã yêu cầu; tiến trình sẽ được khởi động lại."
+                    ));
+                }
             }
         }
     }

@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import redirect_stdout
+import hashlib
 import importlib.metadata
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -51,8 +53,22 @@ def list_local_tts_voices(engine: str) -> dict[str, Any]:
 
 
 def _clean_text_for_tts(text: str) -> str:
-    """Strips markdown formatting characters that sound unnatural when read aloud."""
+    """Normalizes punctuation and strips markdown characters that cause TTS glitches."""
     cleaned = text.replace("**", "").replace("__", "").replace("`", "").replace("#", "")
+    cleaned = (
+        cleaned.replace("“", '"')
+        .replace("”", '"')
+        .replace("‘", "'")
+        .replace("’", "'")
+        .replace("—", ", ")
+        .replace("–", ", ")
+        .replace("…", ", ")
+    )
+    cleaned = re.sub(r"\.{2,}", ", ", cleaned)
+    cleaned = re.sub(r"!{2,}", "!", cleaned)
+    cleaned = re.sub(r"\?{2,}", "?", cleaned)
+    cleaned = re.sub(r"[\[\](){}]", " ", cleaned)
+    cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
     return " ".join(cleaned.split()).strip()
 
 
@@ -135,6 +151,80 @@ def _try_edge_tts(text: str, out_path: Path, voice: str, speed: float, pitch: fl
         raise RuntimeError(f"Edge TTS ({voice_id}) thất bại: {exc}") from exc
 
 
+_VIENEU_ATTEMPT_TEMPS = (0.55, 0.45, 0.35)
+_VIENEU_TOP_K = 15
+_VIENEU_TOP_P = 0.88
+_VIENEU_REP_PENALTY = 1.15
+
+
+def _seed_numpy(voice: str | None, text: str, attempt: int) -> None:
+    try:
+        import numpy as np
+    except ImportError:
+        return
+    digest = hashlib.blake2b(
+        f"{voice or ''}|{text}|{attempt}".encode("utf-8"), digest_size=4
+    ).digest()
+    np.random.seed(int.from_bytes(digest, "little"))
+
+
+def _audio_quality_issue(audio: Any, sample_rate: int, text: str) -> str | None:
+    """Detects silent, NaN/Inf, clipped, crackly, truncated, or babbling waveforms."""
+    if audio is None:
+        return "audio rỗng"
+    try:
+        if len(audio) == 0:
+            return None
+    except TypeError:
+        pass
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return None
+    if not np.all(np.isfinite(arr)):
+        return "audio chứa giá trị NaN/Inf"
+    peak = float(np.max(np.abs(arr)))
+    rms = float(np.sqrt(np.mean(arr * arr)))
+    if peak < 0.015 or rms < 0.003:
+        return "audio quá nhỏ hoặc câm"
+    sr = max(int(sample_rate or 48_000), 1)
+    duration_s = float(arr.size) / float(sr)
+    clip_ratio = float(np.mean(np.abs(arr) >= 0.995))
+    if clip_ratio > 0.02:
+        return "audio bị méo đỉnh (clipping)"
+    jumps = int(np.sum(np.abs(np.diff(arr)) > 0.65)) if arr.size > 1 else 0
+    if jumps > max(12, int(duration_s * 6)):
+        return "audio bị rè/nhiễu xung"
+    words = len(text.split())
+    if words >= 6 and duration_s < max(0.6, words * 0.12):
+        return "audio bị cụt bất thường"
+    if words >= 4 and duration_s > max(6.0, words * 1.15):
+        return "audio bị kéo dài/lặp bất thường"
+    return None
+
+
+def _safe_peak_normalize(audio: Any) -> Any:
+    try:
+        if len(audio) == 0:
+            return audio
+    except TypeError:
+        pass
+    try:
+        import numpy as np
+    except ImportError:
+        return audio
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.size == 0 or not np.all(np.isfinite(arr)):
+        return audio
+    peak = float(np.max(np.abs(arr)))
+    if peak > 0.95:
+        return arr * (0.95 / peak)
+    return audio
+
+
 def _try_vieneu_tts(text: str, out_path: Path, voice: str | None = None) -> int:
     """Synthesizes offline Vietnamese speech via `pnnbao97/VieNeu-TTS` (`pip install vieneu`)."""
     global _VIENEU_INSTANCE
@@ -152,8 +242,44 @@ def _try_vieneu_tts(text: str, out_path: Path, voice: str | None = None) -> int:
                 available = {voice_id for _, voice_id in _VIENEU_INSTANCE.list_preset_voices()}
                 if voice not in available:
                     raise ValueError(f"Giọng VieNeu không có trong bản SDK này: {voice}")
-            audio = _VIENEU_INSTANCE.infer(text=text, **({"voice": voice} if voice else {}))
-            _VIENEU_INSTANCE.save(audio, str(tmp))
+
+            sample_rate = int(getattr(_VIENEU_INSTANCE, "sample_rate", 48_000) or 48_000)
+            chosen_audio: Any = None
+            fallback_audio: Any = None
+            last_issue: str | None = None
+
+            for attempt, temp in enumerate(_VIENEU_ATTEMPT_TEMPS):
+                _seed_numpy(voice, text, attempt)
+                kwargs: dict[str, Any] = {
+                    "text": text,
+                    "temperature": temp,
+                    "top_k": _VIENEU_TOP_K,
+                    "top_p": _VIENEU_TOP_P,
+                    "repetition_penalty": _VIENEU_REP_PENALTY,
+                }
+                if voice:
+                    kwargs["voice"] = voice
+                candidate = _VIENEU_INSTANCE.infer(**kwargs)
+                issue = _audio_quality_issue(candidate, sample_rate, text)
+                if issue is None:
+                    chosen_audio = _safe_peak_normalize(candidate)
+                    break
+                last_issue = issue
+                print(
+                    f"[VieNeu] Lần thử {attempt + 1}/{len(_VIENEU_ATTEMPT_TEMPS)} có vấn đề ({issue}), đang tạo lại...",
+                    file=sys.stderr,
+                )
+                if issue not in ("audio rỗng", "audio chứa giá trị NaN/Inf", "audio quá nhỏ hoặc câm") and fallback_audio is None:
+                    fallback_audio = _safe_peak_normalize(candidate)
+
+            if chosen_audio is None:
+                if fallback_audio is None:
+                    raise RuntimeError(
+                        f"VieNeu tạo audio lỗi sau {len(_VIENEU_ATTEMPT_TEMPS)} lần thử: {last_issue or 'không rõ lỗi'}"
+                    )
+                chosen_audio = fallback_audio
+
+            _VIENEU_INSTANCE.save(chosen_audio, str(tmp))
         if tmp.exists() and tmp.stat().st_size > 44:
             tmp.replace(out_path)
             return _wav_duration_ms(out_path)
