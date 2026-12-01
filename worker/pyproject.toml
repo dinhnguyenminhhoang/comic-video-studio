@@ -7,6 +7,8 @@ name = "comic-worker"
 version = "1.0.0"
 description = "Local Python image processing worker (JSON Lines over stdin/stdout) for Comic Video Studio"
 requires-python = ">=3.11,<3.13"
+license = "MIT"
+authors = [{ name = "minhhoang" }]
 dependencies = [
     "pillow>=11.0.0",
     "numpy>=1.26.0,<2.3",

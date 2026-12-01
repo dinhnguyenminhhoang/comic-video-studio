@@ -11,6 +11,7 @@ version = "1.0.0"
 edition = "2024"
 authors = ["minhhoang"]
 license = "MIT"
+repository = "https://github.com/dinhnguyenminhhoang/comic-video-studio-"
 
 [workspace.dependencies]
 anyhow = "1"

@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Core pipeline of Comic Video Studio: database, jobs, AI, TTS, render and automation"
 
 [dependencies]
 anyhow.workspace = true

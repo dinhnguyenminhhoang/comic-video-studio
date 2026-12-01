@@ -3,6 +3,8 @@ name = "comic-video-studio"
 version.workspace = true
 description = "Comic to YouTube Video Studio (Tauri 2 + Rust)"
 authors.workspace = true
+license.workspace = true
+repository.workspace = true
 edition.workspace = true
 
 [lib]

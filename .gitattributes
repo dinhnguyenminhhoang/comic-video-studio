@@ -1,0 +1,7 @@
+# LF everywhere: sqlx checksums migration files byte for byte, and prompts are embedded as-is.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.ico binary
+*.icns binary

@@ -2,6 +2,14 @@
   "name": "comic-video-studio",
   "private": true,
   "version": "1.0.0",
+  "description": "Desktop app that turns comic chapters into Vietnamese videos",
+  "license": "MIT",
+  "author": "minhhoang",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dinhnguyenminhhoang/comic-video-studio-.git"
+  },
+  "packageManager": "pnpm@11.21.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

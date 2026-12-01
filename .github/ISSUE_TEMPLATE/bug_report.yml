@@ -1,0 +1,40 @@
+name: Báo lỗi
+description: Ứng dụng chạy sai hoặc bị lỗi
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Xóa API key, token và đường dẫn cá nhân khỏi log và ảnh chụp trước khi gửi. Lỗ hổng bảo mật xin báo theo SECURITY.md.
+  - type: textarea
+    id: what
+    attributes:
+      label: Lỗi gì xảy ra
+      description: Mô tả điều bạn thấy và điều bạn mong đợi.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Các bước tái hiện
+      placeholder: |
+        1. Mở màn ...
+        2. Bấm ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Phiên bản ứng dụng
+      placeholder: 1.0.0 hoặc mã commit
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Môi trường
+      placeholder: Windows 11, GPU, provider AI, engine giọng đọc
+  - type: textarea
+    id: logs
+    attributes:
+      label: Thông báo lỗi hoặc log
+      render: text

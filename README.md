@@ -1,5 +1,9 @@
 # Comic Video Studio
 
+[![CI](https://github.com/dinhnguyenminhhoang/comic-video-studio-/actions/workflows/ci.yml/badge.svg)](https://github.com/dinhnguyenminhhoang/comic-video-studio-/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/dinhnguyenminhhoang/comic-video-studio-)](https://github.com/dinhnguyenminhhoang/comic-video-studio-/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Ứng dụng desktop cho Windows biến chương truyện tranh thành video tiếng Việt: tách khung, đọc và dịch thoại bằng AI, viết lời kể hoặc lồng tiếng, tạo giọng đọc và render MP4 (540p hoặc 1080p).
 
 Công nghệ: Tauri 2, Rust, React + TypeScript, Python worker, SQLite, FFmpeg.
@@ -33,7 +37,13 @@ Công nghệ: Tauri 2, Rust, React + TypeScript, Python worker, SQLite, FFmpeg.
 
 ## Cài đặt
 
+Bộ cài Windows có ở [Releases](https://github.com/dinhnguyenminhhoang/comic-video-studio-/releases/latest). Bộ cài không kèm Python worker và FFmpeg; xem hướng dẫn trong ghi chú phát hành.
+
+Chạy từ mã nguồn:
+
 ```powershell
+git clone https://github.com/dinhnguyenminhhoang/comic-video-studio-.git
+cd comic-video-studio-
 pnpm install
 uv sync --project worker --extra dev --python 3.11
 
@@ -150,9 +160,19 @@ cargo run -p pipeline-cli -- --help
 - Bộ nhớ tự động cần số chương dạng số (ví dụ `12`, `12.5`); chương đặc biệt có tên không được dùng làm ngữ cảnh chương khác. AI dùng model Dịch; kết quả cần được kiểm tra khi thiếu dữ liệu hoặc có suy luận sai.
 - Xóa chữ thủ công phải làm từng trang.
 
-## Bản quyền
+## Bản quyền nội dung
 
 Chỉ sử dụng nội dung bạn có quyền khai thác. Truyện và video đăng lại có thể bị khiếu nại bản quyền.
+
+## Đóng góp
+
+Xem [hướng dẫn đóng góp](CONTRIBUTING.md), [quy tắc ứng xử](CODE_OF_CONDUCT.md) và [chính sách bảo mật](SECURITY.md). Thay đổi giữa các phiên bản ghi ở [CHANGELOG](CHANGELOG.md).
+
+## Giấy phép
+
+Mã nguồn phát hành theo [giấy phép MIT](LICENSE).
+
+Giấy phép này không bao gồm thành phần bên thứ ba. Thư viện, FFmpeg, model (LaMa, VieNeu-TTS…) và dịch vụ AI/TTS giữ giấy phép và điều khoản riêng; ví dụ `edge-tts` dùng LGPL-3.0 và một số công cụ trong [third_party](third_party/README.md) dùng GPL-3.0. Hãy kiểm tra trước khi phân phối lại.
 
 ## Tài liệu
 

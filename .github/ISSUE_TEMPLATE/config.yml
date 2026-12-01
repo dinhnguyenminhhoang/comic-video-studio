@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Báo lỗ hổng bảo mật (riêng tư)
+    url: https://github.com/dinhnguyenminhhoang/comic-video-studio-/security/advisories/new
+    about: Không mở issue công khai cho lỗ hổng bảo mật.
