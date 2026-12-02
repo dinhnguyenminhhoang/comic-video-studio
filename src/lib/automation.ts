@@ -10,7 +10,7 @@ const STEP_LABELS: Record<string, string> = {
   script: "Tạo kịch bản",
   tts: "Tạo giọng đọc",
   timeline: "Dựng timeline",
-  render: "Render 1080p",
+  render: "Render video",
   upload: "Đẩy Google Drive",
 };
 
@@ -20,7 +20,7 @@ export function autoStepLabel(step: string): string {
 
 export function defaultAutomationSettings(): AutomationSettings {
   return {
-    split_panels: true, clean_text: true, local_ocr: true, target_minutes: 5, motion: "static",
+    split_panels: true, clean_text: true, local_ocr: true, target_minutes: 5, resolution: "uhd4k", motion: "static",
     burn_subtitles: true, bgm_path: null, bgm_volume: 0.12, logo_path: null,
     logo_position: "top_right", logo_opacity: 0.85, upload_drive: true,
   };

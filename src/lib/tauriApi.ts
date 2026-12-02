@@ -36,11 +36,14 @@ export interface LanguageStyle {
   phrases: Array<{ phrase: string; meaning: string }>;
   avoid: string;
 }
+export type VideoResolution = "uhd4k" | "qhd2k" | "fhd1080p";
+
 export interface AutomationSettings {
   split_panels: boolean;
   clean_text: boolean;
   local_ocr: boolean;
   target_minutes: number;
+  resolution?: VideoResolution;
   motion: MotionPreset;
   burn_subtitles: boolean;
   bgm_path: string | null;
@@ -348,7 +351,7 @@ export interface CharacterRecord {
   created_at: string;
 }
 
-export interface MemoryCharacter { name: string; aliases: string[]; faction: string; status: string; personality: string; speech_style: string }
+export interface MemoryCharacter { name: string; aliases: string[]; faction: string; status: string; personality: string; speech_style: string; appearance?: string }
 export interface MemoryRelationship { from: string; to: string; relation: string; self_pronoun: string; other_pronoun: string }
 export interface MemoryTerm { term: string; translation: string; kind: string }
 export interface MemoryDocument {
@@ -755,6 +758,7 @@ export const tauriApi = {
   saveStoryMemory: (chapterId: string, document: MemoryDocument, expectedRevision: number) => invoke<ChapterMemory>("save_story_memory", { chapterId, document, expectedRevision }),
   deleteStoryMemory: (chapterId: string, expectedRevision: number) => invoke<void>("delete_story_memory", { chapterId, expectedRevision }),
   mergeStoryCharacters: (seriesId: string, sourceId: string, targetId: string, expectedRevision: number) => invoke<CharacterRecord>("merge_story_characters", { seriesId, sourceId, targetId, expectedRevision }),
+  approveStaleStoryMemories: (seriesId: string, expectedRevision: number) => invoke<number>("approve_stale_story_memories", { seriesId, expectedRevision }),
   upsertCharacter: (params: {
     id?: string | null;
     seriesId: string;

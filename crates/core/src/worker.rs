@@ -25,6 +25,7 @@ pub struct WorkerClient {
 #[derive(Clone, Default)]
 pub struct WorkerPool {
     slots: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<WorkerClient>>>>>>,
+    rr: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl WorkerPool {
@@ -34,7 +35,25 @@ impl WorkerPool {
         args: &[&str],
         req: WorkerRequest,
     ) -> Result<WorkerEvent> {
-        let key = format!("{}|{:?}", program.display(), args);
+        self.call_pooled(program, args, "default", 1, req).await
+    }
+
+    /// Dispatches `req` across up to `max_slots` warm worker processes sharing `pool_key`.
+    pub async fn call_pooled(
+        &self,
+        program: &Path,
+        args: &[&str],
+        pool_key: &str,
+        max_slots: usize,
+        req: WorkerRequest,
+    ) -> Result<WorkerEvent> {
+        let slots = max_slots.max(1);
+        let slot_idx = if slots == 1 {
+            0
+        } else {
+            self.rr.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % slots
+        };
+        let key = format!("{}|{:?}|{pool_key}|{slot_idx}", program.display(), args);
         let slot = self.slots.lock().unwrap().entry(key).or_default().clone();
         let mut idle = slot.lock().await;
         let mut client = match idle.take() {

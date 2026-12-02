@@ -25,7 +25,21 @@ import {
   type MotionPreset,
   type RenderResult,
   type TimelineDocument,
+  type VideoResolution,
 } from "../lib/tauriApi";
+
+const RESOLUTION_PRESETS: Array<{ value: VideoResolution; label: string; shortLabel: string; width: number; height: number }> = [
+  { value: "uhd4k", label: "4K UHD (3840×2160)", shortLabel: "4K", width: 3840, height: 2160 },
+  { value: "qhd2k", label: "2K QHD (2560×1440)", shortLabel: "2K", width: 2560, height: 1440 },
+  { value: "fhd1080p", label: "Full HD (1920×1080)", shortLabel: "1080p", width: 1920, height: 1080 },
+];
+
+function resolutionPresetFor(width?: number, height?: number) {
+  return (
+    RESOLUTION_PRESETS.find((r) => r.width === width && r.height === height) ??
+    RESOLUTION_PRESETS[0]
+  );
+}
 import { defaultVideoCard } from "../lib/projectSettings";
 import { useAppStore } from "../store/useAppStore";
 import { CoverageNotice } from "./CoverageNotice";
@@ -190,13 +204,15 @@ function ChapterTimelineView() {
     }
   };
 
+  const activeResolution = resolutionPresetFor(timeline?.width, timeline?.height);
+
   const handleRender = async (preview540p: boolean) => {
     if (!isTauriRuntime() || !selectedChapterId) return;
     setBusy(true);
     setNotice(
       preview540p
         ? "Đang render bản xem trước 540p..."
-        : "Đang render bản cuối 1080p MP4..."
+        : `Đang render bản cuối ${activeResolution.shortLabel} (${activeResolution.width}×${activeResolution.height}) MP4...`
     );
     try {
       if (timeline) {
@@ -315,6 +331,25 @@ function ChapterTimelineView() {
             {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Clapperboard className="h-3.5 w-3.5" />}
             Xem trước 540p
           </button>
+          <select
+            aria-label="Độ phân giải render"
+            disabled={busy || !timeline}
+            value={activeResolution.value}
+            onChange={(e) => {
+              if (!timeline) return;
+              const preset = RESOLUTION_PRESETS.find((r) => r.value === e.target.value);
+              if (preset) {
+                setTimeline({ ...timeline, width: preset.width, height: preset.height });
+              }
+            }}
+            className="rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 disabled:opacity-40"
+          >
+            {RESOLUTION_PRESETS.map((r) => (
+              <option key={r.value} value={r.value}>
+                {r.label}
+              </option>
+            ))}
+          </select>
           <button
             type="button"
             onClick={() => handleRender(false)}
@@ -322,7 +357,7 @@ function ChapterTimelineView() {
             className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
           >
             <Film className="h-3.5 w-3.5" />
-            Render 1080p
+            Render {activeResolution.shortLabel}
           </button>
           <button
             type="button"

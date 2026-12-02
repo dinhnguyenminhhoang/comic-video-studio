@@ -503,6 +503,26 @@ pub enum Region {
     Mekong,
 }
 
+/// Target output video resolution preset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoResolution {
+    #[default]
+    Uhd4k,
+    Qhd2k,
+    Fhd1080p,
+}
+
+impl VideoResolution {
+    pub fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Uhd4k => (3840, 2160),
+            Self::Qhd2k => (2560, 1440),
+            Self::Fhd1080p => (1920, 1080),
+        }
+    }
+}
+
 /// Saved choices that take a chapter from imported pages to a finished video in one go.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -514,6 +534,7 @@ pub struct AutomationSettings {
     pub local_ocr: bool,
     /// Narration length target.
     pub target_minutes: f32,
+    pub resolution: VideoResolution,
     pub motion: MotionPreset,
     pub burn_subtitles: bool,
     pub bgm_path: Option<String>,
@@ -521,7 +542,7 @@ pub struct AutomationSettings {
     pub logo_path: Option<String>,
     pub logo_position: LogoPosition,
     pub logo_opacity: f32,
-    /// Upload the 1080p video when Google Drive auto upload is also enabled in Settings.
+    /// Upload the final video when Google Drive auto upload is also enabled in Settings.
     pub upload_drive: bool,
 }
 
@@ -532,6 +553,7 @@ impl Default for AutomationSettings {
             clean_text: true,
             local_ocr: true,
             target_minutes: 5.0,
+            resolution: VideoResolution::Uhd4k,
             motion: MotionPreset::Static,
             burn_subtitles: true,
             bgm_path: None,

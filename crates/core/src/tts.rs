@@ -17,6 +17,7 @@ use crate::worker::WorkerClient;
 use crate::workspace::{Workspace, sha256_hex, write_atomic};
 use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
+use futures_util::stream::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -434,10 +435,25 @@ async fn synthesize_gemini_tts(
     }
 }
 
+pub(crate) fn tts_resource_kind(cfg: &TtsConfig) -> ResourceKind {
+    if cfg.backend == TtsBackend::Local && is_vieneu_voice(&cfg.voice) {
+        ResourceKind::Gpu
+    } else {
+        ResourceKind::Api
+    }
+}
+
 async fn synthesize_local_worker(engine: &JobEngine, text: &str, cfg: &TtsConfig, out_path: &Path) -> Result<()> {
     let python = resolve_worker_python()?;
+    let is_vieneu = is_vieneu_voice(&cfg.voice);
+    let (pool_key, max_slots) = if is_vieneu {
+        ("vieneu", 1)
+    } else {
+        ("edge_tts", 4)
+    };
+    let skip_wav_convert = !is_vieneu && resolve_ffmpeg_binaries().0.is_some();
     let evt = engine.speech_workers
-        .call(&python, &["-m", "comic_worker"], WorkerRequest {
+        .call_pooled(&python, &["-m", "comic_worker"], pool_key, max_slots, WorkerRequest {
             id: uuid::Uuid::new_v4().to_string(),
             method: "tts_synthesize".into(),
             params: json!({
@@ -447,6 +463,7 @@ async fn synthesize_local_worker(engine: &JobEngine, text: &str, cfg: &TtsConfig
                 "speed": cfg.speed,
                 "pitch": cfg.pitch,
                 "volume": cfg.volume,
+                "skip_wav_convert": skip_wav_convert,
                 "engine_policy": "strict-v1",
             }),
         })
@@ -488,11 +505,36 @@ async fn synthesize_local_with_retry(engine: &JobEngine, text: &str, cfg: &TtsCo
     }
 }
 
-/// Builds the FFmpeg audio filter graph:
-/// 48 kHz cleanup + optional single-pass pitch/speed adjustment -> loudnorm (-16 LUFS) -> volume/limiter.
-pub(crate) fn build_ffmpeg_audio_filter(cfg: &TtsConfig) -> String {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoudnormStats {
+    pub input_i: String,
+    pub input_tp: String,
+    pub input_lra: String,
+    pub input_thresh: String,
+    pub offset: String,
+}
+
+fn parse_loudnorm_stats(stderr: &str) -> Option<LoudnormStats> {
+    let end = stderr.rfind('}')?;
+    let start = stderr[..end].rfind('{')?;
+    let val: serde_json::Value = serde_json::from_str(&stderr[start..=end]).ok()?;
+    let finite_str = |key: &str| -> Option<String> {
+        let raw = val.get(key)?.as_str()?.trim().to_string();
+        let parsed = raw.parse::<f64>().ok()?;
+        parsed.is_finite().then_some(raw)
+    };
+    Some(LoudnormStats {
+        input_i: finite_str("input_i")?,
+        input_tp: finite_str("input_tp")?,
+        input_lra: finite_str("input_lra")?,
+        input_thresh: finite_str("input_thresh")?,
+        offset: finite_str("target_offset")?,
+    })
+}
+
+fn build_ffmpeg_audio_pre_filter(cfg: &TtsConfig) -> String {
     let local_vieneu = cfg.backend == TtsBackend::Local && is_vieneu_voice(&cfg.voice);
-    let mut filter = "aresample=48000,highpass=f=60,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-50dB,areverse,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-50dB,areverse".to_string();
+    let mut filter = "aresample=48000,highpass=f=60,silenceremove=start_periods=1:start_silence=0.06:start_threshold=-45dB:detection=peak,areverse,silenceremove=start_periods=1:start_silence=0.06:start_threshold=-45dB:detection=peak,areverse,afade=t=in:st=0:d=0.015".to_string();
 
     if cfg.backend != TtsBackend::Local || local_vieneu {
         let has_pitch = cfg.pitch.abs() > 1e-4;
@@ -517,8 +559,28 @@ pub(crate) fn build_ffmpeg_audio_filter(cfg: &TtsConfig) -> String {
         }
     }
 
+    // Broadcast vocal warmth & clarity + soft-knee dynamics before loudness normalization.
+    filter.push_str(",equalizer=f=220:t=q:w=1.2:g=1.2,equalizer=f=3200:t=q:w=1.4:g=1.5,acompressor=threshold=-20dB:ratio=2.2:attack=15:release=120:makeup=1.5");
+    filter
+}
+
+/// Builds the FFmpeg audio filter graph:
+/// 48 kHz cleanup + optional single-pass pitch/speed adjustment -> studio EQ/comp -> 2-pass linear or 1-pass loudnorm (-16 LUFS) -> volume/limiter.
+pub(crate) fn build_ffmpeg_audio_filter_with_loudnorm(
+    cfg: &TtsConfig,
+    measured: Option<&LoudnormStats>,
+) -> String {
+    let mut filter = build_ffmpeg_audio_pre_filter(cfg);
+
     // Normalize loudness AFTER pitch/tempo warping so peaks and perceived loudness stay uniform.
-    filter.push_str(",loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000");
+    if let Some(m) = measured {
+        filter.push_str(&format!(
+            ",loudnorm=I=-16:TP=-1.5:LRA=9:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true,aresample=48000",
+            m.input_i, m.input_tp, m.input_lra, m.input_thresh, m.offset
+        ));
+    } else {
+        filter.push_str(",loudnorm=I=-16:TP=-1.5:LRA=9,aresample=48000");
+    }
 
     if (cfg.volume - 1.0).abs() > 0.001 {
         filter.push_str(&format!(",volume={}", cfg.volume));
@@ -529,7 +591,12 @@ pub(crate) fn build_ffmpeg_audio_filter(cfg: &TtsConfig) -> String {
     filter
 }
 
-/// Post-processes raw WAV with FFmpeg: 48 kHz mono, silence trim, loudnorm (-16 LUFS).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn build_ffmpeg_audio_filter(cfg: &TtsConfig) -> String {
+    build_ffmpeg_audio_filter_with_loudnorm(cfg, None)
+}
+
+/// Post-processes raw audio with FFmpeg: 48 kHz mono, silence trim, studio EQ/dynamics, 2-pass linear loudnorm (-16 LUFS).
 /// If FFmpeg is not yet installed on the machine, copies the raw WAV cleanly as-is.
 async fn postprocess_wav_with_ffmpeg(
     raw_wav: &Path,
@@ -558,7 +625,37 @@ async fn postprocess_wav_with_ffmpeg(
         std::fs::create_dir_all(parent)?;
     }
 
-    let filter = build_ffmpeg_audio_filter(cfg);
+    // Pass 1: measure true integrated loudness for distortion-free linear normalization.
+    let measure_filter = format!(
+        "{},loudnorm=I=-16:TP=-1.5:LRA=9:print_format=json",
+        build_ffmpeg_audio_pre_filter(cfg)
+    );
+    let mut measure_cmd = Command::new(&ffmpeg);
+    measure_cmd.hide_window();
+    measure_cmd
+        .args(["-y", "-hide_banner", "-nostats", "-i"])
+        .arg(raw_wav)
+        .args(["-af", &measure_filter, "-f", "null", "-"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let measured = match measure_cmd.spawn() {
+        Ok(child) => {
+            let _pg = ProcessGroup::new().ok().inspect(|pg| {
+                if let Some(pid) = child.id() {
+                    let _ = pg.assign_pid(pid);
+                }
+            });
+            child
+                .wait_with_output()
+                .await
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| parse_loudnorm_stats(&String::from_utf8_lossy(&o.stderr)))
+        }
+        Err(_) => None,
+    };
+
+    let filter = build_ffmpeg_audio_filter_with_loudnorm(cfg, measured.as_ref());
     let mut cmd = Command::new(&ffmpeg);
     cmd.hide_window();
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
@@ -601,8 +698,15 @@ async fn postprocess_wav_with_ffmpeg(
     Ok(())
 }
 
-/// Probes exact audio duration in milliseconds via `ffprobe`, falling back to WAV header parsing.
+/// Probes exact audio duration in milliseconds via pure-Rust WAV header parsing first,
+/// falling back to `ffprobe` for non-WAV formats.
 pub async fn probe_audio_duration_ms(audio_path: &Path) -> Result<u64> {
+    if let Ok(bytes) = std::fs::read(audio_path) {
+        if let Some(ms) = parse_wav_duration_ms(&bytes) {
+            return Ok(ms);
+        }
+    }
+
     let (_, ffprobe_opt) = resolve_ffmpeg_binaries();
     if let Some(ffprobe) = ffprobe_opt {
         if let Ok(output) = Command::new(&ffprobe)
@@ -630,13 +734,10 @@ pub async fn probe_audio_duration_ms(audio_path: &Path) -> Result<u64> {
         }
     }
 
-    let bytes = std::fs::read(audio_path)?;
-    parse_wav_duration_ms(&bytes).ok_or_else(|| {
-        anyhow!(
-            "Could not determine WAV duration for {}",
-            audio_path.display()
-        )
-    })
+    Err(anyhow!(
+        "Could not determine audio duration for {}",
+        audio_path.display()
+    ))
 }
 
 /// Synthesizes audio for a single script segment with hash-based caching + loudnorm post-processing.
@@ -868,7 +969,8 @@ pub async fn synthesize_segment_tts(
     } = resolve_tts_connection(&settings, cfg.backend)?;
     let key = sha256_hex(
         json!({
-            "tts": tts_cache_key(&spoken_text, &cfg), "audio_mode": mode, "speaker": seg.speaker_id,
+            "tts": tts_cache_key(&spoken_text, &cfg), "mastering": "studio_v2",
+            "audio_mode": mode, "speaker": seg.speaker_id,
             "emotion": seg.emotion, "pronunciations": series.project_settings.pronunciations,
             "provider_connection": connection_json,
             "gemini_direct": gemini_direct,
@@ -886,10 +988,7 @@ pub async fn synthesize_segment_tts(
         &key[..12]
     ));
 
-    let resource = match cfg.backend {
-        TtsBackend::Local => ResourceKind::Gpu,
-        TtsBackend::OpenAi | TtsBackend::Gemini | TtsBackend::Custom => ResourceKind::Api,
-    };
+    let resource = tts_resource_kind(&cfg);
 
     let job_id = engine
         .enqueue_job(chapter_id, PipelineStep::Tts, &seg.id, &key)
@@ -1023,6 +1122,7 @@ pub async fn synthesize_card_tts(
     let key = sha256_hex(
         json!({
             "tts": tts_cache_key(&spoken_text, &cfg),
+            "mastering": "studio_v2",
             "card": true,
             "speaker": Option::<String>::None,
             "emotion": "neutral",
@@ -1039,10 +1139,7 @@ pub async fn synthesize_card_tts(
         .join("audio")
         .join(format!("card_{card_key}_{}.wav", &key[..12]));
 
-    let resource = match cfg.backend {
-        TtsBackend::Local => ResourceKind::Gpu,
-        TtsBackend::OpenAi | TtsBackend::Gemini | TtsBackend::Custom => ResourceKind::Api,
-    };
+    let resource = tts_resource_kind(&cfg);
     let item_key = format!("card_{card_key}");
     let job_id = engine
         .enqueue_job(chapter_id, PipelineStep::Tts, &item_key, &key)
@@ -1115,23 +1212,65 @@ pub async fn synthesize_chapter_tts(
     let mut failed = Vec::new();
     let mut last_error = String::new();
     let mut in_a_row = 0;
-    for (position, seg) in segments.into_iter().enumerate() {
-        match synthesize_segment_tts(pool, ws, engine, chapter_id, &seg.id, cfg).await {
-            Ok(updated) => {
-                in_a_row = 0;
-                out.push(updated);
+
+    if cfg.backend == TtsBackend::Local {
+        for (position, seg) in segments.into_iter().enumerate() {
+            match synthesize_segment_tts(pool, ws, engine, chapter_id, &seg.id, cfg).await {
+                Ok(updated) => {
+                    in_a_row = 0;
+                    out.push(updated);
+                }
+                Err(error) => {
+                    failed.push((position + 1).to_string());
+                    last_error = error.to_string();
+                    in_a_row += 1;
+                    // Several in a row means the engine or its setup is broken, not one request.
+                    if in_a_row >= MAX_FAILURES_IN_A_ROW {
+                        break;
+                    }
+                }
             }
-            Err(error) => {
-                failed.push((position + 1).to_string());
-                last_error = error.to_string();
-                in_a_row += 1;
-                // Several in a row means the engine or its setup is broken, not one request.
-                if in_a_row >= MAX_FAILURES_IN_A_ROW {
+        }
+    } else {
+        let mut iter = segments.into_iter().enumerate();
+        let mut running = futures_util::stream::FuturesUnordered::new();
+        let mut completed = Vec::new();
+        loop {
+            while running.len() < 4 && in_a_row < MAX_FAILURES_IN_A_ROW {
+                let Some((position, seg)) = iter.next() else {
                     break;
+                };
+                running.push(async move {
+                    let res = synthesize_segment_tts(pool, ws, engine, chapter_id, &seg.id, cfg).await;
+                    (position, res)
+                });
+            }
+            let Some((position, res)) = running.next().await else {
+                break;
+            };
+            match res {
+                Ok(updated) => {
+                    in_a_row = 0;
+                    completed.push((position, Ok(updated)));
+                }
+                Err(error) => {
+                    in_a_row += 1;
+                    completed.push((position, Err(error.to_string())));
+                }
+            }
+        }
+        completed.sort_by_key(|(pos, _)| *pos);
+        for (position, res) in completed {
+            match res {
+                Ok(updated) => out.push(updated),
+                Err(err) => {
+                    failed.push((position + 1).to_string());
+                    last_error = err;
                 }
             }
         }
     }
+
     if !failed.is_empty() {
         return Err(anyhow!(
             "Tạo được {}/{total} đoạn (phần xong đã lưu). Lỗi ở đoạn {}: {last_error}\nBấm “Tạo TTS cả chương” lần nữa để làm tiếp phần còn thiếu.",
@@ -1417,5 +1556,50 @@ mod tests {
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
             }
         }
+    }
+
+    #[test]
+    fn parse_loudnorm_stats_and_linear_filter_generation() {
+        let stderr = r#"
+[Parsed_loudnorm_4 @ 000001]
+{
+    "input_i" : "-22.50",
+    "input_tp" : "-4.10",
+    "input_lra" : "6.20",
+    "input_thresh" : "-32.80",
+    "output_i" : "-16.02",
+    "output_tp" : "-1.50",
+    "output_lra" : "5.80",
+    "output_thresh" : "-26.10",
+    "normalization_type" : "linear",
+    "target_offset" : "0.15"
+}
+"#;
+        let stats = parse_loudnorm_stats(stderr).unwrap();
+        assert_eq!(stats.input_i, "-22.50");
+        assert_eq!(stats.offset, "0.15");
+
+        let filter = build_ffmpeg_audio_filter_with_loudnorm(&TtsConfig::default(), Some(&stats));
+        assert!(filter.contains("equalizer=f=220"), "{filter}");
+        assert!(filter.contains("acompressor="), "{filter}");
+        assert!(filter.contains("measured_I=-22.50"), "{filter}");
+        assert!(filter.contains(":linear=true"), "{filter}");
+    }
+
+    #[tokio::test]
+    async fn tts_resource_kind_unblocks_edge_from_gpu_and_probes_wav_fast() {
+        let edge = TtsConfig::default();
+        assert_eq!(tts_resource_kind(&edge), ResourceKind::Api);
+        let vieneu = TtsConfig {
+            voice: "vieneu:Ngọc Huyền".into(),
+            ..edge.clone()
+        };
+        assert_eq!(tts_resource_kind(&vieneu), ResourceKind::Gpu);
+
+        let wav_path = std::env::temp_dir().join(format!("probe-fast-{}.wav", uuid::Uuid::new_v4()));
+        std::fs::write(&wav_path, wrap_pcm16_as_wav(&vec![0u8; 48_000], 48_000, 1)).unwrap();
+        let ms = probe_audio_duration_ms(&wav_path).await.unwrap();
+        assert_eq!(ms, 500);
+        let _ = std::fs::remove_file(&wav_path);
     }
 }

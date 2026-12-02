@@ -9,7 +9,25 @@ use anyhow::{Result, anyhow};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-const DEFAULT_PAUSE_MS: u64 = 300;
+/// Computes natural inter-segment pause duration based on punctuation and emotional tone.
+pub fn smart_segment_pause_ms(text: &str, emotion: &str) -> u64 {
+    let trimmed = text.trim();
+    let emo = emotion.trim().to_lowercase();
+    let high_drama = matches!(
+        emo.as_str(),
+        "hồi hộp" | "kinh ngạc" | "giận" | "buồn" | "suspense" | "tense" | "surprised" | "angry" | "sad"
+    );
+    if high_drama
+        || trimmed.ends_with('?')
+        || trimmed.ends_with('!')
+        || trimmed.ends_with('…')
+        || trimmed.ends_with("...")
+    {
+        420
+    } else {
+        240
+    }
+}
 
 fn default_clip_motion() -> MotionPreset {
     // Hold each panel cleanly on a blurred 16:9 backdrop by default (zero shake/jitter).
@@ -112,6 +130,20 @@ pub async fn build_chapter_timeline(
         return Err(anyhow!("Chương chưa có trang ảnh nào."));
     }
     let panels = story.panels;
+    let mut panel_dialogue_chars: HashMap<&str, usize> = HashMap::new();
+    for r in &story.regions {
+        let text = if !r.translation.trim().is_empty() {
+            r.translation.trim()
+        } else {
+            r.src_text.trim()
+        };
+        let chars = text.chars().count();
+        if chars == 0 {
+            continue;
+        }
+        let target = r.panel_id.as_deref().unwrap_or(r.page_id.as_str());
+        *panel_dialogue_chars.entry(target).or_insert(0) += chars;
+    }
 
     let best_image_for_page = |page: &Page| -> String {
         let paths = page_artifact_paths(ws, page);
@@ -176,7 +208,8 @@ pub async fn build_chapter_timeline(
             .as_ref()
             .map(|rel| ws.root().join(rel).display().to_string());
         let duration_ms = seg_durations[seg_pos];
-        let total_seg_ms = duration_ms + DEFAULT_PAUSE_MS;
+        let pause_ms = smart_segment_pause_ms(&seg.text, &seg.emotion);
+        let total_seg_ms = duration_ms + pause_ms;
 
         let mut clips = Vec::new();
         let unit_map: HashMap<&str, &VisualUnit> =
@@ -188,13 +221,22 @@ pub async fn build_chapter_timeline(
             .collect();
 
         if !attached.is_empty() {
-            let per_clip = (total_seg_ms / attached.len() as u64).max(500);
-            for (ci, u) in attached.iter().enumerate() {
+            let weights: Vec<f64> = attached
+                .iter()
+                .map(|u| {
+                    let chars = panel_dialogue_chars.get(u.id.as_str()).copied().unwrap_or(0);
+                    1.0 + (chars as f64 / 45.0).min(1.5)
+                })
+                .collect();
+            let total_w: f64 = weights.iter().sum::<f64>().max(1.0);
+            let mut assigned_ms = 0u64;
+            for (ci, (u, w)) in attached.iter().zip(&weights).enumerate() {
                 let clip_dur = if ci == attached.len() - 1 {
-                    total_seg_ms.saturating_sub(per_clip * ci as u64).max(500)
+                    total_seg_ms.saturating_sub(assigned_ms).max(500)
                 } else {
-                    per_clip
+                    ((total_seg_ms as f64 * (*w / total_w)).round() as u64).max(500)
                 };
+                assigned_ms += clip_dur;
                 clips.push(TimelineClip {
                     panel_id: u.id.clone(),
                     image_abs_path: u.image_abs_path.clone(),
@@ -250,7 +292,7 @@ pub async fn build_chapter_timeline(
             text: seg.text.clone(),
             audio_abs_path: audio_abs,
             duration_ms,
-            pause_ms: DEFAULT_PAUSE_MS,
+            pause_ms,
             motion: seg_motion,
             clips,
         });
@@ -258,11 +300,12 @@ pub async fn build_chapter_timeline(
         cumulative_ms += duration_ms;
     }
 
+    let (out_w, out_h) = series.project_settings.automation.resolution.dimensions();
     let doc = TimelineDocument {
         chapter_id: chapter_id.to_string(),
         fps: 30,
-        width: 1920,
-        height: 1080,
+        width: out_w,
+        height: out_h,
         bgm_path: None,
         bgm_volume: 0.12,
         burn_subtitles: true,
@@ -502,11 +545,21 @@ pub fn build_srt_content(timeline: &TimelineDocument) -> String {
     build_srt_window(&all, 0, u64::MAX)
 }
 
-/// Subtitle times relative to a clip window. Cues crossing a clip boundary are split,
-/// preserving the same chapter timing when each rendered clip is concatenated.
-pub fn build_srt_window(segments: &[TimelineSegment], window_start: u64, window_end: u64) -> String {
-    let mut out = String::new();
-    let mut cue_index = 1usize;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleCue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+/// Subtitle cue timings relative to a clip window. Cues crossing a clip boundary are clipped,
+/// preserving exact chapter timing when each rendered clip is concatenated.
+pub fn build_srt_cues_window(
+    segments: &[TimelineSegment],
+    window_start: u64,
+    window_end: u64,
+) -> Vec<SubtitleCue> {
+    let mut cues_out = Vec::new();
     let mut cursor_ms: u64 = 0;
 
     for seg in segments {
@@ -530,12 +583,11 @@ pub fn build_srt_window(segments: &[TimelineSegment], window_start: u64, window_
                 let start = local_start.max(window_start);
                 let end = local_end.max(local_start + 100).min(window_end);
                 if start < end {
-                    out.push_str(&format!(
-                        "{cue_index}\n{} --> {}\n{cue}\n\n",
-                        format_srt_timestamp(start - window_start),
-                        format_srt_timestamp(end - window_start)
-                    ));
-                    cue_index += 1;
+                    cues_out.push(SubtitleCue {
+                        start_ms: start - window_start,
+                        end_ms: end - window_start,
+                        text: cue.clone(),
+                    });
                 }
                 local_start = local_end;
             }
@@ -544,6 +596,25 @@ pub fn build_srt_window(segments: &[TimelineSegment], window_start: u64, window_
         cursor_ms += seg_speech_ms + seg.pause_ms;
     }
 
+    cues_out
+}
+
+/// Subtitle times relative to a clip window. Cues crossing a clip boundary are split,
+/// preserving the same chapter timing when each rendered clip is concatenated.
+pub fn build_srt_window(segments: &[TimelineSegment], window_start: u64, window_end: u64) -> String {
+    let mut out = String::new();
+    for (idx, cue) in build_srt_cues_window(segments, window_start, window_end)
+        .into_iter()
+        .enumerate()
+    {
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            idx + 1,
+            format_srt_timestamp(cue.start_ms),
+            format_srt_timestamp(cue.end_ms),
+            cue.text
+        ));
+    }
     out
 }
 
@@ -636,5 +707,76 @@ mod tests {
         assert!(shifted.contains("00:00:01,500 --> 00:00:03,500\nNội dung chính."));
         assert!(shifted.contains("00:00:03,500 -->"));
         assert!(shifted.contains("Cảm ơn bạn đã xem!"));
+    }
+
+    #[test]
+    fn video_resolution_dimensions_and_smart_pauses_work() {
+        assert_eq!(crate::models::VideoResolution::Uhd4k.dimensions(), (3840, 2160));
+        assert_eq!(crate::models::VideoResolution::Qhd2k.dimensions(), (2560, 1440));
+        assert_eq!(crate::models::VideoResolution::Fhd1080p.dimensions(), (1920, 1080));
+
+        assert_eq!(smart_segment_pause_ms("Chuyện gì thế?", "trung tính"), 420);
+        assert_eq!(smart_segment_pause_ms("Hắn bước vào.", "hồi hộp"), 420);
+        assert_eq!(smart_segment_pause_ms("Hắn bước vào.", "trung tính"), 240);
+    }
+
+    #[tokio::test]
+    async fn build_chapter_timeline_defaults_to_4k_and_weights_multi_panel_durations() {
+        let root = std::env::temp_dir().join(format!("tl-4k-test-{}", uuid::Uuid::new_v4()));
+        let ws = Workspace::new(&root);
+        ws.ensure_initialized().unwrap();
+        let pool = crate::db::connect_and_migrate(&ws.db_path()).await.unwrap();
+        let series = crate::db::create_series(
+            &pool,
+            "TL Test",
+            "ja",
+            crate::models::ReadingDirection::Rtl,
+            "",
+        )
+        .await
+        .unwrap();
+        let chapter = crate::db::upsert_chapter(&pool, &series.id, "1", "")
+            .await
+            .unwrap();
+
+        let page_rel = format!("series/{}/chapters/1/pages/0001.png", series.slug);
+        let page_abs = ws.root().join(&page_rel);
+        std::fs::create_dir_all(page_abs.parent().unwrap()).unwrap();
+        image::RgbImage::from_pixel(400, 600, image::Rgb([100, 100, 100]))
+            .save(&page_abs)
+            .unwrap();
+
+        sqlx::query("INSERT INTO pages (id, chapter_id, idx, file, hash, width, height) VALUES ('pg1', ?, 0, ?, 'h1', 400, 600)")
+            .bind(&chapter.id)
+            .bind(&page_rel)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO panels (id, page_id, idx, bbox_json) VALUES ('p1', 'pg1', 0, '{\"x\":0,\"y\":0,\"w\":400,\"h\":300}'), ('p2', 'pg1', 1, '{\"x\":0,\"y\":300,\"w\":400,\"h\":300}')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO text_regions (id, page_id, panel_id, polygon_json, src_text, translation, edited) VALUES ('r1', 'pg1', 'p1', '[]', 'src', 'Đây là một câu thoại rất dài để kiểm tra cách chia thời lượng theo độ nặng của khung thoại trong timeline!', 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO script_segments (id, chapter_id, idx, text, panel_ids_json, emotion, duration_ms) VALUES ('s1', ?, 0, 'Lời kể nối tiếp.', '[\"p1\",\"p2\"]', 'hồi hộp', 4000)")
+            .bind(&chapter.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let doc = build_chapter_timeline(&pool, &ws, &chapter.id).await.unwrap();
+        assert_eq!((doc.width, doc.height), (3840, 2160));
+        assert_eq!(doc.segments[0].pause_ms, 420);
+        assert_eq!(doc.segments[0].clips.len(), 2);
+        assert!(
+            doc.segments[0].clips[0].duration_ms > doc.segments[0].clips[1].duration_ms,
+            "dialogue-heavy panel must receive more screen time: {:?}",
+            doc.segments[0].clips
+        );
+
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

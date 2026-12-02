@@ -752,6 +752,12 @@ async fn merge_story_characters(state: State<'_, AppState>, series_id: String, s
 }
 
 #[tauri::command]
+async fn approve_stale_story_memories(state: State<'_, AppState>, series_id: String, expected_revision: i64) -> Result<u64, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::story_memory::approve_stale_memories(&ctx.pool, &series_id, expected_revision).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn upsert_character(
     state: State<'_, AppState>,
     id: Option<String>,
@@ -1764,6 +1770,7 @@ pub fn run() {
             save_story_memory,
             delete_story_memory,
             merge_story_characters,
+            approve_stale_story_memories,
             upsert_character,
             delete_character,
             update_series_glossary,

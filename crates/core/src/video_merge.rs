@@ -86,8 +86,16 @@ async fn probe(ffprobe: &Path, video: &Path) -> Result<Probe> {
         .and_then(|d| d.parse().ok())
         .filter(|d: &f64| d.is_finite() && *d > 0.0)
         .with_context(|| format!("Không đọc được thời lượng của {}", video.display()))?;
+    // VFR still-image streams carry an estimated r_frame_rate that varies per chapter even though
+    // codec parameters and time_base match for lossless `-c copy` concatenation.
+    let mut sig_streams = streams.clone();
+    for s in &mut sig_streams {
+        if let Some(obj) = s.as_object_mut() {
+            obj.remove("r_frame_rate");
+        }
+    }
     Ok(Probe {
-        signature: value["streams"].to_string(),
+        signature: serde_json::Value::Array(sig_streams).to_string(),
         duration_ms: (seconds * 1000.0).round() as u64,
         width: picture["width"].as_u64().context("Thiếu chiều rộng.")?,
         height: picture["height"].as_u64().context("Thiếu chiều cao.")?,

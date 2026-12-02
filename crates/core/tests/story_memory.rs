@@ -338,6 +338,7 @@ async fn retrieval_is_bounded_and_json_remains_valid_for_long_series() {
                 personality: "p".repeat(500),
                 speech_style: "v".repeat(500),
                 aliases: vec![],
+                appearance: String::new(),
             })
             .collect();
         d.open_threads = vec!["o".repeat(500); 20];
@@ -870,5 +871,176 @@ async fn automatic_text_only_memory_covers_both_audio_modes_cache_and_budget() {
         "budget checked before HTTP"
     );
     server.abort();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn appearance_and_short_names_survive_folding_merging_and_prompt_context() {
+    let f = Fixture::new().await;
+    let c1 = f.chapter("1").await;
+    let c2 = f.chapter("2").await;
+    let mut d1 = doc("ch1");
+    d1.characters = vec![MemoryCharacter {
+        name: "Cổ Tam Thông".into(),
+        aliases: vec!["Tiểu Tam Tử".into()],
+        appearance: "Cậu bé tóc xanh lục, vóc dáng nhỏ nhắn".into(),
+        ..Default::default()
+    }];
+    f.save(&c1, &d1).await;
+
+    let ctx = prompt_context(&f.pool, &f.series, &c2.id, "Tam Thông chạy mau đi!")
+        .await
+        .unwrap();
+    let raw = ctx.to_string();
+    assert!(raw.contains("Cậu bé tóc xanh lục"), "{raw}");
+    assert!(raw.contains("Cổ Tam Thông"), "{raw}");
+    assert!(raw.contains("Tiểu Tam Tử"), "{raw}");
+
+    let dup = upsert_character(&f.pool, None, &f.series.id, "Thiếu niên tóc xanh", &[], "", &[])
+        .await
+        .unwrap();
+    let target = list_characters(&f.pool, &f.series.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.name == "Cổ Tam Thông")
+        .unwrap();
+    let rev = get_revision(&f.pool, &f.series.id).await.unwrap();
+    merge_characters(&f.pool, &f.series.id, &dup.id, &target.id, rev)
+        .await
+        .unwrap();
+    let memories = list_memories(&f.pool, &f.series.id).await.unwrap();
+    assert_eq!(
+        memories[0].document.characters[0].appearance,
+        "Cậu bé tóc xanh lục, vóc dáng nhỏ nhắn"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn recent_characters_and_named_profiles_are_retained_and_prioritized() {
+    let f = Fixture::new().await;
+    let c1 = f.chapter("1").await;
+    let c2 = f.chapter("2").await;
+    let mut d1 = doc("ch1");
+    d1.characters = vec![
+        MemoryCharacter {
+            name: "Trác Phàm".into(),
+            appearance: "Thanh niên tóc đen".into(),
+            ..Default::default()
+        },
+        MemoryCharacter {
+            name: "Cổ Tam Thông".into(),
+            appearance: "Cậu bé tóc xanh".into(),
+            ..Default::default()
+        },
+    ];
+    let page = f.page(&c1).await;
+    apply_vision_dialogues(
+        &f.pool,
+        &[VisionPanelDialogues {
+            page_id: page,
+            panel_id: None,
+            dialogues: vec![SceneDialogue {
+                region_id: None,
+                speaker: Some("Thiếu niên tóc xanh".into()),
+                text_original: "Cô ơi!".into(),
+                text_vi: "Cô ơi!".into(),
+                emotion: "hồi hộp".into(),
+                text_kind: "dialogue".into(),
+            }],
+        }],
+    )
+    .await
+    .unwrap();
+    f.save(&c1, &d1).await;
+
+    // Even when hints only mention Trác Phàm, recent character Cổ Tam Thông stays in context.
+    let retrieved = retrieve_context(&f.pool, &f.series.id, &c2.id, "Trác Phàm ra tay")
+        .await
+        .unwrap()
+        .to_string();
+    assert!(retrieved.contains("Cổ Tam Thông"), "{retrieved}");
+    let ctx = prompt_context(&f.pool, &f.series, &c2.id, "Trác Phàm nói")
+        .await
+        .unwrap();
+    let chars = ctx["characters"].as_array().unwrap();
+    assert!(chars.iter().any(|c| c["name"] == "Cổ Tam Thông"));
+    let named_pos = chars.iter().position(|c| c["name"] == "Cổ Tam Thông").unwrap();
+    if let Some(generic_pos) = chars
+        .iter()
+        .position(|c| c["name"] == "Thiếu niên tóc xanh")
+    {
+        assert!(named_pos < generic_pos);
+    }
+    f.close().await;
+}
+
+#[tokio::test]
+async fn short_name_speaker_resolves_to_existing_character_without_duplicating() {
+    let f = Fixture::new().await;
+    let c1 = f.chapter("1").await;
+    let page = f.page(&c1).await;
+    let tam_thong = upsert_character(&f.pool, None, &f.series.id, "Cổ Tam Thông", &[], "", &[])
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO text_regions(id,page_id,polygon_json,src_text,translation) VALUES('r1',?,'[]','a','b')")
+        .bind(&page)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    apply_ai_translations(
+        &f.pool,
+        &c1.id,
+        &[DialogueTranslation {
+            region_id: "r1".into(),
+            translation: "Chạy mau!".into(),
+            speaker: Some("Tam Thông".into()),
+            emotion: "hồi hộp".into(),
+            text_kind: "dialogue".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let chars = list_characters(&f.pool, &f.series.id).await.unwrap();
+    assert_eq!(chars.len(), 1);
+    assert_eq!(chars[0].id, tam_thong.id);
+    assert_eq!(
+        list_text_regions(&f.pool, &page).await.unwrap()[0]
+            .speaker_id
+            .as_deref(),
+        Some(tam_thong.id.as_str())
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn approve_stale_memories_clears_stale_with_revision_check() {
+    let f = Fixture::new().await;
+    let c1 = f.chapter("1").await;
+    let c2 = f.chapter("2").await;
+    f.save(&c1, &doc("one")).await;
+    f.save(&c2, &doc("two")).await;
+    invalidate_source(&f.pool, &c1.id).await.unwrap();
+    assert!(
+        list_memories(&f.pool, &f.series.id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|m| m.stale)
+    );
+    let rev = get_revision(&f.pool, &f.series.id).await.unwrap();
+    assert!(approve_stale_memories(&f.pool, &f.series.id, rev - 1).await.is_err());
+    let cleared = approve_stale_memories(&f.pool, &f.series.id, rev)
+        .await
+        .unwrap();
+    assert_eq!(cleared, 2);
+    assert!(
+        list_memories(&f.pool, &f.series.id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|m| !m.stale)
+    );
     f.close().await;
 }

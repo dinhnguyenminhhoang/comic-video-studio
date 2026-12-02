@@ -8,7 +8,7 @@ use crate::ai::pricing::estimate_cost_usd;
 use crate::ai::prompts::load_prompt;
 use crate::ai::providers::{
     HttpLlmProvider, InvalidOutput, generate_validated_json, generate_validated_json_with_check,
-    prepare_image_jpeg_base64,
+    prepare_image_jpeg_bytes,
 };
 use crate::ai::vietnamese::{is_ocr_noise, validate_vietnamese_text};
 use crate::ai::{ChatMessage, ContentPart, UnifiedRequest};
@@ -28,7 +28,6 @@ use crate::models::{
 use crate::settings::load_settings;
 use crate::workspace::{Workspace, sha256_hex, write_atomic};
 use anyhow::{Result, anyhow};
-use base64::Engine as _;
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -172,12 +171,49 @@ fn usable_scene(
         })
 }
 
+pub fn build_speaker_names(characters: &[crate::models::CharacterRecord]) -> HashMap<String, String> {
+    characters
+        .iter()
+        .filter_map(|c| {
+            let name = if !c.profile.vietnamese_name.trim().is_empty() {
+                c.profile.vietnamese_name.trim()
+            } else {
+                c.name.trim()
+            };
+            (!name.is_empty()).then(|| (c.id.clone(), name.to_string()))
+        })
+        .collect()
+}
+
+pub fn resolve_scene_characters(
+    characters: &[String],
+    speaker_names: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut resolved = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in characters {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let name = speaker_names
+            .get(trimmed)
+            .map(String::as_str)
+            .unwrap_or(trimmed);
+        let key = name.to_lowercase();
+        if seen.insert(key) {
+            resolved.push(name.to_string());
+        }
+    }
+    resolved
+}
+
 /// Strips Step 5's unrefined dialogue drafts so downstream steps rely on refined/edited text_regions.
-fn lean_scene(s: &ScenePanelSummary) -> serde_json::Value {
+fn lean_scene(s: &ScenePanelSummary, speaker_names: &HashMap<String, String>) -> serde_json::Value {
     json!({
         "panel_id": s.panel_id,
         "scene_summary": s.scene_summary,
-        "characters": s.characters,
+        "characters": resolve_scene_characters(&s.characters, speaker_names),
         "emotion": s.emotion,
     })
 }
@@ -474,7 +510,18 @@ async fn vision_chapter(
     std::fs::create_dir_all(&temp_crops_dir)?;
 
     // One item per split panel, or per whole page so unsplit pages are NEVER silently skipped.
-    let mut page_items: Vec<(usize, Vec<VisionItem>)> = Vec::new();
+    struct CropJob {
+        page_pos: usize,
+        panel_id: String,
+        page_id: String,
+        db_panel_id: Option<String>,
+        src_path: PathBuf,
+        crop_bbox: Option<PanelBbox>,
+        crop_path: PathBuf,
+        ocr_desc: String,
+        identity: String,
+    }
+    let mut crop_jobs: Vec<CropJob> = Vec::new();
     for (page_pos, page) in pages.iter().enumerate() {
         let page_panels: Vec<_> = panels.iter().filter(|p| p.page_id == page.id).collect();
         let frames: Vec<(Option<&PanelRecord>, PanelBbox)> = if page_panels.is_empty() {
@@ -494,18 +541,11 @@ async fn vision_chapter(
                 .collect()
         };
 
-        let mut items = Vec::with_capacity(frames.len());
         for (panel, frame) in frames {
             let panel_id = panel
                 .map(|p| p.id.clone())
                 .unwrap_or_else(|| page.id.clone());
-            let b64 =
-                prepare_image_jpeg_base64(&PathBuf::from(&page.abs_path), panel.map(|p| &p.bbox))?;
             let crop_path = temp_crops_dir.join(format!("{panel_id}.jpg"));
-            std::fs::write(
-                &crop_path,
-                base64::engine::general_purpose::STANDARD.decode(&b64)?,
-            )?;
 
             // Unedited lines that an earlier Vision run added are replaced, so they are neither
             // shown to the model nor part of the input identity.
@@ -537,17 +577,51 @@ async fn vision_chapter(
             })
             .to_string();
 
-            items.push(VisionItem {
+            crop_jobs.push(CropJob {
+                page_pos,
                 panel_id,
                 page_id: page.id.clone(),
                 db_panel_id: panel.map(|p| p.id.clone()),
+                src_path: PathBuf::from(&page.abs_path),
+                crop_bbox: panel.map(|p| p.bbox.clone()),
                 crop_path,
                 ocr_desc,
                 identity,
             });
         }
-        page_items.push((page_pos + 1, items));
     }
+
+    let crop_results = stream::iter(crop_jobs.into_iter().map(|job| async move {
+        let src_path = job.src_path.clone();
+        let crop_bbox = job.crop_bbox.clone();
+        let crop_path = job.crop_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let jpeg_bytes = prepare_image_jpeg_bytes(&src_path, crop_bbox.as_ref())?;
+            write_atomic(&crop_path, &jpeg_bytes)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| anyhow!(e.to_string()))??;
+        Ok::<_, anyhow::Error>(job)
+    }))
+    .buffered(6)
+    .collect::<Vec<_>>()
+    .await;
+
+    let mut page_items: Vec<(usize, Vec<VisionItem>)> =
+        (0..pages.len()).map(|p| (p + 1, Vec::new())).collect();
+    for res in crop_results {
+        let job = res?;
+        page_items[job.page_pos].1.push(VisionItem {
+            panel_id: job.panel_id,
+            page_id: job.page_id,
+            db_panel_id: job.db_panel_id,
+            crop_path: job.crop_path,
+            ocr_desc: job.ocr_desc,
+            identity: job.identity,
+        });
+    }
+    page_items.retain(|(_, items)| !items.is_empty());
 
     let reading_order: Vec<String> = page_items
         .iter()
@@ -842,7 +916,12 @@ async fn vision_chapter(
                     failures.push(unit_failure(&label, &error.to_string()));
                     continue;
                 }
-                for scene in unit_scenes {
+                let speaker_names = list_characters(pool, &series.id)
+                    .await
+                    .map(|chars| build_speaker_names(&chars))
+                    .unwrap_or_default();
+                for mut scene in unit_scenes {
+                    scene.characters = resolve_scene_characters(&scene.characters, &speaker_names);
                     scenes.insert(scene.panel_id.clone(), scene);
                 }
                 write_atomic(
@@ -1066,6 +1145,7 @@ async fn translate_chapter(
     let story = crate::story::load_story_material(pool, ws, chapter_id).await?;
     let pages = story.pages;
     let regions = story.regions;
+    let speaker_names = build_speaker_names(&list_characters(pool, &series.id).await?);
     let memory_hints = crate::story_memory::chapter_hints(pool, ws, chapter_id).await?;
     let continuity =
         crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
@@ -1150,15 +1230,58 @@ async fn translate_chapter(
             .iter()
             .filter_map(|r| r.panel_id.as_ref())
             .collect::<Vec<_>>();
+        let min_page_pos = pages
+            .iter()
+            .position(|p| page_ids.contains(&&p.id));
+        let prev_page_id = min_page_pos
+            .and_then(|pos| pos.checked_sub(1))
+            .map(|prev| &pages[prev].id);
+        let mut nearby: Vec<serde_json::Value> = Vec::new();
+        if !for_cache
+            && let Some(prev_id) = prev_page_id
+        {
+            let prev_lines: Vec<&TextRegionRecord> = regions
+                .iter()
+                .filter(|r| &r.page_id == prev_id && !r.src_text.trim().is_empty())
+                .collect();
+            for r in prev_lines.iter().rev().take(4).rev() {
+                let speaker_name = r
+                    .speaker_id
+                    .as_deref()
+                    .and_then(|id| speaker_names.get(id).cloned());
+                nearby.push(json!({
+                    "region_id": r.id,
+                    "source": r.src_text,
+                    "translation": (!r.translation.trim().is_empty()).then_some(&r.translation),
+                    "speaker_id": r.speaker_id,
+                    "speaker_name": speaker_name,
+                    "emotion": (!r.emotion.trim().is_empty()).then_some(&r.emotion),
+                    "previous_page": true
+                }));
+            }
+        }
+        nearby.extend(
+            regions
+                .iter()
+                .filter(|r| page_ids.contains(&&r.page_id))
+                .map(|r| {
+                    json!({
+                        "region_id": r.id,
+                        "source": r.src_text,
+                        "speaker_id": r.delivery_edited.then_some(&r.speaker_id),
+                        "emotion": r.delivery_edited.then_some(&r.emotion)
+                    })
+                }),
+        );
         json!({
             "project": crate::project::ai_context(&series),
             "continuity": if for_cache { &cache_context } else { &continuity },
             "scenes": scenes
                 .iter()
                 .filter(|s| panel_ids.contains(&&s.panel_id) || page_ids.contains(&&s.panel_id))
-                .map(lean_scene)
+                .map(|s| lean_scene(s, &speaker_names))
                 .collect::<Vec<_>>(),
-            "nearby_dialogues": regions.iter().filter(|r| page_ids.contains(&&r.page_id)).map(|r| json!({"region_id": r.id, "source": r.src_text, "speaker_id": r.delivery_edited.then_some(&r.speaker_id), "emotion": r.delivery_edited.then_some(&r.emotion)})).collect::<Vec<_>>(),
+            "nearby_dialogues": nearby,
             "items": lines
                 .iter()
                 .map(|r| json!({ "region_id": r.id, "src_text": r.src_text, "panel_id": r.panel_id,
@@ -1521,17 +1644,7 @@ pub(crate) async fn run_generate_script_configured(
     let regions = story.regions;
     let panels = story.panels;
     let characters = list_characters(pool, &series.id).await?;
-    let speaker_names: HashMap<String, String> = characters
-        .iter()
-        .filter_map(|c| {
-            let name = if !c.profile.vietnamese_name.trim().is_empty() {
-                c.profile.vietnamese_name.trim()
-            } else {
-                c.name.trim()
-            };
-            (!name.is_empty()).then(|| (c.id.clone(), name.to_string()))
-        })
-        .collect();
+    let speaker_names = build_speaker_names(&characters);
     let memory_hints = crate::story_memory::chapter_hints(pool, ws, chapter_id).await?;
     let continuity =
         crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
@@ -1640,9 +1753,11 @@ pub(crate) async fn run_generate_script_configured(
             .filter(|s| ids.contains(&s.panel_id))
             .map(|s| {
                 if regions.is_empty() {
-                    json!(s)
+                    let mut resolved = s.clone();
+                    resolved.characters = resolve_scene_characters(&s.characters, &speaker_names);
+                    json!(resolved)
                 } else {
-                    lean_scene(s)
+                    lean_scene(s, &speaker_names)
                 }
             })
             .collect();
@@ -1751,16 +1866,44 @@ pub(crate) async fn run_generate_script_configured(
             .to_string();
         sha256_hex(identity.as_bytes())
     };
+    let script_limits = if target_minutes <= 8.0 {
+        (24, 8)
+    } else {
+        (SCRIPT_PANELS_PER_REQUEST, 4)
+    };
     let (units, keys, reused) = prepare_units(
         engine,
         chapter_id,
         PipelineStep::Script,
         mode,
         units,
-        (SCRIPT_PANELS_PER_REQUEST, 4),
+        script_limits,
         hash,
     )
     .await?;
+
+    // Compact whole-chapter arc so every batch (especially the opening Hook) sees the climax.
+    let chapter_arc = {
+        let mut beats = String::new();
+        let step = (scenes.len() / 12).max(1);
+        for (i, s) in scenes.iter().enumerate() {
+            if i % step != 0 && i + 1 != scenes.len() {
+                continue;
+            }
+            let summary = s.scene_summary.trim();
+            if summary.is_empty() {
+                continue;
+            }
+            if !beats.is_empty() {
+                beats.push_str(" → ");
+            }
+            beats.push_str(summary);
+            if beats.chars().count() >= 1_100 {
+                break;
+            }
+        }
+        beats.chars().take(1_200).collect::<String>()
+    };
 
     let total = units.len();
     let mut done = 0usize;
@@ -1803,7 +1946,7 @@ pub(crate) async fn run_generate_script_configured(
             let (provider, prompt, profile, series) = (&provider, &prompt, &profile, &series);
             let (schema, chapter, pages, chapter_panel_ids) =
                 (&schema, &chapter, &pages, &chapter_panel_ids);
-            let (characters_json, tail) = (&characters_json, &tail);
+            let (characters_json, tail, chapter_arc) = (&characters_json, &tail, &chapter_arc);
             let (material, words_for) = (&material, &words_for);
             let system = &system;
             async move {
@@ -1838,7 +1981,7 @@ pub(crate) async fn run_generate_script_configured(
                             "Chương vẫn tiếp tục sau phần này: chưa kết thúc chương."
                         };
                         let payload = format!(
-                            "Bộ truyện: {} (Chương {}). Bạn đang viết lời kể cho trang {}–{} trên tổng {} trang.\n{opening} {ending}\nPhong cách riêng: {}\nĐộ dài mục tiêu cho phần này: khoảng {} từ tiếng Việt. Giữ sát mức độ dài này; gộp các khung liên tiếp vào cùng một đoạn thay vì tách thành nhiều đoạn dài lê thê. Không kéo dài các tình tiết ngắn.\nQUY TẮC PHỦ KHUNG BẮT BUỘC: gán ĐẦY ĐỦ mọi panel_id trong danh sách bên dưới, mỗi ID xuất hiện đúng một lần và đúng thứ tự đọc, xuyên suốt các phần tử `segments` (gộp các panel_id liền nhau khi cần).\n`chapter_summary` chỉ tóm tắt diễn biến của riêng phần này trong 1–2 câu tiếng Việt có dấu đầy đủ.\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory của các chương trước): {}\nLời kể ngay trước phần này (kể nối tiếp, không lặp lại): {}\nDanh sách panel_id của phần này theo thứ tự đọc: {}\nMô tả cảnh (Vision scenes): {}\nThoại đã dịch chuẩn (Translated dialogues): {}",
+                            "Bộ truyện: {} (Chương {}). Bạn đang viết lời kể cho trang {}–{} trên tổng {} trang.\n{opening} {ending}\nPhong cách riêng: {}\nĐộ dài mục tiêu cho phần này: khoảng {} từ tiếng Việt. Giữ sát mức độ dài này; gộp các khung liên tiếp vào cùng một đoạn thay vì tách thành nhiều đoạn dài lê thê. Không kéo dài các tình tiết ngắn.\nQUY TẮC PHỦ KHUNG BẮT BUỘC: gán ĐẦY ĐỦ mọi panel_id trong danh sách bên dưới, mỗi ID xuất hiện đúng một lần và đúng thứ tự đọc, xuyên suốt các phần tử `segments` (gộp các panel_id liền nhau khi cần).\n`chapter_summary` chỉ tóm tắt diễn biến của riêng phần này trong 1–2 câu tiếng Việt có dấu đầy đủ.\nToàn cảnh mạch truyện chương này (chỉ dùng để tạo Hook mở đầu trúng cao trào và giữ nhịp — chỉ viết lời kể cho các panel_id của phần này): {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory của các chương trước): {}\nLời kể ngay trước phần này (kể nối tiếp, không lặp lại): {}\nDanh sách panel_id của phần này theo thứ tự đọc: {}\nMô tả cảnh (Vision scenes): {}\nThoại đã dịch chuẩn (Translated dialogues): {}",
                             series.name,
                             chapter.number,
                             unit.page_no,
@@ -1846,6 +1989,7 @@ pub(crate) async fn run_generate_script_configured(
                             pages.len(),
                             series.style_prompt,
                             words_for(chunk),
+                            chapter_arc,
                             characters_json,
                             narrated,
                             json!(chunk),
@@ -2370,5 +2514,22 @@ mod batching_checkpoint_tests {
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
             }
         }
+    }
+
+    #[test]
+    fn resolve_scene_characters_maps_ai_ids_to_display_names() {
+        let mut names = HashMap::new();
+        names.insert("ai-123".to_string(), "Cổ Tam Thông".to_string());
+        names.insert("ai-456".to_string(), "Trác Phàm".to_string());
+        let resolved = resolve_scene_characters(
+            &[
+                "ai-123".into(),
+                "Cổ Tam Thông".into(),
+                "ai-456".into(),
+                " ".into(),
+            ],
+            &names,
+        );
+        assert_eq!(resolved, vec!["Cổ Tam Thông", "Trác Phàm"]);
     }
 }

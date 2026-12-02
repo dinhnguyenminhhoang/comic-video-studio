@@ -1,6 +1,12 @@
 import { open } from "@tauri-apps/plugin-dialog";
-import { isTauriRuntime, type AutomationSettings, type LogoPosition, type MotionPreset } from "../lib/tauriApi";
+import { isTauriRuntime, type AutomationSettings, type LogoPosition, type MotionPreset, type VideoResolution } from "../lib/tauriApi";
 import { inputClass } from "../lib/projectSettings";
+
+const RESOLUTIONS: Array<{ value: VideoResolution; label: string }> = [
+  { value: "uhd4k", label: "4K UHD (3840×2160) — Mặc định" },
+  { value: "qhd2k", label: "2K QHD (2560×1440)" },
+  { value: "fhd1080p", label: "Full HD (1920×1080)" },
+];
 
 const MOTIONS: Array<{ value: MotionPreset; label: string }> = [
   { value: "static", label: "Giữ nguyên khung" },
@@ -45,6 +51,9 @@ export function AutomationSettingsFields({ value, onChange }: {
     </div>
     <div className="grid gap-4 sm:grid-cols-2">
       <label className="space-y-1 text-xs text-zinc-400">Thời lượng mục tiêu (phút, chế độ kể chuyện)<input type="number" min={1} max={30} step={0.5} className={inputClass} value={value.target_minutes} onChange={e => update({ target_minutes: Number(e.target.value) })} /></label>
+      <label className="space-y-1 text-xs text-zinc-400">Độ phân giải xuất video<select className={inputClass} value={value.resolution ?? "uhd4k"} onChange={e => update({ resolution: e.target.value as VideoResolution })}>
+        {RESOLUTIONS.map(r => <option key={r.value} value={r.value}>{r.label}</option>)}
+      </select></label>
       <label className="space-y-1 text-xs text-zinc-400">Chuyển động khung<select className={inputClass} value={value.motion} onChange={e => update({ motion: e.target.value as MotionPreset })}>
         {MOTIONS.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
       </select></label>

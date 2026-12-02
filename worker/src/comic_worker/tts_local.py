@@ -53,7 +53,7 @@ def list_local_tts_voices(engine: str) -> dict[str, Any]:
 
 
 def _clean_text_for_tts(text: str) -> str:
-    """Normalizes punctuation and strips markdown characters that cause TTS glitches."""
+    """Normalizes punctuation, units and markdown so Vietnamese TTS reads naturally."""
     cleaned = text.replace("**", "").replace("__", "").replace("`", "").replace("#", "")
     cleaned = (
         cleaned.replace("“", '"')
@@ -64,6 +64,7 @@ def _clean_text_for_tts(text: str) -> str:
         .replace("–", ", ")
         .replace("…", ", ")
     )
+    cleaned = re.sub(r"(\d+)\s*%", r"\1 phần trăm", cleaned)
     cleaned = re.sub(r"\.{2,}", ", ", cleaned)
     cleaned = re.sub(r"!{2,}", "!", cleaned)
     cleaned = re.sub(r"\?{2,}", "?", cleaned)
@@ -83,7 +84,15 @@ def _resolve_ffmpeg() -> str | None:
     return shutil.which("ffmpeg")
 
 
-def _try_edge_tts(text: str, out_path: Path, voice: str, speed: float, pitch: float = 0.0, volume: float = 1.0) -> int:
+def _try_edge_tts(
+    text: str,
+    out_path: Path,
+    voice: str,
+    speed: float,
+    pitch: float = 0.0,
+    volume: float = 1.0,
+    skip_wav_convert: bool = False,
+) -> int:
     """Synthesizes natural Vietnamese speech via Microsoft Edge Neural TTS (`edge-tts`)."""
     try:
         import edge_tts  # type: ignore[import-not-found]
@@ -114,7 +123,7 @@ def _try_edge_tts(text: str, out_path: Path, voice: str, speed: float, pitch: fl
         if not tmp_mp3.exists() or tmp_mp3.stat().st_size < 256:
             raise RuntimeError("Dịch vụ không trả về audio hợp lệ.")
 
-        ffmpeg = _resolve_ffmpeg()
+        ffmpeg = None if skip_wav_convert else _resolve_ffmpeg()
         if ffmpeg:
             tmp_wav = out_path.with_suffix(".tmp.wav")
             subprocess.run(
@@ -310,6 +319,7 @@ def synthesize_local_tts(
     speed: float = 1.15,
     pitch: float = 0.0,
     volume: float = 1.0,
+    skip_wav_convert: bool = False,
 ) -> dict[str, Any]:
     """Use exactly the selected engine and never cache a different voice as a success."""
     clean_text = _clean_text_for_tts(text) or text
@@ -319,7 +329,15 @@ def synthesize_local_tts(
         duration_ms = _try_vieneu_tts(clean_text, out_path, voice=preset)
         engine = "vieneu_tts"
     else:
-        duration_ms = _try_edge_tts(clean_text, out_path, voice=voice, speed=speed, pitch=pitch, volume=volume)
+        duration_ms = _try_edge_tts(
+            clean_text,
+            out_path,
+            voice=voice,
+            speed=speed,
+            pitch=pitch,
+            volume=volume,
+            skip_wav_convert=skip_wav_convert,
+        )
         engine = "edge_tts"
     if duration_ms is None or duration_ms <= 0 or not out_path.is_file():
         raise RuntimeError(f"{engine} không tạo được audio của giọng {voice}.")

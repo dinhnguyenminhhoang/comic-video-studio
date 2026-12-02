@@ -75,3 +75,27 @@ def test_detect_text_and_inpaint_removes_bubble_text(tmp_path: Path) -> None:
     roi_before = before[115:165, 95:205]
     roi_after = after[115:165, 95:205]
     assert int(np.count_nonzero(roi_after < 100)) < int(np.count_nonzero(roi_before < 100))
+
+
+def test_detect_dark_bubble_and_spotless_uniform_inpaint(tmp_path: Path) -> None:
+    img_path = tmp_path / "dark_bubble.png"
+    mask_path = tmp_path / "mask.png"
+    clean_path = tmp_path / "clean.png"
+
+    canvas = np.full((500, 420, 3), 240, dtype=np.uint8)
+    cv2.rectangle(canvas, (20, 20), (400, 480), (190, 195, 205), -1)
+    # Dark speech bubble with bright white text
+    cv2.ellipse(canvas, (210, 240), (110, 60), 0, 0, 360, (18, 18, 22), -1)
+    cv2.putText(canvas, "DARK", (145, 252), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (250, 250, 250), 2)
+    cv2.imwrite(str(img_path), canvas)
+
+    res = detect_and_ocr_page(img_path, mask_path, panels=[], lang="skip")
+    assert len(res["regions"]) >= 1
+
+    inp_res = inpaint_page(img_path, clean_path, auto_mask_path=mask_path)
+    assert inp_res["engine"] == "opencv_telea"
+    assert inp_res["tiles_processed"] >= 1
+
+    after = cv2.imread(str(clean_path), cv2.IMREAD_GRAYSCALE)
+    roi_after = after[215:265, 135:285]
+    assert int(np.count_nonzero(roi_after > 140)) == 0

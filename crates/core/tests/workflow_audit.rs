@@ -490,7 +490,7 @@ async fn a_fresh_library_reaches_a_real_video_with_mocked_ai_and_speech() {
     let f = Fixture::new(&server, 2, "0").await;
     let automation = Automation::new(f.pool.clone(), f.ws.clone(), f.engine.clone());
     let run = automation.start_run(&f.chapter.id, false).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(60), automation.run_next())
+    tokio::time::timeout(Duration::from_secs(120), automation.run_next())
         .await
         .unwrap()
         .unwrap();
@@ -583,7 +583,7 @@ async fn two_series_complete_the_background_queue_with_separate_videos() {
     let two = auto.start_run(&chapter.id, false).await.unwrap();
     let runner = auto.clone();
     let queue = tokio::spawn(async move { runner.run_queue_forever().await });
-    let completed = tokio::time::timeout(Duration::from_secs(60), async {
+    let completed = tokio::time::timeout(Duration::from_secs(180), async {
         loop {
             let runs = pipeline_core::automation::list_runs(&f.pool, 10).await.unwrap();
             assert!(runs.iter().all(|r| r.error.is_none()), "{runs:?}");

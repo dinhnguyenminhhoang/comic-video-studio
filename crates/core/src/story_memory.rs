@@ -1,7 +1,10 @@
 //! Chapter-scoped continuity, with bounded retrieval and no future-chapter facts.
 use crate::ai::batch::RecordingProvider;
 use crate::ai::prompts::load_prompt;
-use crate::ai::providers::{HttpLlmProvider, generate_validated_json};
+use crate::ai::providers::{
+    HttpLlmProvider, generate_validated_json_with_check,
+};
+use crate::ai::vietnamese::validate_vietnamese_text;
 use crate::ai::{ChatMessage, ContentPart, LlmProvider, UnifiedRequest};
 use crate::db::{self, SqlitePool};
 use crate::job::{JobEngine, JobError, ResourceKind, RetryPolicy};
@@ -24,6 +27,8 @@ pub struct MemoryCharacter {
     pub status: String,
     pub personality: String,
     pub speech_style: String,
+    #[serde(default)]
+    pub appearance: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -476,6 +481,15 @@ pub async fn merge_characters(
             if !c.faction.is_empty() {
                 previous.faction = c.faction.clone();
             }
+            if !c.personality.is_empty() {
+                previous.personality = c.personality.clone();
+            }
+            if !c.speech_style.is_empty() {
+                previous.speech_style = c.speech_style.clone();
+            }
+            if !c.appearance.is_empty() {
+                previous.appearance = c.appearance.clone();
+            }
             false
         });
         if let Some(mut c) = merged {
@@ -518,10 +532,91 @@ fn short(s: &str, max: usize) -> String {
 fn key(s: &str) -> String {
     s.trim().to_lowercase()
 }
+pub(crate) fn is_generic_appearance_name(name: &str) -> bool {
+    let norm = name
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let prefixes = [
+        "thiếu niên ",
+        "thiếu nữ ",
+        "nam nhân ",
+        "nam tử ",
+        "nữ nhân ",
+        "người phụ nữ ",
+        "nhân vật ",
+        "người đàn ông ",
+        "đàn ông ",
+        "lão giả ",
+        "đứa trẻ ",
+        "cậu bé ",
+        "cô gái ",
+        "nhóm người ",
+        "người ",
+        "cường giả ",
+    ];
+    let markers = [
+        "tóc",
+        "áo",
+        "váy",
+        "mũ",
+        "uy hiếp",
+        "mắt",
+        "mặc",
+        "râu",
+        "quay lưng",
+        "thuộc hạ",
+        "phát sáng",
+        "lơ lửng",
+        "quàng khăn",
+        "trùm",
+        "cài phụ kiện",
+        "bị thương",
+        "phẫn nộ",
+        "cầm ",
+    ];
+    prefixes.iter().any(|p| norm.starts_with(p)) && markers.iter().any(|m| norm.contains(m))
+}
+fn name_match_terms(name: &str) -> Vec<String> {
+    let norm = name
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if norm.is_empty() {
+        return Vec::new();
+    }
+    let mut terms = vec![norm.clone()];
+    if !is_generic_appearance_name(&norm) {
+        let words: Vec<&str> = norm.split_whitespace().collect();
+        if words.len() >= 3 {
+            let suffix = words[words.len() - 2..].join(" ");
+            let descriptors = [
+                "tóc", "áo", "nhân", "người", "nam", "nữ", "lão", "thiếu", "cậu", "cô", "tiểu",
+                "đại", "trưởng", "gia", "phủ", "tông", "môn",
+            ];
+            if suffix.chars().count() >= 5
+                && !words[words.len() - 2..]
+                    .iter()
+                    .any(|w| descriptors.contains(w))
+            {
+                terms.push(suffix);
+            }
+        }
+    }
+    terms
+}
 fn mentions(hints: &str, names: impl IntoIterator<Item = String>) -> bool {
     names
         .into_iter()
         .any(|n| !n.trim().is_empty() && hints.contains(&key(&n)))
+}
+fn mentions_character(hints: &str, names: impl IntoIterator<Item = String>) -> bool {
+    names
+        .into_iter()
+        .flat_map(|n| name_match_terms(&n))
+        .any(|term| hints.contains(&term))
 }
 
 /// Fold only facts whose source is strictly before N. Snapshot text is never read from N+1.
@@ -574,6 +669,9 @@ pub async fn retrieve_context(
             if !c.speech_style.is_empty() {
                 entry.speech_style = c.speech_style.clone();
             }
+            if !c.appearance.is_empty() {
+                entry.appearance = c.appearance.clone();
+            }
         }
         for r in &m.document.relationships {
             relationships.insert((key(&r.from), key(&r.to)), r.clone());
@@ -589,22 +687,21 @@ pub async fn retrieve_context(
         .take(2)
         .flat_map(|m| m.document.characters.iter().map(|c| key(&c.name)))
         .collect();
-    let mut selected: HashSet<String> = characters
+    let direct: HashSet<String> = characters
         .values()
         .filter(|c| {
-            mentions(
+            mentions_character(
                 &hints,
                 std::iter::once(c.name.clone()).chain(c.aliases.clone()),
             )
         })
         .map(|c| key(&c.name))
         .collect();
-    if selected.is_empty() {
-        selected.extend(recent_names);
-    }
-    let direct = selected.clone();
+    let mut selected = direct.clone();
+    selected.extend(recent_names.iter().cloned());
+    let seed = selected.clone();
     for r in relationships.values() {
-        if direct.contains(&key(&r.from)) || direct.contains(&key(&r.to)) {
+        if seed.contains(&key(&r.from)) || seed.contains(&key(&r.to)) {
             selected.insert(key(&r.from));
             selected.insert(key(&r.to));
         }
@@ -613,13 +710,18 @@ pub async fn retrieve_context(
         .into_values()
         .filter(|c| selected.contains(&key(&c.name)))
         .collect::<Vec<_>>();
-    selected_characters.sort_by_key(|c| !direct.contains(&key(&c.name)));
+    selected_characters.sort_by_key(|c| {
+        let k = key(&c.name);
+        (!direct.contains(&k), !recent_names.contains(&k))
+    });
     selected_characters.truncate(16);
-    let selected_relations = relationships
+    let mut selected_relations = relationships
         .into_values()
-        .filter(|r| direct.contains(&key(&r.from)) || direct.contains(&key(&r.to)))
-        .take(20)
+        .filter(|r| seed.contains(&key(&r.from)) || seed.contains(&key(&r.to)))
         .collect::<Vec<_>>();
+    selected_relations
+        .sort_by_key(|r| !(direct.contains(&key(&r.from)) || direct.contains(&key(&r.to))));
+    selected_relations.truncate(20);
     let recent_terms: HashSet<String> = usable
         .last()
         .into_iter()
@@ -747,13 +849,13 @@ pub async fn prompt_context(
         .bind(&series.id).fetch_all(pool).await?;
     let mut known = key(hints);
     known.push_str(&key(&memory["characters"].to_string()));
-    let remembered: HashSet<String> = memory["characters"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c["name"].as_str())
-        .map(key)
-        .collect();
+    let memory_chars: BTreeMap<String, MemoryCharacter> =
+        serde_json::from_value::<Vec<MemoryCharacter>>(memory["characters"].clone())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (key(&c.name), c))
+            .collect();
+    let remembered: HashSet<String> = memory_chars.keys().cloned().collect();
     let mut characters = db::list_characters(pool, &series.id)
         .await?
         .into_iter()
@@ -779,9 +881,26 @@ pub async fn prompt_context(
             .filter(|c| direct.contains(&c.id))
             .flat_map(|c| c.profile.pronouns.iter().map(|p| p.target_id.clone()))
             .collect();
-        characters.retain(|c| direct.contains(&c.id) || paired.contains(&c.id));
+        characters.retain(|c| {
+            direct.contains(&c.id)
+                || paired.contains(&c.id)
+                || remembered.contains(&key(&c.name))
+                || (!c.profile.vietnamese_name.is_empty()
+                    && remembered.contains(&key(&c.profile.vietnamese_name)))
+        });
     }
-    characters.sort_by_key(|c| !character_mentioned(c, &known));
+    characters.sort_by_key(|c| {
+        let is_generic = c.id.starts_with("ai-") && is_generic_appearance_name(&c.name);
+        let in_memory = remembered.contains(&key(&c.name))
+            || (!c.profile.vietnamese_name.is_empty()
+                && remembered.contains(&key(&c.profile.vietnamese_name)));
+        (
+            is_generic,
+            !direct.contains(&c.id),
+            !in_memory,
+            c.id.starts_with("ai-"),
+        )
+    });
     characters.truncate(20);
     for character in &mut characters {
         character.aliases.truncate(8);
@@ -824,6 +943,33 @@ pub async fn prompt_context(
     let mut project = crate::project::ai_context(series);
     clip_strings(&mut project, 2000);
     let mut profiles = json!(crate::project::ai_characters(&characters));
+    if let Some(items) = profiles.as_array_mut() {
+        for item in items {
+            let name_key = item["name"].as_str().map(key).unwrap_or_default();
+            let vname_key = item["vietnamese_name"].as_str().map(key).unwrap_or_default();
+            let mem = memory_chars
+                .get(&name_key)
+                .or_else(|| (!vname_key.is_empty()).then(|| memory_chars.get(&vname_key)).flatten());
+            if let Some(mc) = mem {
+                if let Some(aliases) = item["aliases"].as_array_mut() {
+                    for alias in &mc.aliases {
+                        let akey = key(alias);
+                        if !akey.is_empty()
+                            && aliases
+                                .iter()
+                                .all(|existing| existing.as_str().map(key).as_deref() != Some(akey.as_str()))
+                            && aliases.len() < 16
+                        {
+                            aliases.push(json!(alias));
+                        }
+                    }
+                }
+                if !mc.appearance.trim().is_empty() {
+                    item["appearance"] = json!(mc.appearance);
+                }
+            }
+        }
+    }
     clip_strings(&mut profiles, 500);
     let mut result = json!({"rules":"User-authored character profiles and glossary override inferred memory. Memory contains confirmed facts strictly before this chapter. Do not invent missing events or identities; use current scenes/dialogue as current evidence.","project":project, "characters":profiles, "glossary":glossary,"story_memory":memory});
     // User-entered profiles can also be large. Bound the entire extra context.
@@ -871,7 +1017,7 @@ fn clip_strings(value: &mut Value, max: usize) {
 }
 
 fn character_mentioned(c: &CharacterRecord, hints: &str) -> bool {
-    mentions(
+    mentions_character(
         hints,
         [
             c.id.clone(),
@@ -888,7 +1034,7 @@ pub fn memory_schema() -> Value {
     let array = |properties: Value, required: Vec<&str>, max: usize| json!({"type":"array","maxItems":max,"items":{"type":"object","additionalProperties":false,"properties":properties,"required":required}});
     json!({"type":"object","additionalProperties":false,"properties":{
         "summary":{"type":"string","minLength":1,"maxLength":1800}, "rolling_summary":{"type":"string","minLength":1,"maxLength":4000},
-        "characters":array(json!({"name":string,"aliases":{"type":"array","maxItems":16,"items":string},"faction":string,"status":string,"personality":string,"speech_style":string}),vec!["name","aliases","faction","status","personality","speech_style"],24),
+        "characters":array(json!({"name":string,"aliases":{"type":"array","maxItems":16,"items":string},"faction":string,"status":string,"personality":string,"speech_style":string,"appearance":string}),vec!["name","aliases","faction","status","personality","speech_style","appearance"],24),
         "relationships":array(json!({"from":string,"to":string,"relation":string,"self_pronoun":string,"other_pronoun":string}),vec!["from","to","relation","self_pronoun","other_pronoun"],32),
         "glossary":array(json!({"term":string,"translation":string,"kind":string}),vec!["term","translation","kind"],40),
         "events":{"type":"array","maxItems":12,"items":string}, "open_threads":{"type":"array","maxItems":20,"items":string}
@@ -899,7 +1045,12 @@ pub async fn extract_memory(
     provider: &dyn LlmProvider,
     request: UnifiedRequest,
 ) -> Result<MemoryDocument> {
-    let (doc, _) = generate_validated_json::<MemoryDocument>(provider, request).await?;
+    let (doc, _) = generate_validated_json_with_check::<MemoryDocument, _>(provider, request, |d| {
+        validate_vietnamese_text(&d.summary)?;
+        validate_vietnamese_text(&d.rolling_summary)?;
+        Ok(())
+    })
+    .await?;
     validate_document(&doc)?;
     Ok(doc)
 }
@@ -945,21 +1096,51 @@ pub async fn generate_memory(
         "Còn câu chưa dịch; hoàn tất bản dịch trước khi tạo bộ nhớ."
     );
     let scenes = retained_scenes(pool, ws, chapter_id).await?;
+    let series_chars = db::list_characters(pool, &chapter.series_id).await?;
+    let speaker_names: BTreeMap<String, String> = series_chars
+        .iter()
+        .filter_map(|c| {
+            let name = if !c.profile.vietnamese_name.trim().is_empty() {
+                c.profile.vietnamese_name.trim()
+            } else {
+                c.name.trim()
+            };
+            (!name.is_empty()).then(|| (c.id.clone(), name.to_string()))
+        })
+        .collect();
     let lines = story
         .regions
         .iter()
         .filter(|r| r.text_kind != "sfx" && !r.translation.trim().is_empty())
-        .map(|r| json!({"text":r.translation,"speaker_id":r.speaker_id,"kind":r.text_kind}))
+        .map(|r| {
+            let speaker = r
+                .speaker_id
+                .as_deref()
+                .and_then(|id| speaker_names.get(id).cloned())
+                .or_else(|| r.speaker_id.clone());
+            json!({"text": r.translation, "speaker": speaker, "kind": r.text_kind})
+        })
         .collect::<Vec<_>>();
     ensure!(
         !lines.is_empty() || !scenes.is_empty(),
         "Chưa có bản dịch hoặc cảnh đã hiểu để tạo bộ nhớ."
     );
+    let resolved_scenes = scenes
+        .iter()
+        .map(|s| {
+            let chars = s
+                .characters
+                .iter()
+                .map(|c| speaker_names.get(c).cloned().unwrap_or_else(|| c.clone()))
+                .collect::<Vec<_>>();
+            json!({"scene": s.scene_summary, "characters": chars})
+        })
+        .collect::<Vec<_>>();
     let hints = json!([
         lines,
-        scenes
+        resolved_scenes
             .iter()
-            .map(|s| json!([s.scene_summary, s.characters]))
+            .map(|s| json!([s["scene"], s["characters"]]))
             .collect::<Vec<_>>()
     ])
     .to_string();
@@ -967,8 +1148,14 @@ pub async fn generate_memory(
         .await?
         .context("Không tìm thấy bộ truyện.")?;
     let context = prompt_context(pool, &series, chapter_id, &hints).await?;
-    let source = json!({"series":series.name,"chapter":chapter.number,"previous":context,"translated_dialogues":lines,
-        "scenes":scenes.iter().map(|s| json!({"scene":s.scene_summary,"characters":s.characters})).collect::<Vec<_>>()}).to_string();
+    let source = json!({
+        "series": series.name,
+        "chapter": chapter.number,
+        "previous": context,
+        "translated_dialogues": lines,
+        "scenes": resolved_scenes
+    })
+    .to_string();
     ensure!(
         source.chars().count() <= 160_000,
         "Chương quá dài cho một lượt bộ nhớ; hãy chia chương trước khi tạo."
@@ -1054,6 +1241,33 @@ pub async fn generate_memory(
         .await
         .map_err(|e| anyhow::anyhow!(e.to_string()))
         .and_then(|raw| Ok(serde_json::from_str(&raw)?))
+}
+
+pub async fn approve_stale_memories(
+    pool: &SqlitePool,
+    series_id: &str,
+    expected_revision: i64,
+) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    let changed = sqlx::query(
+        "UPDATE series SET story_memory_revision = story_memory_revision + 1 WHERE id = ? AND story_memory_revision = ?",
+    )
+    .bind(series_id)
+    .bind(expected_revision)
+    .execute(&mut *tx)
+    .await?;
+    ensure!(
+        changed.rows_affected() == 1,
+        "Bộ nhớ đã thay đổi. Tải lại trước khi duyệt."
+    );
+    let updated = sqlx::query(
+        "UPDATE story_memories SET stale = 0, updated_at = datetime('now') WHERE stale = 1 AND chapter_id IN (SELECT id FROM chapters WHERE series_id = ?)",
+    )
+    .bind(series_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(updated.rows_affected())
 }
 
 /// Extraction failures are visible as jobs and on Cốt truyện, but do not discard a good translation.

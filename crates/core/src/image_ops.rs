@@ -6,7 +6,6 @@ use crate::models::{
     Page, PageCleanInfo, PanelBbox, PanelRecord, PipelineStep, ReadingDirection, TextRegionRecord,
     WorkerEvent, WorkerRequest,
 };
-use crate::worker::WorkerClient;
 use crate::workspace::{sha256_hex, write_atomic, Workspace};
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
@@ -171,29 +170,28 @@ pub async fn split_page_panels(
                 let out_str = out_str.clone();
                 let dir_str = dir_str.clone();
                 async move {
-                    let mut client = WorkerClient::spawn(&python, &["-m", "comic_worker"])
+                    let evt = engine
+                        .image_workers
+                        .call_pooled(
+                            &python,
+                            &["-m", "comic_worker"],
+                            "split_panels",
+                            4,
+                            WorkerRequest {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                method: "split_panels".into(),
+                                params: json!({
+                                    "image": image_str,
+                                    "reading_dir": dir_str,
+                                    "out": out_str,
+                                }),
+                            },
+                        )
                         .await
                         .map_err(|e| JobError::Retryable {
                             message: e.to_string(),
                             retry_after_secs: None,
                         })?;
-
-                    let evt = client
-                        .call(WorkerRequest {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            method: "split_panels".into(),
-                            params: json!({
-                                "image": image_str,
-                                "reading_dir": dir_str,
-                                "out": out_str,
-                            }),
-                        })
-                        .await
-                        .map_err(|e| JobError::Retryable {
-                            message: e.to_string(),
-                            retry_after_secs: None,
-                        })?;
-                    let _ = client.shutdown().await;
 
                     match evt {
                         WorkerEvent::Result { ok: true, data, .. } => Ok(data.to_string()),
@@ -277,6 +275,9 @@ pub async fn detect_page_text_ocr(
     let out_str = paths.ocr_json_path.display().to_string();
     let mask_str = paths.auto_mask_path.display().to_string();
     let lang_str = lang.to_string();
+    let models_str = Workspace::default_models_dir()
+        .ok()
+        .map(|p| p.display().to_string());
 
     let raw_json = engine
         .execute_job(
@@ -292,32 +293,33 @@ pub async fn detect_page_text_ocr(
                 let mask_str = mask_str.clone();
                 let lang_str = lang_str.clone();
                 let panels_payload = panels_payload.clone();
+                let models_str = models_str.clone();
                 async move {
-                    let mut client = WorkerClient::spawn(&python, &["-m", "comic_worker"])
+                    let evt = engine
+                        .image_workers
+                        .call_pooled(
+                            &python,
+                            &["-m", "comic_worker"],
+                            "image_heavy",
+                            1,
+                            WorkerRequest {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                method: "ocr_page".into(),
+                                params: json!({
+                                    "image": image_str,
+                                    "out": out_str,
+                                    "mask_out": mask_str,
+                                    "lang": lang_str,
+                                    "panels": panels_payload,
+                                    "models_dir": models_str,
+                                }),
+                            },
+                        )
                         .await
                         .map_err(|e| JobError::Retryable {
                             message: e.to_string(),
                             retry_after_secs: None,
                         })?;
-
-                    let evt = client
-                        .call(WorkerRequest {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            method: "ocr_page".into(),
-                            params: json!({
-                                "image": image_str,
-                                "out": out_str,
-                                "mask_out": mask_str,
-                                "lang": lang_str,
-                                "panels": panels_payload,
-                            }),
-                        })
-                        .await
-                        .map_err(|e| JobError::Retryable {
-                            message: e.to_string(),
-                            retry_after_secs: None,
-                        })?;
-                    let _ = client.shutdown().await;
 
                     match evt {
                         WorkerEvent::Result { ok: true, data, .. } => Ok(data.to_string()),
@@ -416,33 +418,32 @@ pub async fn inpaint_page_clean(
                 let user_mask_str = user_mask_str.clone();
                 let models_str = models_str.clone();
                 async move {
-                    let mut client = WorkerClient::spawn(&python, &["-m", "comic_worker"])
+                    let evt = engine
+                        .image_workers
+                        .call_pooled(
+                            &python,
+                            &["-m", "comic_worker"],
+                            "image_heavy",
+                            1,
+                            WorkerRequest {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                method: "inpaint_page".into(),
+                                params: json!({
+                                    "image": image_str,
+                                    "out": out_str,
+                                    "auto_mask": auto_mask_str,
+                                    "user_mask": user_mask_str,
+                                    "use_user_mask_only": use_user_mask_only,
+                                    "models_dir": models_str,
+                                    "max_tile_size": max_tile_size,
+                                }),
+                            },
+                        )
                         .await
                         .map_err(|e| JobError::Retryable {
                             message: e.to_string(),
                             retry_after_secs: None,
                         })?;
-
-                    let evt = client
-                        .call(WorkerRequest {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            method: "inpaint_page".into(),
-                            params: json!({
-                                "image": image_str,
-                                "out": out_str,
-                                "auto_mask": auto_mask_str,
-                                "user_mask": user_mask_str,
-                                "use_user_mask_only": use_user_mask_only,
-                                "models_dir": models_str,
-                                "max_tile_size": max_tile_size,
-                            }),
-                        })
-                        .await
-                        .map_err(|e| JobError::Retryable {
-                            message: e.to_string(),
-                            retry_after_secs: None,
-                        })?;
-                    let _ = client.shutdown().await;
 
                     match evt {
                         WorkerEvent::Result { ok: true, data, .. } => Ok(data.to_string()),

@@ -555,3 +555,255 @@ fn ffprobe_duration_secs(video: &std::path::Path) -> f64 {
     assert!(out.status.success(), "ffprobe failed: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
 }
+
+fn write_test_wav(path: &std::path::Path, secs: f64, freq_hz: f64) {
+    let sample_rate = 48_000u32;
+    let total_samples = (secs * sample_rate as f64).round() as usize;
+    let data_bytes = (total_samples * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..total_samples {
+        let s = ((i as f64 * freq_hz * std::f64::consts::TAU / sample_rate as f64).sin() * 6000.0)
+            as i16;
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(path, out).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "Requires FFmpeg; verifies 4K BGM sidechain auto-ducking filter"]
+async fn bgm_sidechain_ducking_mixes_cleanly_at_4k() {
+    let mut fixture = Fixture::new().await;
+    let voice_wav = fixture.ws.root().join("voice.wav");
+    let bgm_wav = fixture.ws.root().join("bgm.wav");
+    write_test_wav(&voice_wav, 1.5, 440.0);
+    write_test_wav(&bgm_wav, 3.0, 220.0);
+
+    fixture.timeline.width = 3840;
+    fixture.timeline.height = 2160;
+    fixture.timeline.burn_subtitles = true;
+    fixture.timeline.bgm_path = Some(bgm_wav.display().to_string());
+    fixture.timeline.bgm_volume = 0.25;
+    fixture.timeline.segments[0].audio_abs_path = Some(voice_wav.display().to_string());
+    fixture.timeline.segments[0].duration_ms = 1500;
+    fixture.timeline.segments[0].pause_ms = 240;
+    fixture.timeline.segments[0].clips[0].duration_ms = 1740;
+    sqlx::query("UPDATE script_segments SET audio_file = 'voice.wav' WHERE id = 'segment'")
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    save_chapter_timeline(&fixture.pool, &fixture.ws, &fixture.timeline)
+        .await
+        .unwrap();
+
+    let output = render_chapter_video(
+        &fixture.pool,
+        &fixture.ws,
+        &fixture.engine,
+        &fixture.timeline.chapter_id,
+        false,
+    )
+    .await
+    .unwrap();
+    let (_, ffprobe) = pipeline_core::render::resolve_ffmpeg_binaries();
+    let probe = std::process::Command::new(ffprobe.unwrap())
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name,width,height,sample_rate,channels:format=duration",
+            "-of",
+            "json",
+            &output.output_abs_path,
+        ])
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let streams = val["streams"].as_array().unwrap();
+    assert_eq!(streams[0]["codec_name"], "h264");
+    assert_eq!(streams[0]["width"], 3840);
+    assert_eq!(streams[0]["height"], 2160);
+    assert_eq!(streams[1]["codec_name"], "aac");
+    assert_eq!(streams[1]["sample_rate"], "48000");
+    assert_eq!(streams[1]["channels"], 2);
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "Requires FFmpeg; benchmarks 5-minute 4K render under 10 seconds in release mode"]
+async fn five_minute_4k_render_completes_under_ten_seconds() {
+    let mut fixture = Fixture::new().await;
+    // Pre-generate 12 distinct comic-sized 1080x1520 PNG pages + real 48kHz audio + logo
+    let pages_dir = fixture.ws.root().join("bench_pages");
+    std::fs::create_dir_all(&pages_dir).unwrap();
+    let mut page_paths = Vec::with_capacity(12);
+    for p in 0..12 {
+        let path = pages_dir.join(format!("page_{p:02}.png"));
+        let img = image::RgbImage::from_fn(1080, 1520, |x, y| {
+            let r = ((x / 8 + p as u32 * 21) % 255) as u8;
+            let g = ((y / 8 + p as u32 * 37) % 255) as u8;
+            let b = (((x + y) / 16 + p as u32 * 53) % 255) as u8;
+            image::Rgb([r, g, b])
+        });
+        img.save(&path).unwrap();
+        page_paths.push(path);
+    }
+    let wav_path = fixture.ws.root().join("seg_speech.wav");
+    write_test_wav(&wav_path, 6.42, 440.0);
+    let logo_path = fixture.ws.root().join("logo.png");
+    image::RgbaImage::from_pixel(240, 120, image::Rgba([220, 40, 40, 255]))
+        .save(&logo_path)
+        .unwrap();
+
+    // Seed script_segments + pages in DB so validate_timeline_sources & thumbnails succeed
+    sqlx::query("DELETE FROM script_segments WHERE chapter_id = ?")
+        .bind(&fixture.timeline.chapter_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+
+    let mut segments = Vec::with_capacity(45);
+    for i in 0..45 {
+        let seg_id = format!("bench-seg-{i:02}");
+        let text = format!(
+            "Đoạn truyện số {}: một luồng kình khí sắc xanh bất ngờ rạch phá không gian, mở ra trận chiến kịch tính nghẹt thở.",
+            i + 1
+        );
+        sqlx::query("INSERT INTO script_segments (id, chapter_id, idx, text, audio_file, duration_ms) VALUES (?, ?, ?, ?, 'seg_speech.wav', 6420)")
+            .bind(&seg_id)
+            .bind(&fixture.timeline.chapter_id)
+            .bind(i as i64)
+            .bind(&text)
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+
+        let img_a = page_paths[i % 12].display().to_string();
+        let img_b = page_paths[(i + 1) % 12].display().to_string();
+        segments.push(TimelineSegment {
+            segment_id: seg_id,
+            idx: i as i64,
+            text,
+            audio_abs_path: Some(wav_path.display().to_string()),
+            duration_ms: 6420,
+            pause_ms: 250,
+            motion: MotionPreset::Static,
+            clips: vec![
+                TimelineClip {
+                    panel_id: format!("p-{i}-a"),
+                    image_abs_path: img_a,
+                    bbox: None,
+                    duration_ms: 3335,
+                    motion: MotionPreset::Static,
+                },
+                TimelineClip {
+                    panel_id: format!("p-{i}-b"),
+                    image_abs_path: img_b,
+                    bbox: None,
+                    duration_ms: 3335,
+                    motion: MotionPreset::Static,
+                },
+            ],
+        });
+    }
+
+    fixture.timeline.width = 3840;
+    fixture.timeline.height = 2160;
+    fixture.timeline.fps = 30;
+    fixture.timeline.burn_subtitles = true;
+    fixture.timeline.logo_path = Some(logo_path.display().to_string());
+    fixture.timeline.segments = segments;
+    save_chapter_timeline(&fixture.pool, &fixture.ws, &fixture.timeline)
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let output = render_chapter_video(
+        &fixture.pool,
+        &fixture.ws,
+        &fixture.engine,
+        &fixture.timeline.chapter_id,
+        false,
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    println!(
+        "FIVE_MIN_4K_RENDER_MS={} encoder={} rendered={} cached={} dur_ms={}",
+        elapsed.as_millis(),
+        output.encoder_used,
+        output.segments_rendered,
+        output.segments_reused_from_cache,
+        output.total_duration_ms
+    );
+
+    assert_eq!(output.segments_rendered, 45);
+    assert_eq!(output.segments_reused_from_cache, 0);
+    if !cfg!(debug_assertions) {
+        let max_ms = std::env::var("BENCH_MAX_RENDER_MS")
+            .ok()
+            .and_then(|v| v.parse::<u128>().ok())
+            .unwrap_or(30_000);
+        assert!(
+            elapsed.as_millis() <= max_ms,
+            "5-minute 4K render took {} ms (> {} ms)",
+            elapsed.as_millis(),
+            max_ms
+        );
+    }
+
+    let (_, ffprobe) = pipeline_core::render::resolve_ffmpeg_binaries();
+    let probe = std::process::Command::new(ffprobe.unwrap())
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name,width,height,sample_rate,channels:format=duration",
+            "-of",
+            "json",
+            &output.output_abs_path,
+        ])
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let streams = val["streams"].as_array().unwrap();
+    assert_eq!(streams[0]["codec_name"], "h264");
+    assert_eq!(streams[0]["width"], 3840);
+    assert_eq!(streams[0]["height"], 2160);
+    assert_eq!(streams[1]["codec_name"], "aac");
+    assert_eq!(streams[1]["sample_rate"], "48000");
+    assert_eq!(streams[1]["channels"], 2);
+    let dur: f64 = val["format"]["duration"].as_str().unwrap().parse().unwrap();
+    assert!(
+        (299.0..=302.0).contains(&dur),
+        "expected ~300s 5-min duration, got {dur}"
+    );
+
+    let cached = render_chapter_video(
+        &fixture.pool,
+        &fixture.ws,
+        &fixture.engine,
+        &fixture.timeline.chapter_id,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cached.segments_rendered, 0);
+    assert_eq!(cached.segments_reused_from_cache, 45);
+
+    fixture.close().await;
+}

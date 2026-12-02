@@ -16,11 +16,6 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from comic_worker import __version__
-from comic_worker.inpaint import inpaint_page
-from comic_worker.panels import split_panels
-from comic_worker.text_detect import detect_and_ocr_page
-from comic_worker.tts_local import synthesize_local_tts, list_local_tts_voices
-from comic_worker.thumbnails import compose_thumbnails
 
 logger = logging.getLogger("comic_worker")
 
@@ -65,6 +60,8 @@ def handle_ping(_params: dict[str, Any]) -> dict[str, Any]:
 
 
 def handle_split_panels(params: dict[str, Any]) -> dict[str, Any]:
+    from comic_worker.panels import split_panels
+
     image_path = Path(params["image"])
     reading_dir = str(params.get("reading_dir", "rtl"))
     panels = split_panels(image_path, reading_dir=reading_dir)
@@ -74,17 +71,21 @@ def handle_split_panels(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def handle_ocr_page(params: dict[str, Any]) -> dict[str, Any]:
+    from comic_worker.text_detect import detect_and_ocr_page
+
     image_path = Path(params["image"])
     out_path = Path(params["out"])
     mask_out = Path(params.get("mask_out") or out_path.with_suffix(".mask.png"))
     lang = str(params.get("lang", "auto"))
     panels = params.get("panels") or []
+    models_dir = Path(params["models_dir"]) if params.get("models_dir") else None
 
     res = detect_and_ocr_page(
         image_path=image_path,
         mask_out_path=mask_out,
         panels=panels,
         lang=lang,
+        models_dir=models_dir,
     )
     payload = {
         "image": str(image_path),
@@ -102,6 +103,8 @@ def handle_ocr_page(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def handle_inpaint_page(params: dict[str, Any]) -> dict[str, Any]:
+    from comic_worker.inpaint import inpaint_page
+
     image_path = Path(params["image"])
     out_path = Path(params["out"])
     auto_mask = Path(params["auto_mask"]) if params.get("auto_mask") else None
@@ -122,6 +125,8 @@ def handle_inpaint_page(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def handle_tts_synthesize(params: dict[str, Any]) -> dict[str, Any]:
+    from comic_worker.tts_local import synthesize_local_tts
+
     text = str(params["text"])
     out_path = Path(params["out"])
     voice = str(params.get("voice", "default"))
@@ -133,28 +138,40 @@ def handle_tts_synthesize(params: dict[str, Any]) -> dict[str, Any]:
         speed=speed,
         pitch=float(params.get("pitch", 0.0)),
         volume=float(params.get("volume", 1.0)),
+        skip_wav_convert=bool(params.get("skip_wav_convert", False)),
     )
 
 
+def handle_compose_thumbnails(params: dict[str, Any]) -> dict[str, Any]:
+    from comic_worker.thumbnails import compose_thumbnails
+
+    return compose_thumbnails(params)
+
+
+def handle_tts_list_voices(params: dict[str, Any]) -> dict[str, Any]:
+    from comic_worker.tts_local import list_local_tts_voices
+
+    return list_local_tts_voices(str(params.get("engine", "edge")))
+
+
 METHODS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
-    "compose_thumbnails": compose_thumbnails,
+    "compose_thumbnails": handle_compose_thumbnails,
     "ping": handle_ping,
     "split_panels": handle_split_panels,
     "ocr_page": handle_ocr_page,
     "inpaint_page": handle_inpaint_page,
     "tts_synthesize": handle_tts_synthesize,
-    "tts_list_voices": lambda params: list_local_tts_voices(str(params.get("engine", "edge"))),
+    "tts_list_voices": handle_tts_list_voices,
 }
 
 
 def run_loop(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
-    device, vram_free_mb = detect_device()
     emit(
         stdout,
         {
             "event": "ready",
-            "device": device,
-            "vram_free_mb": vram_free_mb,
+            "device": "cpu",
+            "vram_free_mb": None,
             "worker_version": __version__,
         },
     )

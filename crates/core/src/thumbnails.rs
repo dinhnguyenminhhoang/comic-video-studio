@@ -4,7 +4,6 @@ use crate::job::{JobEngine, JobError, ResourceKind};
 use crate::models::{PanelBbox, PipelineStep, WorkerEvent, WorkerRequest};
 use crate::story::load_story_material;
 use crate::timeline::chapter_render_dir;
-use crate::worker::WorkerClient;
 use crate::workspace::{Workspace, sha256_hex, write_atomic};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
@@ -259,23 +258,22 @@ pub async fn generate_chapter_thumbnails(
             ResourceKind::Cpu,
             |_| async {
                 let work: Result<String> = async {
-                    let mut worker = tokio::time::timeout(
-                        Duration::from_secs(30),
-                        WorkerClient::spawn(&python, &["-m", "comic_worker"]),
+                    let event = tokio::time::timeout(
+                        Duration::from_secs(180),
+                        engine.image_workers.call_pooled(
+                            &python,
+                            &["-m", "comic_worker"],
+                            "image_heavy",
+                            1,
+                            WorkerRequest {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                method: "compose_thumbnails".into(),
+                                params: params.clone(),
+                            },
+                        ),
                     )
                     .await
-                    .context("Khởi động worker thumbnail quá thời gian chờ.")??;
-                    let response = tokio::time::timeout(
-                        Duration::from_secs(180),
-                        worker.call(WorkerRequest {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            method: "compose_thumbnails".into(),
-                            params: params.clone(),
-                        }),
-                    )
-                    .await;
-                    let _ = worker.shutdown().await;
-                    let event = response.context("Tạo thumbnail quá thời gian chờ.")??;
+                    .context("Tạo thumbnail quá thời gian chờ.")??;
                     let data = match event {
                         WorkerEvent::Result { ok: true, data, .. } => data,
                         WorkerEvent::Error { msg, .. } => return Err(anyhow!(msg)),

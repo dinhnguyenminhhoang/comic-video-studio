@@ -64,7 +64,7 @@ function MemoryWorkspace({ series, chapter }: { series: Series; chapter: Chapter
   const save = async () => {
     if (!state) return;
     const document: MemoryDocument = { ...draft,
-      characters: draft.characters.map(c => ({ ...c, name: c.name.trim(), aliases: c.aliases.map(a => a.trim()).filter(Boolean) })),
+      characters: draft.characters.map(c => ({ ...c, name: c.name.trim(), appearance: (c.appearance ?? "").trim(), aliases: c.aliases.map(a => a.trim()).filter(Boolean) })),
       events: draft.events.map(s => s.trim()).filter(Boolean), open_threads: draft.open_threads.map(s => s.trim()).filter(Boolean),
     };
     await run(async () => { await tauriApi.saveStoryMemory(chapter.id, document, state.revision); await refresh(); if (active.current) setNotice("Đã lưu. Bộ nhớ các chương sau được đánh dấu cần cập nhật."); });
@@ -94,6 +94,16 @@ function MemoryWorkspace({ series, chapter }: { series: Series; chapter: Chapter
       if (failures.length) setError(failures.join("\n"));
     });
   };
+  const staleCount = state?.memories.filter(m => m.stale).length ?? 0;
+  const approveStale = async () => {
+    if (!state || staleCount === 0 || !await discard()) return;
+    if (!await confirmDialog({ title: "Duyệt nhanh bộ nhớ cũ", message: `Đánh dấu toàn bộ ${staleCount} chương bộ nhớ đang "Cần cập nhật" thành hợp lệ để AI dùng lại ngay mà không tốn lượt tạo lại?`, confirmLabel: "Duyệt dùng lại ngay" })) return;
+    await run(async () => {
+      const count = await tauriApi.approveStaleStoryMemories(series.id, state.revision);
+      await refresh();
+      if (active.current) setNotice(`Đã duyệt dùng lại ${count} chương bộ nhớ.`);
+    });
+  };
   const missingCount = useAppStore(s => s.chapters.filter(c => c.page_count > 0 && !state?.memories.some(m => m.chapter_id === c.id && !m.stale)).length);
   const ready = isTauriRuntime() && !!state;
   const names = [...new Set(draft.characters.flatMap(c => [c.name, ...c.aliases]).filter(Boolean))];
@@ -115,6 +125,7 @@ function MemoryWorkspace({ series, chapter }: { series: Series; chapter: Chapter
       <div className="flex flex-wrap gap-2">
         <button className={buttonClass} disabled={busy || !ready} onClick={generate}>{busy ? <Loader2 className="mr-1 inline h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="mr-1 inline h-3.5 w-3.5" />}{stored ? "Tạo lại chương này" : "Tạo bộ nhớ chương này"}</button>
         <button className={secondaryButtonClass} disabled={busy || !ready || missingCount === 0} onClick={backfill}>Tạo bù chương thiếu ({missingCount})</button>
+        {staleCount > 0 && <button className={secondaryButtonClass} disabled={busy || !ready} onClick={approveStale}>Duyệt lại chương cần cập nhật ({staleCount})</button>}
         <button className={secondaryButtonClass} disabled={busy || !isTauriRuntime()} onClick={async () => { if (await discard()) await run(refresh); }}>Tải lại</button>
         <button className={`${secondaryButtonClass} text-red-300`} disabled={busy || !ready || (!stored && !chapter.summary)} onClick={remove}><Trash2 className="mr-1 inline h-3.5 w-3.5" />Xóa bộ nhớ</button>
       </div>
@@ -141,11 +152,11 @@ function MemoryWorkspace({ series, chapter }: { series: Series; chapter: Chapter
       {tab === "characters" && <>
         <p className="text-sm text-zinc-400">Thông tin mới được xác nhận trong chương này. Chỉ thêm bí danh khi chắc chắn đó là cùng một người.</p>
         {draft.characters.map((c,i) => <div key={i} className={cardClass}>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{([['name','Tên nhân vật'],['faction','Phe / Thế lực'],['status','Trạng thái'],['personality','Tính cách'],['speech_style','Cách nói']] as const).map(([field,label]) => <label key={field} className="space-y-1 text-xs text-zinc-400">{label}<input className={inputClass} maxLength={500} value={c[field]} onChange={e => update({ characters: draft.characters.map((x,n) => n === i ? { ...x, [field]: e.target.value } : x) })} /></label>)}
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{([['name','Tên nhân vật'],['appearance','Ngoại hình'],['faction','Phe / Thế lực'],['status','Trạng thái'],['personality','Tính cách'],['speech_style','Cách nói']] as const).map(([field,label]) => <label key={field} className="space-y-1 text-xs text-zinc-400">{label}<input className={inputClass} maxLength={500} value={c[field] ?? ""} onChange={e => update({ characters: draft.characters.map((x,n) => n === i ? { ...x, [field]: e.target.value } : x) })} /></label>)}
             <label className="space-y-1 text-xs text-zinc-400">Bí danh (cách nhau bằng dấu phẩy)<input className={inputClass} value={c.aliases.join(",")} onChange={e => update({ characters: draft.characters.map((x,n) => n === i ? { ...x, aliases: e.target.value.split(",") } : x) })} /></label>
           </div><button className="text-xs text-red-300" onClick={() => update({ characters: draft.characters.filter((_,n) => n !== i) })}>Xóa dữ kiện nhân vật</button>
         </div>)}
-        <button className={secondaryButtonClass} disabled={draft.characters.length >= 24} onClick={() => update({ characters: [...draft.characters,{ name:"", aliases:[], faction:"", status:"", personality:"", speech_style:"" }] })}><Plus className="mr-1 inline h-3.5 w-3.5" />Thêm nhân vật vào bộ nhớ</button>
+        <button className={secondaryButtonClass} disabled={draft.characters.length >= 24} onClick={() => update({ characters: [...draft.characters,{ name:"", aliases:[], faction:"", status:"", personality:"", speech_style:"", appearance:"" }] })}><Plus className="mr-1 inline h-3.5 w-3.5" />Thêm nhân vật vào bộ nhớ</button>
       </>}
       {tab === "relationships" && <>
         <p className="text-sm text-zinc-400">Quan hệ có hướng: cách nhân vật bên trái tự xưng và gọi nhân vật bên phải.</p>

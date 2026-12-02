@@ -4,15 +4,16 @@ use crate::Workspace;
 use crate::ai::pipeline::{RunMode, run_generate_script_configured};
 use crate::db::{SqlitePool, list_script_segments};
 use crate::job::JobEngine;
-use crate::models::{ScriptSegmentRecord, TtsConfig};
+use crate::models::{ScriptSegmentRecord, TtsBackend, TtsConfig};
 use crate::tts::synthesize_segment_tts;
 use anyhow::{Result, anyhow};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-const POLL: Duration = Duration::from_secs(1);
+const POLL: Duration = Duration::from_millis(250);
 /// Several in a row means the speech engine is broken, not one segment.
 const MAX_FAILURES_IN_A_ROW: usize = 3;
 
@@ -88,48 +89,75 @@ async fn speak_segments(
     writing: &Writing,
 ) -> Option<String> {
     let mut attempted = HashSet::new();
+    let mut in_flight = HashSet::new();
+    let mut running = FuturesUnordered::new();
     let mut failures = 0;
     let mut last_pass = false;
     let mut last_error = None;
+    let max_parallel = if tts.backend == TtsBackend::Local {
+        1
+    } else {
+        4
+    };
     loop {
         let finished = writing.finished.is_cancelled();
-        if finished && !last_pass {
+        if finished && !last_pass && in_flight.is_empty() {
             last_pass = true;
             attempted.clear();
             failures = 0;
         }
         // After a failed script only what this run wrote is spoken, so the error shows soon.
         let include_earlier = finished && writing.succeeded.load(Ordering::Relaxed);
-        let next = match list_script_segments(pool, chapter_id).await {
-            Ok(segments) => segments.into_iter().find(|s| {
-                s.audio_file.is_none()
-                    && (include_earlier || !earlier.contains(&s.id))
-                    && !attempted.contains(&s.id)
-            }),
-            Err(error) => {
-                last_error = Some(error.to_string());
-                None
-            }
-        };
-        match next {
-            Some(segment) if failures < MAX_FAILURES_IN_A_ROW => {
-                attempted.insert(segment.id.clone());
-                match synthesize_segment_tts(pool, ws, engine, chapter_id, &segment.id, tts).await {
-                    Ok(_) => failures = 0,
-                    Err(error) => {
-                        failures += 1;
-                        tracing::warn!("Speech for segment {} failed: {error:#}", segment.id);
-                        last_error = Some(error.to_string());
+        if running.len() < max_parallel && failures < MAX_FAILURES_IN_A_ROW {
+            match list_script_segments(pool, chapter_id).await {
+                Ok(segments) => {
+                    for segment in segments {
+                        if running.len() >= max_parallel {
+                            break;
+                        }
+                        if segment.audio_file.is_none()
+                            && (include_earlier || !earlier.contains(&segment.id))
+                            && !attempted.contains(&segment.id)
+                            && !in_flight.contains(&segment.id)
+                        {
+                            let id = segment.id.clone();
+                            attempted.insert(id.clone());
+                            in_flight.insert(id.clone());
+                            running.push(async move {
+                                let res = synthesize_segment_tts(pool, ws, engine, chapter_id, &id, tts).await;
+                                (id, res)
+                            });
+                        }
                     }
                 }
-            }
-            _ if finished => return last_error,
-            _ => {
-                tokio::select! {
-                    _ = writing.finished.cancelled() => {}
-                    _ = tokio::time::sleep(POLL) => {}
+                Err(error) => {
+                    last_error = Some(error.to_string());
                 }
             }
+        }
+        if !running.is_empty() {
+            tokio::select! {
+                Some((id, res)) = running.next() => {
+                    in_flight.remove(&id);
+                    match res {
+                        Ok(_) => failures = 0,
+                        Err(error) => {
+                            failures += 1;
+                            tracing::warn!("Speech for segment {id} failed: {error:#}");
+                            last_error = Some(error.to_string());
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(POLL), if !finished && running.len() < max_parallel => {}
+            }
+            continue;
+        }
+        if finished && last_pass {
+            return last_error;
+        }
+        tokio::select! {
+            _ = writing.finished.cancelled() => {}
+            _ = tokio::time::sleep(POLL) => {}
         }
     }
 }

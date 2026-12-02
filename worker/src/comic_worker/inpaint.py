@@ -81,7 +81,20 @@ def _inpaint_tile_lama(session: Any, tile_bgr: np.ndarray, mask_u8: np.ndarray) 
 
 
 def _inpaint_tile_opencv(tile_bgr: np.ndarray, mask_u8: np.ndarray) -> np.ndarray:
-    return cv2.inpaint(tile_bgr, mask_u8, inpaintRadius=5, flags=cv2.INPAINT_TELEA)
+    """Fills uniform speech-bubble interiors cleanly; falls back to Navier-Stokes on textured art."""
+    mask_bin = (mask_u8 > 127).astype(np.uint8) * 255
+    ring = cv2.subtract(
+        cv2.dilate(mask_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)), iterations=1),
+        mask_bin,
+    )
+    if np.count_nonzero(ring) >= 16:
+        ring_pixels = tile_bgr[ring > 0]
+        if float(np.std(ring_pixels)) < 14.0:
+            fill_bgr = np.median(ring_pixels, axis=0).astype(np.uint8)
+            out = tile_bgr.copy()
+            out[mask_bin > 0] = fill_bgr
+            return out
+    return cv2.inpaint(tile_bgr, mask_bin, inpaintRadius=4, flags=cv2.INPAINT_NS)
 
 
 def _combine_masks(
@@ -185,9 +198,14 @@ def inpaint_page(
             if scale < 1.0:
                 cleaned_tile = cv2.resize(cleaned_tile, (tw, th), interpolation=cv2.INTER_CUBIC)
 
-            # Blend only masked pixels back to keep untouched artwork 100% crisp
-            alpha = (tile_mask > 127)[..., None]
-            result[y1:y2, x1:x2] = np.where(alpha, cleaned_tile, tile_img)
+            # Feathered alpha blend across mask edges while keeping untouched artwork 100% crisp
+            alpha_hard = (tile_mask > 127).astype(np.float32)
+            alpha_soft = cv2.GaussianBlur(alpha_hard, (3, 3), 0.7)[..., None]
+            blended = (
+                cleaned_tile.astype(np.float32) * alpha_soft
+                + tile_img.astype(np.float32) * (1.0 - alpha_soft)
+            )
+            result[y1:y2, x1:x2] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
             tiles_processed += 1
 
     out_path.parent.mkdir(parents=True, exist_ok=True)

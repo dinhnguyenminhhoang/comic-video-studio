@@ -7,7 +7,7 @@ use crate::secrets::{get_provider_api_key, redact_secrets};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use base64::Engine as _;
-use image::ImageFormat;
+use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use reqwest::Client;
 use serde::de::DeserializeOwned;
@@ -29,9 +29,9 @@ pub(crate) fn model_http_client() -> Result<Client> {
     Ok(CLIENT.get_or_init(|| client).clone())
 }
 
-/// Crops an optional panel bounding box from `image_path`, resizes longest edge <= 1024 px,
-/// and encodes as JPEG base64 (Plan Section 6).
-pub fn prepare_image_jpeg_base64(image_path: &Path, bbox: Option<&PanelBbox>) -> Result<String> {
+/// Crops an optional panel bounding box from `image_path`, resizes with Lanczos3
+/// (<= 1600 px, or <= 2048 px for tall webtoon strips), and encodes as high-detail Q92 JPEG bytes.
+pub fn prepare_image_jpeg_bytes(image_path: &Path, bbox: Option<&PanelBbox>) -> Result<Vec<u8>> {
     let mut img = image::open(image_path)
         .with_context(|| format!("Failed to open image for Vision: {}", image_path.display()))?;
 
@@ -47,20 +47,45 @@ pub fn prepare_image_jpeg_base64(image_path: &Path, bbox: Option<&PanelBbox>) ->
         }
     }
 
-    let max_dim = img.width().max(img.height());
-    if max_dim > 1024 {
-        let scale = 1024.0 / max_dim as f32;
-        let nw = ((img.width() as f32 * scale).round() as u32).max(1);
-        let nh = ((img.height() as f32 * scale).round() as u32).max(1);
-        img = img.resize(nw, nh, FilterType::Triangle);
+    let w = img.width().max(1);
+    let h = img.height().max(1);
+    let aspect = w.max(h) as f32 / w.min(h) as f32;
+    let max_limit = if aspect > 2.0 { 2048 } else { 1600 };
+    let max_dim = w.max(h);
+    if max_dim > max_limit {
+        let scale = max_limit as f32 / max_dim as f32;
+        let nw = ((w as f32 * scale).round() as u32).max(1);
+        let nh = ((h as f32 * scale).round() as u32).max(1);
+        img = img.resize(nw, nh, FilterType::Lanczos3);
     }
 
     let mut buf = Cursor::new(Vec::new());
-    img.to_rgb8().write_to(&mut buf, ImageFormat::Jpeg)?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(buf.get_ref()))
+    let rgb = img.to_rgb8();
+    let mut encoder = JpegEncoder::new_with_quality(&mut buf, 92);
+    encoder.encode_image(&rgb)?;
+    Ok(buf.into_inner())
+}
+
+/// Crops an optional panel bounding box from `image_path` and encodes as Q92 JPEG base64.
+pub fn prepare_image_jpeg_base64(image_path: &Path, bbox: Option<&PanelBbox>) -> Result<String> {
+    let bytes = prepare_image_jpeg_bytes(image_path, bbox)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 fn encode_part_image(path: &Path) -> Result<String> {
+    let is_jpg = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+    if is_jpg
+        && let Ok((w, h)) = image::image_dimensions(path)
+        && w <= 2048
+        && h <= 2048
+        && let Ok(bytes) = std::fs::read(path)
+        && bytes.starts_with(&[0xFF, 0xD8])
+    {
+        return Ok(base64::engine::general_purpose::STANDARD.encode(bytes));
+    }
     prepare_image_jpeg_base64(path, None)
 }
 
@@ -900,5 +925,36 @@ mod tests {
             ),
             "https://oxy.portfolio-platform.store/api-proxy/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn prepare_image_jpeg_bytes_keeps_high_res_and_passthrough_skips_recompression() {
+        let root = std::env::temp_dir().join(format!("vision-prep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let wide_png = root.join("wide.png");
+        image::RgbImage::from_pixel(2400, 1200, image::Rgb([30, 120, 210]))
+            .save(&wide_png)
+            .unwrap();
+        let wide_jpg_bytes = prepare_image_jpeg_bytes(&wide_png, None).unwrap();
+        assert!(wide_jpg_bytes.starts_with(&[0xFF, 0xD8]));
+        let wide_dec = image::load_from_memory(&wide_jpg_bytes).unwrap();
+        assert_eq!((wide_dec.width(), wide_dec.height()), (1600, 800));
+
+        let tall_png = root.join("tall.png");
+        image::RgbImage::from_pixel(900, 2400, image::Rgb([200, 80, 40]))
+            .save(&tall_png)
+            .unwrap();
+        let tall_jpg_bytes = prepare_image_jpeg_bytes(&tall_png, None).unwrap();
+        let tall_dec = image::load_from_memory(&tall_jpg_bytes).unwrap();
+        assert_eq!((tall_dec.width(), tall_dec.height()), (768, 2048));
+
+        let cached_jpg = root.join("cached.jpg");
+        std::fs::write(&cached_jpg, &wide_jpg_bytes).unwrap();
+        let b64 = encode_part_image(&cached_jpg).unwrap();
+        let roundtrip = base64::engine::general_purpose::STANDARD.decode(&b64).unwrap();
+        assert_eq!(roundtrip, wide_jpg_bytes, "must pass JPEG through without double-compression");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -67,6 +67,8 @@ def _try_rapidocr(crop_bgr: np.ndarray) -> tuple[str, float]:
 
 
 _RAPIDOCR_INSTANCE: Any = None
+_CTD_SESSION: Any = None
+_CTD_MODEL_PATH: Path | None = None
 
 
 def _get_rapidocr_singleton(cls: Any) -> Any:
@@ -76,18 +78,43 @@ def _get_rapidocr_singleton(cls: Any) -> Any:
     return _RAPIDOCR_INSTANCE
 
 
-def _detect_regions_opencv(img: np.ndarray) -> tuple[list[tuple[int, int, int, int]], np.ndarray]:
-    """Heuristic detector for dark text strokes inside bright comic speech bubbles."""
-    h, w = img.shape[:2]
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+def _load_ctd_session(models_dir: Path | None) -> Any | None:
+    global _CTD_SESSION, _CTD_MODEL_PATH
+    if models_dir is None:
+        return None
+    candidate = models_dir / "comictextdetector.onnx"
+    if not candidate.is_file():
+        return None
+    if _CTD_SESSION is not None and _CTD_MODEL_PATH == candidate:
+        return _CTD_SESSION
+    try:
+        import onnxruntime as ort  # type: ignore[import-not-found]
 
-    # Identify bright interior areas (typical speech bubbles)
-    _, bright = cv2.threshold(gray, 225, 255, cv2.THRESH_BINARY)
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(bright, connectivity=8)
+        providers = [
+            p
+            for p in ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider")
+            if p in ort.get_available_providers()
+        ]
+        _CTD_SESSION = ort.InferenceSession(str(candidate), providers=providers)
+        _CTD_MODEL_PATH = candidate
+        return _CTD_SESSION
+    except Exception:
+        return None
 
-    text_mask = np.zeros((h, w), dtype=np.uint8)
-    boxes: list[tuple[int, int, int, int]] = []
+
+def _collect_bubble_text_regions(
+    gray: np.ndarray,
+    region_binary: np.ndarray,
+    dark_mode: bool,
+    w: int,
+    h: int,
+    text_mask: np.ndarray,
+    boxes: list[tuple[int, int, int, int]],
+) -> None:
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(region_binary, connectivity=8)
     page_area = w * h
+    min_bw, min_bh, min_area = (32, 24, 600) if dark_mode else (24, 20, 400)
+    max_area = page_area * (0.20 if dark_mode else 0.25)
 
     for label_id in range(1, num_labels):
         bx = int(stats[label_id, cv2.CC_STAT_LEFT])
@@ -96,30 +123,35 @@ def _detect_regions_opencv(img: np.ndarray) -> tuple[list[tuple[int, int, int, i
         bh = int(stats[label_id, cv2.CC_STAT_HEIGHT])
         area = int(stats[label_id, cv2.CC_STAT_AREA])
 
-        # Skip tiny noise and giant page-wide white margins
-        if bw < 24 or bh < 20 or area < 400 or area > page_area * 0.25:
+        if bw < min_bw or bh < min_bh or area < min_area or area > max_area:
             continue
-        # Exclude components touching the outer page edge (gutters/margins)
-        if bx <= 1 or by <= 1 or (bx + bw) >= w - 1 or (by + bh) >= h - 1:
+        if bx <= 2 or by <= 2 or (bx + bw) >= w - 2 or (by + bh) >= h - 2:
             continue
 
         comp_mask = (labels[by : by + bh, bx : bx + bw] == label_id).astype(np.uint8) * 255
-        # Fill holes inside the bubble to capture dark text strokes enclosed by white space
         contours, _ = cv2.findContours(comp_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         filled = np.zeros_like(comp_mask)
         cv2.drawContours(filled, contours, -1, 255, thickness=cv2.FILLED)
 
-        roi_gray = gray[by : by + bh, bx : bx + bw]
-        dark_in_bubble = ((roi_gray < 140) & (filled > 0)).astype(np.uint8) * 255
-        dark_pixels = int(np.count_nonzero(dark_in_bubble))
+        filled_count = int(np.count_nonzero(filled))
+        if filled_count == 0:
+            continue
+        if dark_mode and (filled_count / float(bw * bh)) < 0.45:
+            continue
 
-        # A real text bubble has meaningful dark text stroke density inside (1%..45%)
-        density = dark_pixels / float(max(1, int(np.count_nonzero(filled))))
-        if 0.01 <= density <= 0.45 and dark_pixels >= 16:
-            # Dilate text strokes slightly to build a clean inpaint mask
+        roi_gray = gray[by : by + bh, bx : bx + bw]
+        if dark_mode:
+            strokes = ((roi_gray > 175) & (filled > 0)).astype(np.uint8) * 255
+        else:
+            strokes = ((roi_gray < 145) & (filled > 0)).astype(np.uint8) * 255
+        stroke_pixels = int(np.count_nonzero(strokes))
+
+        density = stroke_pixels / float(filled_count)
+        min_density = 0.02 if dark_mode else 0.01
+        if min_density <= density <= 0.45 and stroke_pixels >= 16:
             dilated = cv2.dilate(
-                dark_in_bubble,
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+                strokes,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
                 iterations=1,
             )
             ys, xs = np.where(dilated > 0)
@@ -134,6 +166,21 @@ def _detect_regions_opencv(img: np.ndarray) -> tuple[list[tuple[int, int, int, i
                 text_mask[by : by + bh, bx : bx + bw], dilated
             )
 
+
+def _detect_regions_opencv(img: np.ndarray) -> tuple[list[tuple[int, int, int, int]], np.ndarray]:
+    """Heuristic detector for text strokes inside both bright and dark comic speech bubbles."""
+    h, w = img.shape[:2]
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+    _, bright = cv2.threshold(gray, 215, 255, cv2.THRESH_BINARY)
+    _, dark = cv2.threshold(gray, 48, 255, cv2.THRESH_BINARY_INV)
+
+    text_mask = np.zeros((h, w), dtype=np.uint8)
+    boxes: list[tuple[int, int, int, int]] = []
+
+    _collect_bubble_text_regions(gray, bright, False, w, h, text_mask, boxes)
+    _collect_bubble_text_regions(gray, dark, True, w, h, text_mask, boxes)
+
     boxes.sort(key=lambda b: (b[1], b[0]))
     return boxes, text_mask
 
@@ -143,13 +190,16 @@ def detect_and_ocr_page(
     mask_out_path: Path,
     panels: list[dict[str, Any]] | None = None,
     lang: str = "auto",
+    models_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Detects text regions, writes auto binary mask atomically, and optionally runs local OCR."""
     img = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
     if img is None:
         raise FileNotFoundError(f"Could not read image: {image_path}")
 
+    ctd = _load_ctd_session(models_dir)
     boxes, mask = _detect_regions_opencv(img)
+    detector_name = "ctd_onnx_plus_opencv_v2" if ctd is not None else "opencv_bubble_v2"
 
     mask_out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_mask = mask_out_path.with_suffix(".tmp.png")
@@ -177,5 +227,5 @@ def detect_and_ocr_page(
     return {
         "mask_path": str(mask_out_path),
         "regions": regions,
-        "detector": "opencv_bubble_v1",
+        "detector": detector_name,
     }

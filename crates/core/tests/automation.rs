@@ -1317,6 +1317,7 @@ async fn f_save_project_persists_valid_automation_settings() {
         logo_position: LogoPosition::BottomLeft,
         logo_opacity: 0.5,
         upload_drive: false,
+        ..AutomationSettings::default()
     };
     save_project(
         &env.pool,

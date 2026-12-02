@@ -1620,6 +1620,17 @@ pub(crate) async fn ensure_ai_speaker(
         "người dẫn chuyện",
         "người kể chuyện",
         "sfx",
+        "nhân vật",
+        "người nói",
+        "quần chúng",
+        "đám đông",
+        "thuộc hạ",
+        "nhân vật thuộc hạ",
+        "kẻ địch",
+        "đối thủ",
+        "nhóm người",
+        "người qua đường",
+        "tạp binh",
     ]
     .contains(&normalized.as_str())
     {
@@ -1651,6 +1662,32 @@ pub(crate) async fn ensure_ai_speaker(
         .collect::<Vec<_>>();
     if matches.len() == 1 {
         return Ok(Some(matches[0].get("id")));
+    }
+    if matches.is_empty()
+        && !crate::story_memory::is_generic_appearance_name(&name)
+        && normalized.split_whitespace().count() >= 2
+        && normalized.chars().count() >= 5
+    {
+        let suffix = format!(" {normalized}");
+        let suffix_matches = rows
+            .iter()
+            .filter(|row| {
+                let profile: crate::models::CharacterProfile =
+                    serde_json::from_str(&row.get::<String, _>("profile_json")).unwrap_or_default();
+                let check = |full: &str| {
+                    let norm_full = full
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase();
+                    norm_full.split_whitespace().count() >= 3 && norm_full.ends_with(&suffix)
+                };
+                check(&row.get::<String, _>("name")) || check(&profile.vietnamese_name)
+            })
+            .collect::<Vec<_>>();
+        if suffix_matches.len() == 1 {
+            return Ok(Some(suffix_matches[0].get("id")));
+        }
     }
     // Ambiguous aliases and fabricated IDs must not create a duplicate character.
     if !matches.is_empty()

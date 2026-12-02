@@ -252,15 +252,28 @@ async fn prepare_pages(
             .is_empty();
 
     if automation.split_panels && !analysed {
+        use futures_util::stream::{self, StreamExt};
+        let mut to_split = Vec::new();
         for (n, page) in pages.iter().enumerate() {
-            progress
-                .step("panel_split", format!("Trang {}/{total}", n + 1))
-                .await?;
             if db::list_panels(pool, &page.id).await?.is_empty()
                 && !step_was_done(pool, &chapter.id, PipelineStep::PanelSplit, Some(&page.id))
                     .await?
             {
-                split_page_panels(pool, ws, engine, &page.id, series.reading_dir).await?;
+                to_split.push((n, page.id.clone()));
+            }
+        }
+        if !to_split.is_empty() {
+            progress
+                .step("panel_split", format!("Tách khung {} trang", to_split.len()))
+                .await?;
+            let reading_dir = series.reading_dir;
+            let mut results = stream::iter(to_split.into_iter().map(|(_n, page_id)| async move {
+                split_page_panels(pool, ws, engine, &page_id, reading_dir).await
+            }))
+            .buffer_unordered(4);
+            while let Some(res) = results.next().await {
+                res?;
+                ensure!(!progress.cancel.is_cancelled(), "Đã hủy.");
             }
         }
     }
@@ -358,6 +371,9 @@ async fn prepare_timeline(
             .await;
     }
     let mut timeline = build_chapter_timeline(pool, ws, chapter_id).await?;
+    let (res_w, res_h) = automation.resolution.dimensions();
+    timeline.width = res_w;
+    timeline.height = res_h;
     for segment in &mut timeline.segments {
         segment.motion = automation.motion;
         for clip in &mut segment.clips {
@@ -453,6 +469,9 @@ async fn produce_chapter(
         "Chương chưa có đoạn kịch bản nào để tạo TTS."
     );
     for (n, segment) in segments.iter().enumerate() {
+        if segment.audio_file.is_some() {
+            continue;
+        }
         progress
             .step("tts", format!("Đoạn {}/{}", n + 1, segments.len()))
             .await?;

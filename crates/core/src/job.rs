@@ -182,6 +182,7 @@ pub struct JobEngine {
     chapter_operations: Arc<Mutex<HashMap<String, String>>>,
     cache_locks: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
     pub(crate) speech_workers: crate::worker::WorkerPool,
+    pub(crate) image_workers: crate::worker::WorkerPool,
 }
 
 /// Ownership spans an entire manual workflow or automatic chapter, not individual requests.
@@ -235,6 +236,7 @@ impl JobEngine {
             chapter_operations: Arc::new(Mutex::new(HashMap::new())),
             cache_locks: Arc::new(Mutex::new(HashMap::new())),
             speech_workers: crate::worker::WorkerPool::default(),
+            image_workers: crate::worker::WorkerPool::default(),
         }
     }
 
