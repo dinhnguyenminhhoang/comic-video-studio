@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "comic-worker"
-version = "1.0.0"
+version = "1.1.0"
 description = "Local Python image processing worker (JSON Lines over stdin/stdout) for Comic Video Studio"
 requires-python = ">=3.11,<3.13"
 license = "MIT"

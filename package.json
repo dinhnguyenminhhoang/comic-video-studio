@@ -1,7 +1,7 @@
 {
   "name": "comic-video-studio",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Desktop app that turns comic chapters into Vietnamese videos",
   "license": "MIT",
   "author": "minhhoang",
