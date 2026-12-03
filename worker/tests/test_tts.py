@@ -136,7 +136,7 @@ def test_vieneu_preset_id_reaches_inference_and_audio_identity(tmp_path, monkeyp
 def test_clean_text_for_tts_normalizes_punctuation() -> None:
     raw = "**Trác Phàm** — 'Không thể nào...' hắn hét lên!! [cười]??"
     cleaned = tts_local._clean_text_for_tts(raw)
-    assert cleaned == "Trác Phàm , 'Không thể nào, ' hắn hét lên! cười ?"
+    assert cleaned == "Trác Phàm, 'Không thể nào, ' hắn hét lên! cười?"
 
 
 def test_vieneu_uses_stable_sampling_and_retries_crackly_or_silent_audio(tmp_path, monkeypatch) -> None:
@@ -182,7 +182,13 @@ def test_vieneu_uses_stable_sampling_and_retries_crackly_or_silent_audio(tmp_pat
     assert res["engine"] == "vieneu_tts"
     assert len(calls) == 3
     assert [c["temperature"] for c in calls] == [0.55, 0.45, 0.35]
-    assert all(c["top_k"] == 15 and c["top_p"] == 0.88 and c["repetition_penalty"] == 1.15 for c in calls)
+    assert all(
+        c["top_k"] == 15
+        and c["top_p"] == 0.88
+        and c["repetition_penalty"] == 1.15
+        and c["apply_watermark"] is False
+        for c in calls
+    )
     assert len(saved_peaks) == 1 and saved_peaks[0] <= 0.951
 
 
@@ -206,3 +212,92 @@ def test_vieneu_raises_when_all_attempts_produce_silent_audio(tmp_path, monkeypa
 
     with pytest.raises(RuntimeError, match="audio quá nhỏ hoặc câm"):
         synthesize_local_tts("Kiểm tra im lặng", tmp_path / "silent.wav", voice="vieneu:Ngọc Huyền")
+
+
+def test_audio_quality_guard_catches_empty_truncated_and_cutoff_waveforms() -> None:
+    import numpy as np
+
+    sr = 48_000
+    assert tts_local._audio_quality_issue(np.array([], dtype=np.float32), sr, "Xin chào") == "audio rỗng"
+
+    # 6 words in 0.70s (< 0.96s floor) -> truncated
+    t_short = np.linspace(0.0, 0.70, int(sr * 0.70), endpoint=False, dtype=np.float32)
+    short_speech = 0.4 * np.sin(2.0 * np.pi * 240.0 * t_short) * np.sin(np.pi * t_short / 0.70)
+    assert tts_local._audio_quality_issue(short_speech, sr, "Một hai ba bốn năm sáu") == "audio bị cụt bất thường"
+
+    # Modulated speech that cuts off loudly at the very end without trailing decay
+    t_cut = np.linspace(0.0, 1.2, int(sr * 1.2), endpoint=False, dtype=np.float32)
+    env = np.where((t_cut < 0.25) | ((t_cut > 0.45) & (t_cut < 0.70)) | (t_cut > 0.90), 0.5, 0.0)
+    abrupt_cut = (env * np.sin(2.0 * np.pi * 220.0 * t_cut)).astype(np.float32)
+    assert tts_local._audio_quality_issue(abrupt_cut, sr, "Một hai ba bốn") == "audio bị cắt cụt cuối câu"
+
+
+def test_vieneu_selects_best_fallback_and_recovers_long_text_via_sentence_split(tmp_path, monkeypatch) -> None:
+    import numpy as np
+
+    sr = 48_000
+    def make_clean(words: int) -> np.ndarray:
+        dur = max(1.1, words * 0.24)
+        n = int(sr * dur)
+        t = np.linspace(0.0, dur, n, endpoint=False, dtype=np.float32)
+        env = np.sin(np.pi * t / dur).astype(np.float32)
+        return (0.4 * env * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+
+    crackly = np.zeros(sr * 2, dtype=np.float32)
+    crackly[::8] = 0.8
+    crackly[1::8] = -0.8
+    t_cut = np.linspace(0.0, 1.5, int(sr * 1.5), endpoint=False, dtype=np.float32)
+    abrupt = (np.where(t_cut > 0.3, 0.4, 0.0) * np.sin(2.0 * np.pi * 220.0 * t_cut)).astype(np.float32)
+
+    # Case A: all attempts have non-fatal issues; best (lowest penalty) wins instead of attempt 0 (crackly)
+    saved_a: list[np.ndarray] = []
+    takes_a = [crackly, abrupt, crackly, crackly]
+
+    class FallbackVieneu:
+        sample_rate = sr
+        def list_preset_voices(self):
+            return [("Ngọc Huyền", "Ngọc Huyền")]
+        def infer(self, **kwargs):
+            return takes_a.pop(0)
+        def save(self, audio, path):
+            arr = np.asarray(audio, dtype=np.float32)
+            saved_a.append(arr)
+            with wave.open(str(path), "wb") as output:
+                output.setnchannels(1); output.setsampwidth(2); output.setframerate(sr)
+                output.writeframes((np.clip(arr, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes())
+
+    monkeypatch.setitem(sys.modules, "vieneu", SimpleNamespace(Vieneu=FallbackVieneu))
+    monkeypatch.setattr(tts_local, "_VIENEU_INSTANCE", FallbackVieneu())
+    tts_local.synthesize_local_tts("Một hai ba bốn năm", tmp_path / "best_fb.wav", voice="vieneu:Ngọc Huyền")
+    assert len(saved_a) == 1
+    # Abrupt cutoff (1.5s) was chosen over attempt 0 (crackly 2.0s)
+    assert len(saved_a[0]) == int(sr * 1.5)
+
+    # Case B: whole-text >120 chars fails 4 times, recovers cleanly by splitting sentences
+    long_text = (
+        "Trác Phàm khẽ nhếch mép cười lạnh trước sự ngạo mạn của đám trưởng lão trước mặt. "
+        "Chỉ trong nháy mắt, luồng hắc khí cuồn cuộn bùng phát khiến cả đại điện chấn động."
+    )
+    calls_b: list[str] = []
+
+    class SplitRecoverVieneu:
+        sample_rate = sr
+        def list_preset_voices(self):
+            return [("Ngọc Huyền", "Ngọc Huyền")]
+        def infer(self, **kwargs):
+            txt = kwargs["text"]
+            calls_b.append(txt)
+            if len(txt) > 120:
+                return crackly
+            return make_clean(len(txt.split()))
+        def save(self, audio, path):
+            arr = np.asarray(audio, dtype=np.float32)
+            with wave.open(str(path), "wb") as output:
+                output.setnchannels(1); output.setsampwidth(2); output.setframerate(sr)
+                output.writeframes((np.clip(arr, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes())
+
+    monkeypatch.setitem(sys.modules, "vieneu", SimpleNamespace(Vieneu=SplitRecoverVieneu))
+    monkeypatch.setattr(tts_local, "_VIENEU_INSTANCE", SplitRecoverVieneu())
+    res = tts_local.synthesize_local_tts(long_text, tmp_path / "split_ok.wav", voice="vieneu:Ngọc Huyền")
+    assert res["duration_ms"] > 5000
+    assert len(calls_b) == 6  # 4 whole-text fails + 2 clean sentences

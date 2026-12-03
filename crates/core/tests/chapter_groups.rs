@@ -2262,3 +2262,101 @@ integration_test!(
         assert!((duration(&media.probe(&env.video(&two)).await) - 3.0).abs() < 0.2);
     }
 );
+
+integration_test!(
+    merge_produces_continuous_aac_packets_without_boundary_silence_holes,
+    |env| {
+        let _slot = MEDIA_SLOTS.acquire().await.unwrap();
+        let media = Media::new();
+        let first = env.ws.root().join("seam/first.mp4");
+        let second = env.ws.root().join("seam/second.mp4");
+        media.clip(&first, "red", "160x96", 24, 1.2, true).await;
+        media.clip(&second, "blue", "160x96", 24, 1.2, true).await;
+        let output = env.ws.root().join("seam/merged.mp4");
+        timeout(
+            Duration::from_secs(25),
+            merge_videos(
+                &[
+                    MergePart::full("Ch1", first),
+                    MergePart::full("Ch2", second),
+                ],
+                &output,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let pkt_out = media
+            .run(
+                &media.ffprobe,
+                &[
+                    "-v".into(),
+                    "error".into(),
+                    "-select_streams".into(),
+                    "a:0".into(),
+                    "-show_packets".into(),
+                    "-show_entries".into(),
+                    "packet=pts_time".into(),
+                    "-of".into(),
+                    "json".into(),
+                    output.display().to_string(),
+                ],
+            )
+            .await;
+        let val: serde_json::Value = serde_json::from_slice(&pkt_out).unwrap();
+        let pkts = val["packets"].as_array().unwrap();
+        let expected_dt = 1024.0 / 48_000.0;
+        for win in pkts.windows(2) {
+            let t0: f64 = win[0]["pts_time"].as_str().unwrap().parse().unwrap();
+            let t1: f64 = win[1]["pts_time"].as_str().unwrap().parse().unwrap();
+            assert!(
+                ((t1 - t0) - expected_dt).abs() < 0.002,
+                "AAC packet PTS discontinuity at {t0:.4}s -> {t1:.4}s"
+            );
+        }
+
+        let dec_wav = env.ws.root().join("seam/merged_dec.wav");
+        media
+            .run(
+                &media.ffmpeg,
+                &[
+                    "-y".into(),
+                    "-v".into(),
+                    "error".into(),
+                    "-i".into(),
+                    output.display().to_string(),
+                    "-ar".into(),
+                    "48000".into(),
+                    "-ac".into(),
+                    "1".into(),
+                    "-c:a".into(),
+                    "pcm_s16le".into(),
+                    dec_wav.display().to_string(),
+                ],
+            )
+            .await;
+        let bytes = std::fs::read(&dec_wav).unwrap();
+        let data_off = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+        let samples: Vec<i16> = bytes[data_off..]
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        // Inspect [1.14s .. 1.26s] across the 1.2s boundary for any MDCT silence hole (> 10ms near-zero run).
+        let boundary = &samples[(1.14 * 48_000.0) as usize..(1.26 * 48_000.0) as usize];
+        let mut max_zero_run = 0usize;
+        let mut cur_run = 0usize;
+        for &s in boundary {
+            if s.abs() < 100 {
+                cur_run += 1;
+                max_zero_run = max_zero_run.max(cur_run);
+            } else {
+                cur_run = 0;
+            }
+        }
+        assert!(
+            max_zero_run < 480,
+            "unexpected {max_zero_run}-sample silence hole at chapter merge boundary"
+        );
+    }
+);

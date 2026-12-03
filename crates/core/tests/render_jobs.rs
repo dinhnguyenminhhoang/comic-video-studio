@@ -820,3 +820,218 @@ async fn five_minute_4k_render_completes_under_ten_seconds() {
 
     fixture.close().await;
 }
+
+#[tokio::test]
+#[ignore = "Requires FFmpeg; verifies continuous glitch-free audio across batches, intro/outro, and BGM"]
+async fn multi_batch_render_produces_glitch_free_continuous_audio_and_exact_video_sync() {
+    let mut fixture = Fixture::new().await;
+    let (ffmpeg_opt, ffprobe_opt) = pipeline_core::render::resolve_ffmpeg_binaries();
+    let ffmpeg = ffmpeg_opt.unwrap();
+    let ffprobe = ffprobe_opt.unwrap();
+
+    let intro_img = fixture.ws.root().join("intro_card.png");
+    let outro_img = fixture.ws.root().join("outro_card.png");
+    image::RgbImage::from_pixel(128, 96, image::Rgb([180, 70, 70]))
+        .save(&intro_img)
+        .unwrap();
+    image::RgbImage::from_pixel(128, 96, image::Rgb([70, 170, 90]))
+        .save(&outro_img)
+        .unwrap();
+
+    sqlx::query("DELETE FROM script_segments WHERE chapter_id = ?")
+        .bind(&fixture.timeline.chapter_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+
+    let img_path = fixture.ws.root().join("source.png").display().to_string();
+    let mut segments = Vec::with_capacity(8);
+    for i in 0..8 {
+        let seg_id = format!("cont-seg-{i:02}");
+        let wav_rel = format!("cont_seg_{i:02}.wav");
+        let wav_abs = fixture.ws.root().join(&wav_rel);
+        // Make actual WAV 950ms while segment metadata initially claims 900ms to test non-truncation.
+        write_test_wav(&wav_abs, 0.95, 300.0 + (i as f64) * 35.0);
+        let text = format!("Đoạn kiểm tra âm thanh liên tục số {}.", i + 1);
+        sqlx::query("INSERT INTO script_segments (id, chapter_id, idx, text, audio_file, duration_ms) VALUES (?, ?, ?, ?, ?, 900)")
+            .bind(&seg_id)
+            .bind(&fixture.timeline.chapter_id)
+            .bind(i as i64)
+            .bind(&text)
+            .bind(&wav_rel)
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        segments.push(TimelineSegment {
+            segment_id: seg_id,
+            idx: i as i64,
+            text,
+            audio_abs_path: Some(wav_abs.display().to_string()),
+            duration_ms: 900,
+            pause_ms: 150,
+            motion: MotionPreset::Static,
+            clips: vec![TimelineClip {
+                panel_id: format!("cont-p-{i:02}"),
+                image_abs_path: img_path.clone(),
+                bbox: None,
+                duration_ms: 1050,
+                motion: MotionPreset::Static,
+            }],
+        });
+    }
+
+    let bgm_wav = fixture.ws.root().join("bgm_loop.wav");
+    write_test_wav(&bgm_wav, 2.0, 180.0);
+
+    fixture.timeline.burn_subtitles = true;
+    fixture.timeline.intro = VideoCard {
+        enabled: true,
+        text: String::new(),
+        image_path: Some(intro_img.display().to_string()),
+        pause_ms: 1000,
+    };
+    fixture.timeline.outro = VideoCard {
+        enabled: true,
+        text: String::new(),
+        image_path: Some(outro_img.display().to_string()),
+        pause_ms: 1000,
+    };
+    fixture.timeline.segments = segments;
+
+    for with_bgm in [false, true] {
+        fixture.timeline.bgm_path = with_bgm.then(|| bgm_wav.display().to_string());
+        fixture.timeline.bgm_volume = 0.2;
+        save_chapter_timeline(&fixture.pool, &fixture.ws, &fixture.timeline)
+            .await
+            .unwrap();
+
+        let output = render_chapter_video(
+            &fixture.pool,
+            &fixture.ws,
+            &fixture.engine,
+            &fixture.timeline.chapter_id,
+            false,
+        )
+        .await
+        .unwrap();
+
+        // 1. Check audio & video stream durations match expected total_duration_ms
+        let stream_probe = std::process::Command::new(&ffprobe)
+            .hide_window()
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,duration:format=duration",
+                "-of",
+                "json",
+                &output.output_abs_path,
+            ])
+            .output()
+            .unwrap();
+        assert!(stream_probe.status.success());
+        let sval: serde_json::Value = serde_json::from_slice(&stream_probe.stdout).unwrap();
+        let streams = sval["streams"].as_array().unwrap();
+        let v_dur: f64 = streams
+            .iter()
+            .find(|s| s["codec_type"] == "video")
+            .unwrap()["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let a_dur: f64 = streams
+            .iter()
+            .find(|s| s["codec_type"] == "audio")
+            .unwrap()["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let fmt_dur: f64 = sval["format"]["duration"].as_str().unwrap().parse().unwrap();
+        let expected_s = output.total_duration_ms as f64 / 1000.0;
+        assert!(
+            (fmt_dur - expected_s).abs() < 0.08,
+            "with_bgm={with_bgm}: format duration {fmt_dur}s vs expected {expected_s}s"
+        );
+        assert!(
+            (v_dur - a_dur).abs() < 0.15,
+            "with_bgm={with_bgm}: video duration {v_dur}s diverged from audio {a_dur}s"
+        );
+
+        // 2. Check ZERO audio packet PTS discontinuities across the entire video
+        let pkt_probe = std::process::Command::new(&ffprobe)
+            .hide_window()
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_packets",
+                "-show_entries",
+                "packet=pts_time",
+                "-of",
+                "json",
+                &output.output_abs_path,
+            ])
+            .output()
+            .unwrap();
+        assert!(pkt_probe.status.success());
+        let pval: serde_json::Value = serde_json::from_slice(&pkt_probe.stdout).unwrap();
+        let pkts = pval["packets"].as_array().unwrap();
+        assert!(pkts.len() > 300);
+        let expected_dt = 1024.0 / 48_000.0;
+        for win in pkts.windows(2) {
+            let t0: f64 = win[0]["pts_time"].as_str().unwrap().parse().unwrap();
+            let t1: f64 = win[1]["pts_time"].as_str().unwrap().parse().unwrap();
+            let dt = t1 - t0;
+            assert!(
+                (dt - expected_dt).abs() < 0.002,
+                "with_bgm={with_bgm}: AAC packet PTS discontinuity at {t0:.4}s -> {t1:.4}s (dt={dt:.6}s)"
+            );
+        }
+
+        // 3. Decode PCM and check zero clipping + active audio near the end of every segment (no tail chop)
+        let dec_pcm = fixture.ws.root().join(format!("dec_{with_bgm}.wav"));
+        let dec_status = std::process::Command::new(&ffmpeg)
+            .hide_window()
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                &output.output_abs_path,
+                "-ar",
+                "48000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                &dec_pcm.display().to_string(),
+            ])
+            .status()
+            .unwrap();
+        assert!(dec_status.success());
+        let bytes = std::fs::read(&dec_pcm).unwrap();
+        let data_off = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+        let samples: Vec<i16> = bytes[data_off..]
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        let max_amp = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(max_amp < 32_000, "with_bgm={with_bgm}: audio clipped ({max_amp})");
+
+        // Each segment starts after 1.0s intro + i * 1.100s, and has 950ms speech -> check energy at +920ms
+        for i in 0..8 {
+            let check_center = ((1.0 + (i as f64) * 1.100 + 0.910) * 48_000.0) as usize;
+            let slice = &samples[check_center - 480..check_center + 480];
+            let peak = slice.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            assert!(
+                peak > 1500,
+                "with_bgm={with_bgm}: segment {i} tail at +910ms was cut off (peak={peak})"
+            );
+        }
+    }
+
+    fixture.close().await;
+}

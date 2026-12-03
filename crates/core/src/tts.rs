@@ -505,98 +505,334 @@ async fn synthesize_local_with_retry(engine: &JobEngine, text: &str, cfg: &TtsCo
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LoudnormStats {
-    pub input_i: String,
-    pub input_tp: String,
-    pub input_lra: String,
-    pub input_thresh: String,
-    pub offset: String,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FfmpegAudioCapabilities {
+    pub has_rubberband: bool,
+    pub has_soxr: bool,
 }
 
-fn parse_loudnorm_stats(stderr: &str) -> Option<LoudnormStats> {
-    let end = stderr.rfind('}')?;
-    let start = stderr[..end].rfind('{')?;
-    let val: serde_json::Value = serde_json::from_str(&stderr[start..=end]).ok()?;
-    let finite_str = |key: &str| -> Option<String> {
-        let raw = val.get(key)?.as_str()?.trim().to_string();
-        let parsed = raw.parse::<f64>().ok()?;
-        parsed.is_finite().then_some(raw)
+pub(crate) fn detect_ffmpeg_audio_capabilities(ffmpeg: &Path) -> FfmpegAudioCapabilities {
+    static CAPS_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, FfmpegAudioCapabilities>>,
+    > = std::sync::OnceLock::new();
+
+    let key = ffmpeg.to_path_buf();
+    if let Some(cached) = CAPS_CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .get(&key)
+        .copied()
+    {
+        return cached;
+    }
+
+    let has_rubberband = std::process::Command::new(ffmpeg)
+        .hide_window()
+        .args(["-hide_banner", "-filters"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|line| line.contains(" rubberband "))
+        });
+
+    let has_soxr = std::process::Command::new(ffmpeg)
+        .hide_window()
+        .args(["-hide_banner", "-buildconf"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("--enable-libsoxr"));
+
+    let caps = FfmpegAudioCapabilities {
+        has_rubberband,
+        has_soxr,
     };
-    Some(LoudnormStats {
-        input_i: finite_str("input_i")?,
-        input_tp: finite_str("input_tp")?,
-        input_lra: finite_str("input_lra")?,
-        input_thresh: finite_str("input_thresh")?,
-        offset: finite_str("target_offset")?,
+    CAPS_CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(key, caps);
+    caps
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct LoudnessMeasurement {
+    pub input_i: Option<f64>,
+    pub input_tp: Option<f64>,
+    pub mean_volume: Option<f64>,
+    pub max_volume: Option<f64>,
+}
+
+fn parse_volumedetect_db(stderr: &str, key: &str) -> Option<f64> {
+    let line = stderr.lines().rfind(|l| l.contains(key))?;
+    let after = line.split(key).nth(1)?.trim();
+    let num_str = after.split_whitespace().next()?;
+    let val = num_str.parse::<f64>().ok()?;
+    val.is_finite().then_some(val)
+}
+
+pub(crate) fn parse_loudness_measurement(stderr: &str) -> Option<LoudnessMeasurement> {
+    let mut input_i = None;
+    let mut input_tp = None;
+
+    if let Some(end) = stderr.rfind('}') {
+        if let Some(start) = stderr[..end].rfind('{') {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stderr[start..=end]) {
+                let finite_num = |k: &str| -> Option<f64> {
+                    let parsed = val.get(k)?.as_str()?.trim().parse::<f64>().ok()?;
+                    parsed.is_finite().then_some(parsed)
+                };
+                if let Some(i) = finite_num("input_i").filter(|&v| v > -60.0) {
+                    input_i = Some(i);
+                }
+                input_tp = finite_num("input_tp");
+            }
+        }
+    }
+
+    let mean_volume = parse_volumedetect_db(stderr, "mean_volume:");
+    let max_volume = parse_volumedetect_db(stderr, "max_volume:");
+
+    if input_i.is_none() && input_tp.is_none() && mean_volume.is_none() && max_volume.is_none() {
+        return None;
+    }
+
+    Some(LoudnessMeasurement {
+        input_i,
+        input_tp,
+        mean_volume,
+        max_volume,
     })
 }
 
-fn build_ffmpeg_audio_pre_filter(cfg: &TtsConfig) -> String {
+pub(crate) fn build_ffmpeg_audio_pre_filter_with_caps(
+    cfg: &TtsConfig,
+    caps: FfmpegAudioCapabilities,
+) -> String {
     let local_vieneu = cfg.backend == TtsBackend::Local && is_vieneu_voice(&cfg.voice);
-    let mut filter = "aresample=48000,highpass=f=60,silenceremove=start_periods=1:start_silence=0.06:start_threshold=-45dB:detection=peak,areverse,silenceremove=start_periods=1:start_silence=0.06:start_threshold=-45dB:detection=peak,areverse,afade=t=in:st=0:d=0.015".to_string();
+    let mut filter = if caps.has_soxr {
+        "aresample=48000:resampler=soxr:precision=28,highpass=f=60".to_string()
+    } else {
+        "aresample=48000,highpass=f=60".to_string()
+    };
 
     if cfg.backend != TtsBackend::Local || local_vieneu {
         let has_pitch = cfg.pitch.abs() > 1e-4;
-        let ratio = 2.0_f32.powf(cfg.pitch / 12.0);
-        if has_pitch {
-            filter.push_str(&format!(",asetrate=48000*{ratio},aresample=48000"));
-        }
-        let mut tempo = if has_pitch { 1.0 / ratio } else { 1.0 };
-        if cfg.backend == TtsBackend::Gemini || local_vieneu {
-            tempo *= cfg.speed;
-        }
-        if (tempo - 1.0).abs() > 0.005 {
-            while tempo > 2.0 {
-                filter.push_str(",atempo=2.0");
-                tempo /= 2.0;
+        let pitch_ratio = 2.0_f32.powf(cfg.pitch / 12.0);
+        let tempo = if cfg.backend == TtsBackend::Gemini || local_vieneu {
+            cfg.speed
+        } else {
+            1.0
+        };
+        let has_tempo = (tempo - 1.0).abs() > 0.005;
+
+        if caps.has_rubberband && (has_pitch || has_tempo) {
+            filter.push_str(&format!(
+                ",rubberband=tempo={tempo:.5}:pitch={pitch_ratio:.6}:formant=preserved:transients=crisp:window=short:pitchq=quality"
+            ));
+        } else {
+            if has_pitch {
+                filter.push_str(&format!(",asetrate=48000*{pitch_ratio},aresample=48000"));
             }
-            while tempo < 0.5 {
-                filter.push_str(",atempo=0.5");
-                tempo /= 0.5;
+            let mut effective_tempo = if has_pitch { 1.0 / pitch_ratio } else { 1.0 };
+            if cfg.backend == TtsBackend::Gemini || local_vieneu {
+                effective_tempo *= cfg.speed;
             }
-            filter.push_str(&format!(",atempo={tempo}"));
+            if (effective_tempo - 1.0).abs() > 0.005 {
+                while effective_tempo > 2.0 {
+                    filter.push_str(",atempo=2.0");
+                    effective_tempo /= 2.0;
+                }
+                while effective_tempo < 0.5 {
+                    filter.push_str(",atempo=0.5");
+                    effective_tempo /= 0.5;
+                }
+                filter.push_str(&format!(",atempo={effective_tempo}"));
+            }
         }
     }
 
-    // Broadcast vocal warmth & clarity + soft-knee dynamics before loudness normalization.
-    filter.push_str(",equalizer=f=220:t=q:w=1.2:g=1.2,equalizer=f=3200:t=q:w=1.4:g=1.5,acompressor=threshold=-20dB:ratio=2.2:attack=15:release=120:makeup=1.5");
     filter
 }
 
-/// Builds the FFmpeg audio filter graph:
-/// 48 kHz cleanup + optional single-pass pitch/speed adjustment -> studio EQ/comp -> 2-pass linear or 1-pass loudnorm (-16 LUFS) -> volume/limiter.
-pub(crate) fn build_ffmpeg_audio_filter_with_loudnorm(
+/// Builds the Mastering v3 FFmpeg audio filter graph:
+/// High-precision 48 kHz + rumble highpass + formant-preserving rubberband -> strict linear gain -> lookahead limiter (-1.0 dBFS).
+pub(crate) fn build_ffmpeg_master_filter(
     cfg: &TtsConfig,
-    measured: Option<&LoudnormStats>,
+    caps: FfmpegAudioCapabilities,
+    measurement: Option<&LoudnessMeasurement>,
 ) -> String {
-    let mut filter = build_ffmpeg_audio_pre_filter(cfg);
+    let mut filter = build_ffmpeg_audio_pre_filter_with_caps(cfg, caps);
 
-    // Normalize loudness AFTER pitch/tempo warping so peaks and perceived loudness stay uniform.
-    if let Some(m) = measured {
-        filter.push_str(&format!(
-            ",loudnorm=I=-16:TP=-1.5:LRA=9:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true,aresample=48000",
-            m.input_i, m.input_tp, m.input_lra, m.input_thresh, m.offset
-        ));
-    } else {
-        filter.push_str(",loudnorm=I=-16:TP=-1.5:LRA=9,aresample=48000");
-    }
-
-    if (cfg.volume - 1.0).abs() > 0.001 {
-        filter.push_str(&format!(",volume={}", cfg.volume));
-        if cfg.volume > 1.0 {
-            filter.push_str(",alimiter=limit=0.95:attack=5:release=50");
+    let base_gain_db = if let Some(m) = measurement {
+        if let Some(i) = m.input_i {
+            (-16.0 - i).clamp(-12.0, 10.0)
+        } else if let Some(mean) = m.mean_volume {
+            (-19.0 - mean).clamp(-12.0, 10.0)
+        } else {
+            0.0
         }
+    } else {
+        0.0
+    };
+
+    if cfg.volume <= 0.0001 {
+        filter.push_str(",volume=0");
+    } else {
+        let total_gain_db =
+            (base_gain_db + 20.0 * (cfg.volume as f64).log10()).clamp(-24.0, 16.0);
+        filter.push_str(&format!(
+            ",volume={total_gain_db:.2}dB,alimiter=limit=0.891:attack=5:release=60:level=disabled:latency=enabled"
+        ));
     }
+
     filter
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn build_ffmpeg_audio_filter(cfg: &TtsConfig) -> String {
-    build_ffmpeg_audio_filter_with_loudnorm(cfg, None)
+/// Pure-Rust speech-preserving edge trimmer and micro-fader for 16-bit PCM WAVs.
+/// Uses a -52 dBFS RMS threshold with 50 ms pre-pad / 80 ms post-pad and smooth half-cosine fades
+/// so soft Vietnamese onset consonants and trailing tones are never cut off.
+pub(crate) fn trim_and_fade_pcm16_wav(wav_bytes: &[u8]) -> Result<Vec<u8>> {
+    if wav_bytes.len() < 44 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
+        anyhow::bail!("Audio WAV không hợp lệ.");
+    }
+    let mut sample_rate: u32 = 0;
+    let mut channels: u16 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut audio_fmt: u16 = 0;
+    let mut data_slice: Option<&[u8]> = None;
+
+    let mut offset = 12usize;
+    while offset + 8 <= wav_bytes.len() {
+        let chunk_id = &wav_bytes[offset..offset + 4];
+        let chunk_len = u32::from_le_bytes([
+            wav_bytes[offset + 4],
+            wav_bytes[offset + 5],
+            wav_bytes[offset + 6],
+            wav_bytes[offset + 7],
+        ]) as usize;
+        let body_start = offset + 8;
+        let Some(body_end) = body_start.checked_add(chunk_len) else {
+            break;
+        };
+        if body_end > wav_bytes.len() {
+            break;
+        }
+        if chunk_id == b"fmt " && chunk_len >= 16 {
+            let b = &wav_bytes[body_start..body_end];
+            audio_fmt = u16::from_le_bytes([b[0], b[1]]);
+            channels = u16::from_le_bytes([b[2], b[3]]);
+            sample_rate = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            bits_per_sample = u16::from_le_bytes([b[14], b[15]]);
+        } else if chunk_id == b"data" {
+            data_slice = Some(&wav_bytes[body_start..body_end]);
+            break;
+        }
+        offset = body_end.saturating_add(chunk_len & 1);
+    }
+
+    let data = data_slice.ok_or_else(|| anyhow!("Audio WAV thiếu dữ liệu PCM."))?;
+    if audio_fmt != 1 || bits_per_sample != 16 || channels == 0 || sample_rate == 0 {
+        anyhow::bail!("Audio WAV không phải định dạng PCM 16-bit hợp lệ.");
+    }
+
+    let ch = channels as usize;
+    let block_align = ch * 2;
+    let total_frames = data.len() / block_align;
+    if total_frames == 0 {
+        anyhow::bail!("Audio WAV rỗng (0 mẫu).");
+    }
+
+    let mut samples: Vec<i16> = data[..total_frames * block_align]
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect();
+
+    let win_frames = ((sample_rate as usize) / 100).max(1);
+    let n_wins = total_frames / win_frames;
+    let thresh_rms = 0.002512_f64; // -52.0 dBFS
+
+    let mut first_active: Option<usize> = None;
+    let mut last_active: Option<usize> = None;
+    for w in 0..n_wins {
+        let f_start = w * win_frames;
+        let f_end = f_start + win_frames;
+        let mut sum_sq = 0.0_f64;
+        for f in f_start..f_end {
+            for c in 0..ch {
+                let s = samples[f * ch + c] as f64 / 32768.0;
+                sum_sq += s * s;
+            }
+        }
+        let rms = (sum_sq / (win_frames * ch) as f64).sqrt();
+        if rms >= thresh_rms {
+            if first_active.is_none() {
+                first_active = Some(w);
+            }
+            last_active = Some(w);
+        }
+    }
+
+    let min_keep_frames = ((sample_rate as usize) / 4).max(1); // 250 ms
+    let (start_frame, end_frame) =
+        if let (Some(fa), Some(la)) = (first_active, last_active) && total_frames > min_keep_frames {
+            let pre_pad = ((sample_rate as usize) * 50) / 1000;
+            let post_pad = ((sample_rate as usize) * 80) / 1000;
+            let mut s = (fa * win_frames).saturating_sub(pre_pad);
+            let mut e = ((la + 1) * win_frames + post_pad).min(total_frames);
+            if e.saturating_sub(s) < min_keep_frames {
+                let deficit = min_keep_frames - e.saturating_sub(s);
+                let add_before = (deficit / 2).min(s);
+                s -= add_before;
+                e = (e + (deficit - add_before)).min(total_frames);
+                if e.saturating_sub(s) < min_keep_frames {
+                    s = e.saturating_sub(min_keep_frames);
+                }
+            }
+            (s, e)
+        } else {
+            (0, total_frames)
+        };
+
+    let kept = &mut samples[start_frame * ch..end_frame * ch];
+    let kept_frames = end_frame - start_frame;
+    let fade_in_frames = (((sample_rate as usize) * 12) / 1000).min(kept_frames / 4);
+    let fade_out_frames = (((sample_rate as usize) * 18) / 1000).min(kept_frames / 4);
+
+    if fade_in_frames > 0 {
+        for f in 0..fade_in_frames {
+            let t = (f as f64 + 0.5) / fade_in_frames as f64;
+            let gain = 0.5 * (1.0 - (std::f64::consts::PI * t).cos());
+            for c in 0..ch {
+                kept[f * ch + c] = (kept[f * ch + c] as f64 * gain).round() as i16;
+            }
+        }
+    }
+    if fade_out_frames > 0 {
+        for f in 0..fade_out_frames {
+            let t = (f as f64 + 0.5) / fade_out_frames as f64;
+            let gain = 0.5 * (1.0 + (std::f64::consts::PI * t).cos());
+            let frame_idx = kept_frames - fade_out_frames + f;
+            for c in 0..ch {
+                kept[frame_idx * ch + c] =
+                    (kept[frame_idx * ch + c] as f64 * gain).round() as i16;
+            }
+        }
+    }
+
+    let mut pcm_bytes = Vec::with_capacity(kept.len() * 2);
+    for &s in kept.iter() {
+        pcm_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    Ok(wrap_pcm16_as_wav(&pcm_bytes, sample_rate, channels))
 }
 
-/// Post-processes raw audio with FFmpeg: 48 kHz mono, silence trim, studio EQ/dynamics, 2-pass linear loudnorm (-16 LUFS).
+/// Post-processes raw audio with FFmpeg Mastering v3:
+/// 48 kHz soxr + 60 Hz highpass + formant-preserving rubberband -> 2-pass linear gain + -1.0 dBFS lookahead limiter -> Rust -52 dBFS speech-preserving edge trim & cosine fade.
 /// If FFmpeg is not yet installed on the machine, copies the raw WAV cleanly as-is.
 async fn postprocess_wav_with_ffmpeg(
     raw_wav: &Path,
@@ -620,15 +856,16 @@ async fn postprocess_wav_with_ffmpeg(
         return Ok(());
     };
 
+    let caps = detect_ffmpeg_audio_capabilities(&ffmpeg);
     let tmp_out = final_wav.with_extension("tmp.wav");
     if let Some(parent) = tmp_out.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    // Pass 1: measure true integrated loudness for distortion-free linear normalization.
+    // Pass 1: measure true integrated loudness + volumedetect fallback (handles < 1s clips cleanly).
+    let pre_filter = build_ffmpeg_audio_pre_filter_with_caps(cfg, caps);
     let measure_filter = format!(
-        "{},loudnorm=I=-16:TP=-1.5:LRA=9:print_format=json",
-        build_ffmpeg_audio_pre_filter(cfg)
+        "{pre_filter},volumedetect,loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json"
     );
     let mut measure_cmd = Command::new(&ffmpeg);
     measure_cmd.hide_window();
@@ -638,7 +875,7 @@ async fn postprocess_wav_with_ffmpeg(
         .args(["-af", &measure_filter, "-f", "null", "-"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let measured = match measure_cmd.spawn() {
+    let measurement = match measure_cmd.spawn() {
         Ok(child) => {
             let _pg = ProcessGroup::new().ok().inspect(|pg| {
                 if let Some(pid) = child.id() {
@@ -650,12 +887,12 @@ async fn postprocess_wav_with_ffmpeg(
                 .await
                 .ok()
                 .filter(|o| o.status.success())
-                .and_then(|o| parse_loudnorm_stats(&String::from_utf8_lossy(&o.stderr)))
+                .and_then(|o| parse_loudness_measurement(&String::from_utf8_lossy(&o.stderr)))
         }
         Err(_) => None,
     };
 
-    let filter = build_ffmpeg_audio_filter_with_loudnorm(cfg, measured.as_ref());
+    let filter = build_ffmpeg_master_filter(cfg, caps, measurement.as_ref());
     let mut cmd = Command::new(&ffmpeg);
     cmd.hide_window();
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
@@ -694,7 +931,10 @@ async fn postprocess_wav_with_ffmpeg(
         ));
     }
 
-    std::fs::rename(&tmp_out, final_wav)?;
+    let raw_processed = std::fs::read(&tmp_out)?;
+    let _ = std::fs::remove_file(&tmp_out);
+    let trimmed = trim_and_fade_pcm16_wav(&raw_processed)?;
+    write_atomic(final_wav, &trimmed)?;
     Ok(())
 }
 
@@ -969,7 +1209,7 @@ pub async fn synthesize_segment_tts(
     } = resolve_tts_connection(&settings, cfg.backend)?;
     let key = sha256_hex(
         json!({
-            "tts": tts_cache_key(&spoken_text, &cfg), "mastering": "studio_v2",
+            "tts": tts_cache_key(&spoken_text, &cfg), "mastering": "studio_v3_clean",
             "audio_mode": mode, "speaker": seg.speaker_id,
             "emotion": seg.emotion, "pronunciations": series.project_settings.pronunciations,
             "provider_connection": connection_json,
@@ -1122,7 +1362,7 @@ pub async fn synthesize_card_tts(
     let key = sha256_hex(
         json!({
             "tts": tts_cache_key(&spoken_text, &cfg),
-            "mastering": "studio_v2",
+            "mastering": "studio_v3_clean",
             "card": true,
             "speaker": Option::<String>::None,
             "emotion": "neutral",
@@ -1440,6 +1680,15 @@ mod tests {
 
     #[test]
     fn ffmpeg_filter_avoids_double_atempo_and_normalizes_after_tempo() {
+        let rb_caps = FfmpegAudioCapabilities {
+            has_rubberband: true,
+            has_soxr: true,
+        };
+        let fallback_caps = FfmpegAudioCapabilities {
+            has_rubberband: false,
+            has_soxr: false,
+        };
+
         let normal = TtsConfig {
             backend: TtsBackend::Local,
             voice: "vieneu:Ngọc Huyền".into(),
@@ -1448,13 +1697,14 @@ mod tests {
             volume: 1.0,
             ..Default::default()
         };
-        let f1 = build_ffmpeg_audio_filter(&normal);
-        assert!(f1.contains("highpass=f=60"), "{f1}");
-        assert!(!f1.contains("asetrate"), "{f1}");
-        assert_eq!(f1.matches("atempo=").count(), 1, "{f1}");
-        assert!(f1.contains("atempo=1.25"), "{f1}");
-        assert!(f1.find("atempo=").unwrap() < f1.find("loudnorm=").unwrap(), "{f1}");
-        assert!(!f1.contains("volume="), "{f1}");
+        let f_rb = build_ffmpeg_master_filter(&normal, rb_caps, None);
+        assert!(f_rb.contains("resampler=soxr:precision=28"), "{f_rb}");
+        assert!(f_rb.contains("highpass=f=60"), "{f_rb}");
+        assert!(f_rb.contains("rubberband=tempo=1.25000:pitch=1.000000:formant=preserved"), "{f_rb}");
+        assert!(!f_rb.contains("silenceremove"), "{f_rb}");
+        assert!(!f_rb.contains("acompressor"), "{f_rb}");
+        assert!(!f_rb.contains("loudnorm="), "{f_rb}");
+        assert!(f_rb.contains("alimiter=limit=0.891:attack=5:release=60:level=disabled:latency=enabled"), "{f_rb}");
 
         let pitched = TtsConfig {
             backend: TtsBackend::Local,
@@ -1464,12 +1714,19 @@ mod tests {
             volume: 1.1,
             ..Default::default()
         };
-        let f2 = build_ffmpeg_audio_filter(&pitched);
-        assert!(f2.contains("asetrate=48000*"), "{f2}");
-        assert_eq!(f2.matches("atempo=").count(), 1, "{f2}");
-        assert!(f2.find("atempo=").unwrap() < f2.find("loudnorm=").unwrap(), "{f2}");
-        assert!(f2.find("loudnorm=").unwrap() < f2.find("volume=1.1").unwrap(), "{f2}");
-        assert!(f2.contains("alimiter="), "{f2}");
+        let f_fb = build_ffmpeg_master_filter(&pitched, fallback_caps, None);
+        assert!(f_fb.contains("asetrate=48000*"), "{f_fb}");
+        assert_eq!(f_fb.matches("atempo=").count(), 1, "{f_fb}");
+        assert!(f_fb.find("atempo=").unwrap() < f_fb.find("alimiter=").unwrap(), "{f_fb}");
+        assert!(f_fb.contains("volume=0.83dB"), "{f_fb}");
+        assert!(f_fb.contains("level=disabled:latency=enabled"), "{f_fb}");
+
+        let muted = TtsConfig {
+            volume: 0.0,
+            ..normal
+        };
+        let f_mute = build_ffmpeg_master_filter(&muted, rb_caps, None);
+        assert!(f_mute.ends_with(",volume=0"), "{f_mute}");
     }
 
     #[tokio::test]
@@ -1561,6 +1818,8 @@ mod tests {
     #[test]
     fn parse_loudnorm_stats_and_linear_filter_generation() {
         let stderr = r#"
+[Parsed_volumedetect_2 @ 000001] mean_volume: -24.0 dB
+[Parsed_volumedetect_2 @ 000001] max_volume: -4.2 dB
 [Parsed_loudnorm_4 @ 000001]
 {
     "input_i" : "-22.50",
@@ -1575,15 +1834,138 @@ mod tests {
     "target_offset" : "0.15"
 }
 "#;
-        let stats = parse_loudnorm_stats(stderr).unwrap();
-        assert_eq!(stats.input_i, "-22.50");
-        assert_eq!(stats.offset, "0.15");
+        let m = parse_loudness_measurement(stderr).unwrap();
+        assert_eq!(m.input_i, Some(-22.5));
+        assert_eq!(m.mean_volume, Some(-24.0));
 
-        let filter = build_ffmpeg_audio_filter_with_loudnorm(&TtsConfig::default(), Some(&stats));
-        assert!(filter.contains("equalizer=f=220"), "{filter}");
-        assert!(filter.contains("acompressor="), "{filter}");
-        assert!(filter.contains("measured_I=-22.50"), "{filter}");
-        assert!(filter.contains(":linear=true"), "{filter}");
+        let caps = FfmpegAudioCapabilities {
+            has_rubberband: true,
+            has_soxr: true,
+        };
+        let filter = build_ffmpeg_master_filter(&TtsConfig::default(), caps, Some(&m));
+        assert!(filter.contains("volume=6.50dB"), "{filter}");
+        assert!(filter.contains("alimiter=limit=0.891:attack=5:release=60:level=disabled:latency=enabled"), "{filter}");
+        assert!(!filter.contains("equalizer="), "{filter}");
+        assert!(!filter.contains("acompressor="), "{filter}");
+        assert!(!filter.contains("silenceremove"), "{filter}");
+
+        // Short clip where loudnorm reports "-inf" falls back to volumedetect mean_volume
+        let short_stderr = r#"
+[Parsed_volumedetect_2 @ 000001] mean_volume: -24.5 dB
+[Parsed_volumedetect_2 @ 000001] max_volume: -12.0 dB
+[Parsed_loudnorm_4 @ 000001]
+{
+    "input_i" : "-inf",
+    "input_tp" : "1.53",
+    "input_lra" : "0.00",
+    "input_thresh" : "-70.00",
+    "output_i" : "-inf",
+    "output_tp" : "-1.50",
+    "output_lra" : "0.00",
+    "output_thresh" : "-70.00",
+    "normalization_type" : "linear",
+    "target_offset" : "inf"
+}
+"#;
+        let short_m = parse_loudness_measurement(short_stderr).unwrap();
+        assert_eq!(short_m.input_i, None);
+        assert_eq!(short_m.mean_volume, Some(-24.5));
+        let short_filter = build_ffmpeg_master_filter(&TtsConfig::default(), caps, Some(&short_m));
+        assert!(short_filter.contains("volume=5.50dB"), "{short_filter}");
+    }
+
+    #[test]
+    fn trim_and_fade_preserves_soft_consonants_and_removes_excess_dead_silence() {
+        let sr = 48_000usize;
+        // 500ms dead silence + 100ms soft -40dBFS onset + 400ms speech + 100ms soft -40dBFS tail + 500ms dead silence
+        let mut samples = vec![0i16; sr / 2]; // 500ms silence
+        for i in 0..(sr / 10) {
+            let s = ((i as f64 * 320.0 * std::f64::consts::TAU / sr as f64).sin() * 327.0) as i16; // -40 dBFS
+            samples.push(s);
+        }
+        for i in 0..((sr * 4) / 10) {
+            let s = ((i as f64 * 240.0 * std::f64::consts::TAU / sr as f64).sin() * 8000.0) as i16;
+            samples.push(s);
+        }
+        for i in 0..(sr / 10) {
+            let s = ((i as f64 * 320.0 * std::f64::consts::TAU / sr as f64).sin() * 327.0) as i16; // -40 dBFS
+            samples.push(s);
+        }
+        samples.extend(vec![0i16; sr / 2]); // 500ms silence
+
+        let mut pcm = Vec::with_capacity(samples.len() * 2);
+        for s in samples {
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let wav = wrap_pcm16_as_wav(&pcm, sr as u32, 1);
+        let trimmed = trim_and_fade_pcm16_wav(&wav).unwrap();
+        let out_ms = parse_wav_duration_ms(&trimmed).unwrap();
+        // Kept 50ms pre + 600ms active + 80ms post = ~730ms (trimmed ~870ms dead silence without touching -40dBFS)
+        assert!((700..=760).contains(&out_ms), "unexpected trimmed duration: {out_ms}ms");
+
+        // Verify smooth edge fade-in and fade-out (first and last sample near 0)
+        let data_off = trimmed.windows(4).position(|w| w == b"data").unwrap() + 8;
+        let out_samples: Vec<i16> = trimmed[data_off..]
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert!(out_samples[0].abs() <= 5);
+        assert!(out_samples[out_samples.len() - 1].abs() <= 5);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires FFmpeg; verifies short 0.35s and high-crest 2.5s speech never clips or drops to -inf"]
+    async fn postprocess_short_and_high_crest_speech_never_clips_or_chops() {
+        let root = std::env::temp_dir().join(format!("tts-master-v3-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let sr = 48_000usize;
+
+        let make_speech_wav = |path: &Path, dur_s: f64| {
+            let n = (dur_s * sr as f64).round() as usize;
+            let mut pcm = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let t = i as f64 / sr as f64;
+                let mut env = if (t * 4.0) as usize % 2 == 0 { 0.12 } else { 0.01 };
+                if ((t % 0.5) - 0.1).abs() < 0.005 {
+                    env = 0.85; // sharp plosive peak
+                }
+                let s = ((2.0 * std::f64::consts::PI * 260.0 * t).sin() * env * 32767.0) as i16;
+                pcm.extend_from_slice(&s.to_le_bytes());
+            }
+            std::fs::write(path, wrap_pcm16_as_wav(&pcm, sr as u32, 1)).unwrap();
+        };
+
+        let short_raw = root.join("short.wav");
+        let crest_raw = root.join("crest.wav");
+        make_speech_wav(&short_raw, 0.35);
+        make_speech_wav(&crest_raw, 2.5);
+
+        let cfg = TtsConfig {
+            backend: TtsBackend::Local,
+            voice: "vieneu:Ngọc Huyền".into(),
+            speed: 1.20,
+            ..Default::default()
+        };
+
+        for (name, raw) in [("short", &short_raw), ("crest", &crest_raw)] {
+            let out = root.join(format!("{name}_out.wav"));
+            postprocess_wav_with_ffmpeg(raw, &out, &cfg).await.unwrap();
+            let bytes = std::fs::read(&out).unwrap();
+            let data_off = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+            let samples: Vec<i16> = bytes[data_off..]
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            let max_amp = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            assert!(
+                max_amp > 2000 && max_amp <= 29600,
+                "{name}: unexpected peak amplitude {max_amp}"
+            );
+            assert!(samples.first().unwrap().abs() <= 5);
+            assert!(samples.last().unwrap().abs() <= 5);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

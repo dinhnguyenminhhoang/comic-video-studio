@@ -69,7 +69,9 @@ def _clean_text_for_tts(text: str) -> str:
     cleaned = re.sub(r"!{2,}", "!", cleaned)
     cleaned = re.sub(r"\?{2,}", "?", cleaned)
     cleaned = re.sub(r"[\[\](){}]", " ", cleaned)
-    cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r",\s*([,.!?])", r"\1", cleaned)
+    cleaned = re.sub(r"([.!?])\s*,+", r"\1", cleaned)
     return " ".join(cleaned.split()).strip()
 
 
@@ -160,7 +162,7 @@ def _try_edge_tts(
         raise RuntimeError(f"Edge TTS ({voice_id}) thất bại: {exc}") from exc
 
 
-_VIENEU_ATTEMPT_TEMPS = (0.55, 0.45, 0.35)
+_VIENEU_ATTEMPT_TEMPS = (0.55, 0.45, 0.35, 0.25)
 _VIENEU_TOP_K = 15
 _VIENEU_TOP_P = 0.88
 _VIENEU_REP_PENALTY = 1.15
@@ -178,21 +180,23 @@ def _seed_numpy(voice: str | None, text: str, attempt: int) -> None:
 
 
 def _audio_quality_issue(audio: Any, sample_rate: int, text: str) -> str | None:
-    """Detects silent, NaN/Inf, clipped, crackly, truncated, or babbling waveforms."""
+    """Detects empty, silent, NaN/Inf, clipped, crackly, truncated, gapped, or abruptly cut waveforms."""
     if audio is None:
+        return "audio rỗng"
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    if isinstance(audio, np.ndarray) and audio.size == 0:
         return "audio rỗng"
     try:
         if len(audio) == 0:
             return None
     except TypeError:
         pass
-    try:
-        import numpy as np
-    except ImportError:
-        return None
     arr = np.asarray(audio, dtype=np.float32).reshape(-1)
     if arr.size == 0:
-        return None
+        return "audio rỗng"
     if not np.all(np.isfinite(arr)):
         return "audio chứa giá trị NaN/Inf"
     peak = float(np.max(np.abs(arr)))
@@ -202,20 +206,64 @@ def _audio_quality_issue(audio: Any, sample_rate: int, text: str) -> str | None:
     sr = max(int(sample_rate or 48_000), 1)
     duration_s = float(arr.size) / float(sr)
     clip_ratio = float(np.mean(np.abs(arr) >= 0.995))
-    if clip_ratio > 0.02:
+    if peak <= 1.005 and clip_ratio > 0.015:
         return "audio bị méo đỉnh (clipping)"
-    jumps = int(np.sum(np.abs(np.diff(arr)) > 0.65)) if arr.size > 1 else 0
-    if jumps > max(12, int(duration_s * 6)):
-        return "audio bị rè/nhiễu xung"
+    if arr.size > 1:
+        raw_jumps = int(np.sum(np.abs(np.diff(arr)) > 0.55))
+        norm = arr / max(peak, 1e-6)
+        norm_jumps = int(np.sum(np.abs(np.diff(norm)) > 0.60))
+        jump_limit = max(10, int(duration_s * 5))
+        if raw_jumps > jump_limit or norm_jumps > jump_limit:
+            return "audio bị rè/nhiễu xung"
     words = len(text.split())
-    if words >= 6 and duration_s < max(0.6, words * 0.12):
+    if words >= 5 and duration_s < max(0.75, words * 0.16):
         return "audio bị cụt bất thường"
     if words >= 4 and duration_s > max(6.0, words * 1.15):
         return "audio bị kéo dài/lặp bất thường"
+
+    win_20 = max(1, int(sr * 0.020))
+    if arr.size >= win_20 * 4:
+        n_win = arr.size // win_20
+        env20 = np.sqrt(np.mean(arr[: n_win * win_20].reshape(n_win, win_20) ** 2, axis=1))
+        if float(np.std(env20)) > 0.02:
+            active_thresh = max(0.008, peak * 0.04)
+            active_idx = np.flatnonzero(env20 > active_thresh)
+            if active_idx.size >= 2 and words <= 25:
+                interior = env20[int(active_idx[0]) : int(active_idx[-1]) + 1] <= active_thresh
+                max_gap_wins = 0
+                cur_gap = 0
+                for is_sil in interior:
+                    if is_sil:
+                        cur_gap += 1
+                        if cur_gap > max_gap_wins:
+                            max_gap_wins = cur_gap
+                    else:
+                        cur_gap = 0
+                if max_gap_wins * 0.020 > 2.2:
+                    return "audio bị ngắt quãng bất thường"
+            if duration_s >= 0.4 and active_idx.size > 0:
+                tail_samples = max(1, int(sr * 0.025))
+                tail_rms = float(np.sqrt(np.mean(arr[-tail_samples:] ** 2)))
+                active_rms = float(np.mean(env20[active_idx]))
+                if tail_rms > active_rms * 0.35:
+                    return "audio bị cắt cụt cuối câu"
     return None
 
 
-def _safe_peak_normalize(audio: Any) -> Any:
+def _apply_cosine_edge_fades(arr: Any, sample_rate: int, fade_ms: float) -> Any:
+    import numpy as np
+
+    fade_samples = int(round(max(int(sample_rate or 48_000), 1) * (fade_ms / 1000.0)))
+    if fade_samples <= 0 or arr.size <= 2 * fade_samples:
+        return arr
+    ramp = (0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_samples, dtype=np.float32)))).astype(np.float32)
+    out = arr.copy()
+    out[:fade_samples] *= ramp
+    out[-fade_samples:] *= ramp[::-1]
+    return out
+
+
+def _safe_peak_normalize(audio: Any, sample_rate: int = 48_000) -> Any:
     try:
         if len(audio) == 0:
             return audio
@@ -228,10 +276,26 @@ def _safe_peak_normalize(audio: Any) -> Any:
     arr = np.asarray(audio, dtype=np.float32)
     if arr.size == 0 or not np.all(np.isfinite(arr)):
         return audio
+    arr = arr - float(np.mean(arr))
     peak = float(np.max(np.abs(arr)))
-    if peak > 0.95:
-        return arr * (0.95 / peak)
-    return audio
+    if peak == 0.0:
+        return arr
+    if peak > 0.94:
+        arr = arr * (0.94 / peak)
+    return _apply_cosine_edge_fades(arr, sample_rate, fade_ms=6.0)
+
+
+def _issue_penalty(issue: str) -> int:
+    # Lower is less severe; crackle/clipping/truncation are heavily penalized.
+    penalties = {
+        "audio bị kéo dài/lặp bất thường": 10,
+        "audio bị ngắt quãng bất thường": 20,
+        "audio bị cắt cụt cuối câu": 35,
+        "audio bị cụt bất thường": 50,
+        "audio bị méo đỉnh (clipping)": 60,
+        "audio bị rè/nhiễu xung": 70,
+    }
+    return penalties.get(issue, 80)
 
 
 def _try_vieneu_tts(text: str, out_path: Path, voice: str | None = None) -> int:
@@ -254,39 +318,75 @@ def _try_vieneu_tts(text: str, out_path: Path, voice: str | None = None) -> int:
 
             sample_rate = int(getattr(_VIENEU_INSTANCE, "sample_rate", 48_000) or 48_000)
             chosen_audio: Any = None
-            fallback_audio: Any = None
+            best_fallback: tuple[int, Any] | None = None
             last_issue: str | None = None
+            fatal_issues = ("audio rỗng", "audio chứa giá trị NaN/Inf", "audio quá nhỏ hoặc câm")
 
-            for attempt, temp in enumerate(_VIENEU_ATTEMPT_TEMPS):
-                _seed_numpy(voice, text, attempt)
+            def _infer_once(segment_text: str, temp: float, attempt_idx: int) -> Any:
+                _seed_numpy(voice, segment_text, attempt_idx)
                 kwargs: dict[str, Any] = {
-                    "text": text,
+                    "text": segment_text,
                     "temperature": temp,
                     "top_k": _VIENEU_TOP_K,
                     "top_p": _VIENEU_TOP_P,
                     "repetition_penalty": _VIENEU_REP_PENALTY,
+                    "apply_watermark": False,
                 }
                 if voice:
                     kwargs["voice"] = voice
-                candidate = _VIENEU_INSTANCE.infer(**kwargs)
+                return _VIENEU_INSTANCE.infer(**kwargs)
+
+            for attempt, temp in enumerate(_VIENEU_ATTEMPT_TEMPS):
+                candidate = _infer_once(text, temp, attempt)
                 issue = _audio_quality_issue(candidate, sample_rate, text)
                 if issue is None:
-                    chosen_audio = _safe_peak_normalize(candidate)
+                    chosen_audio = _safe_peak_normalize(candidate, sample_rate)
                     break
                 last_issue = issue
                 print(
                     f"[VieNeu] Lần thử {attempt + 1}/{len(_VIENEU_ATTEMPT_TEMPS)} có vấn đề ({issue}), đang tạo lại...",
                     file=sys.stderr,
                 )
-                if issue not in ("audio rỗng", "audio chứa giá trị NaN/Inf", "audio quá nhỏ hoặc câm") and fallback_audio is None:
-                    fallback_audio = _safe_peak_normalize(candidate)
+                if issue not in fatal_issues:
+                    score = _issue_penalty(issue)
+                    if best_fallback is None or score < best_fallback[0]:
+                        best_fallback = (score, _safe_peak_normalize(candidate, sample_rate))
+
+            if chosen_audio is None and len(text) > 120:
+                sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+                if len(sentences) >= 2:
+                    try:
+                        import numpy as np
+
+                        joined_parts: list[Any] = []
+                        silence_gap = np.zeros(int(sample_rate * 0.20), dtype=np.float32)
+                        split_ok = True
+                        for s_idx, sent in enumerate(sentences):
+                            sent_audio: Any = None
+                            for sub_attempt, sub_temp in enumerate((0.45, 0.30)):
+                                cand = _infer_once(sent, sub_temp, 100 + s_idx * 10 + sub_attempt)
+                                if _audio_quality_issue(cand, sample_rate, sent) is None:
+                                    norm_cand = _safe_peak_normalize(cand, sample_rate)
+                                    arr_cand = np.asarray(norm_cand, dtype=np.float32).reshape(-1)
+                                    sent_audio = _apply_cosine_edge_fades(arr_cand, sample_rate, fade_ms=8.0)
+                                    break
+                            if sent_audio is None or sent_audio.size == 0:
+                                split_ok = False
+                                break
+                            if joined_parts:
+                                joined_parts.append(silence_gap)
+                            joined_parts.append(sent_audio)
+                        if split_ok and joined_parts:
+                            chosen_audio = _safe_peak_normalize(np.concatenate(joined_parts), sample_rate)
+                    except ImportError:
+                        pass
 
             if chosen_audio is None:
-                if fallback_audio is None:
+                if best_fallback is None:
                     raise RuntimeError(
                         f"VieNeu tạo audio lỗi sau {len(_VIENEU_ATTEMPT_TEMPS)} lần thử: {last_issue or 'không rõ lỗi'}"
                     )
-                chosen_audio = fallback_audio
+                chosen_audio = best_fallback[1]
 
             _VIENEU_INSTANCE.save(chosen_audio, str(tmp))
         if tmp.exists() and tmp.stat().st_size > 44:

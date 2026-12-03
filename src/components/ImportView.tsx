@@ -36,6 +36,7 @@ export function ImportView() {
 
   const [importMode, setImportMode] = useState<"local" | "url">("url");
   const [chapterNumber, setChapterNumber] = useState("1");
+  const [chapterNumberEdited, setChapterNumberEdited] = useState(false);
   const [chapterTitle, setChapterTitle] = useState("");
   const [sourcePath, setSourcePath] = useState("");
   const [webUrl, setWebUrl] = useState("");
@@ -96,8 +97,38 @@ export function ImportView() {
     }
   };
 
+  const inferChapterFromUrl = (raw: string): string | null => {
+    const trimmed = raw.trim();
+    if (!/^https?:\/\//i.test(trimmed) || trimmed.includes("\n")) return null;
+    const match = trimmed.match(/(?:chapter|chuong|chap|ep)[/_-]?(\d{1,5}(?:\.\d{1,2})?)(?:[/?#.]|$)/i);
+    return match ? match[1] : null;
+  };
+
+  const handleWebUrlChange = (next: string) => {
+    setWebUrl(next);
+    if (!chapterNumberEdited) {
+      const inferred = inferChapterFromUrl(next);
+      if (inferred) setChapterNumber(inferred);
+    }
+  };
+
   const handleImportUrl = async () => {
-    if (!selectedSeriesId || !chapterNumber.trim() || !webUrl.trim()) {
+    let effectiveUrl = webUrl.trim();
+    let effectiveFilter = urlFilter.trim();
+    let effectiveChapter = chapterNumber.trim();
+
+    if (!/^https?:\/\//i.test(effectiveUrl) && /^https?:\/\//i.test(effectiveFilter)) {
+      if (/^\d+(?:\.\d+)?$/.test(effectiveUrl) && effectiveChapter === "1") {
+        effectiveChapter = effectiveUrl;
+        setChapterNumber(effectiveChapter);
+      }
+      effectiveUrl = effectiveFilter;
+      effectiveFilter = "";
+      setWebUrl(effectiveUrl);
+      setUrlFilter("");
+    }
+
+    if (!selectedSeriesId || !effectiveChapter || !effectiveUrl) {
       setStatusMsg("Vui lòng chọn bộ truyện, số chương và dán đường dẫn web truyện.");
       return;
     }
@@ -111,10 +142,10 @@ export function ImportView() {
     try {
       const res = await tauriApi.importChapterFromUrl({
         seriesId: selectedSeriesId,
-        chapterNumber: chapterNumber.trim(),
+        chapterNumber: effectiveChapter,
         chapterTitle: chapterTitle.trim(),
-        url: webUrl.trim(),
-        urlFilter: urlFilter.trim() || null,
+        url: effectiveUrl,
+        urlFilter: effectiveFilter || null,
         minDimension,
       });
       const updatedChapters = await tauriApi.listChapters(selectedSeriesId);
@@ -207,38 +238,56 @@ export function ImportView() {
 
           <div className="mt-3 space-y-3">
             <div className="grid gap-2 sm:grid-cols-3">
-              <input
-                value={chapterNumber}
-                onChange={(e) => setChapterNumber(e.target.value)}
-                placeholder="Số chương (vd: 1)"
-                className="rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
-              />
-              <input
-                value={chapterTitle}
-                onChange={(e) => setChapterTitle(e.target.value)}
-                placeholder="Tiêu đề chương (tùy chọn)"
-                className="rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 sm:col-span-2"
-              />
+              <label className="block space-y-1 text-xs text-zinc-400">
+                <span>Số chương</span>
+                <input
+                  value={chapterNumber}
+                  onChange={(e) => {
+                    setChapterNumberEdited(true);
+                    setChapterNumber(e.target.value);
+                  }}
+                  placeholder="vd: 559"
+                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+                />
+              </label>
+              <label className="block space-y-1 text-xs text-zinc-400 sm:col-span-2">
+                <span>Tiêu đề chương (tùy chọn)</span>
+                <input
+                  value={chapterTitle}
+                  onChange={(e) => setChapterTitle(e.target.value)}
+                  placeholder="Tiêu đề chương (có thể để trống)"
+                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+                />
+              </label>
             </div>
 
             {importMode === "url" ? (
               <>
-                <textarea
-                  rows={2}
-                  value={webUrl}
-                  onChange={(e) => setWebUrl(e.target.value)}
-                  placeholder="Dán link trang chương truyện, link .zip/.cbz, hoặc danh sách link ảnh (mỗi dòng 1 URL)..."
-                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-500"
-                />
-                <div className="grid gap-2 sm:grid-cols-3">
-                  <input
-                    value={urlFilter}
-                    onChange={(e) => setUrlFilter(e.target.value)}
-                    placeholder="Lọc URL ảnh (tùy chọn, vd: cdn.)"
-                    className="rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 sm:col-span-2"
+                <label className="block space-y-1 text-xs text-zinc-400">
+                  <span>Link trang chương truyện / .zip / danh sách link ảnh</span>
+                  <textarea
+                    rows={2}
+                    value={webUrl}
+                    onChange={(e) => handleWebUrlChange(e.target.value)}
+                    placeholder="https://... (dán link chương truyện hoặc mỗi dòng 1 link ảnh)"
+                    className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-500"
                   />
-                  <label className="flex items-center gap-1.5 text-xs text-zinc-400">
-                    <span>Min px:</span>
+                  <span className="block text-[11px] text-zinc-500">
+                    Hỗ trợ HTML, MangaReader/ts_reader, script tải ảnh động, hoặc danh sách link ảnh trực tiếp.
+                  </span>
+                </label>
+                <div className="grid gap-2 sm:grid-cols-3">
+                  <label className="block space-y-1 text-xs text-zinc-400 sm:col-span-2">
+                    <span>Lọc URL ảnh (tùy chọn — để trống để tự lấy tất cả ảnh)</span>
+                    <input
+                      value={urlFilter}
+                      onChange={(e) => setUrlFilter(e.target.value)}
+                      placeholder="Chỉ nhập từ khóa lọc nếu cần (vd: cdn.) — để trống nếu muốn lấy hết"
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-500"
+                    />
+                  </label>
+                  <label className="block space-y-1 text-xs text-zinc-400">
+                    <span>Kích thước tối thiểu (px)</span>
                     <input
                       type="number"
                       min={64}
@@ -253,7 +302,7 @@ export function ImportView() {
                 <button
                   type="button"
                   onClick={handleImportUrl}
-                  disabled={importing || !selectedSeriesId || !webUrl.trim()}
+                  disabled={importing || !selectedSeriesId || (!webUrl.trim() && !urlFilter.trim())}
                   className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
                 >
                   {importing ? (

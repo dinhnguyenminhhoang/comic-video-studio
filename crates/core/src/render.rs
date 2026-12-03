@@ -703,19 +703,19 @@ fn collect_static_segment_intervals(
         clean_bounds = vec![0, total_ms];
     }
 
-    // Subdivide long static spans (<= 4000ms) for instant player seeking.
+    // Subdivide long static spans (<= 2000ms) for smooth player seeking.
     for pair in clean_bounds.windows(2) {
         let (mut t0, t1) = (pair[0], pair[1]);
-        while t1.saturating_sub(t0) > 4_000 {
+        while t1.saturating_sub(t0) > 2_000 {
             let frame = &clip_frames[clip_windows
                 .iter()
-                .find(|&&(_, s, e)| t0 + 2_000 >= s && t0 + 2_000 < e)
+                .find(|&&(_, s, e)| t0 + 1_000 >= s && t0 + 1_000 < e)
                 .or_else(|| clip_windows.last())
                 .map(|&(i, _, _)| i)
                 .unwrap_or(0)];
             *last_frame = Some(frame.clone());
-            concat_lines.push_str(&format!("file '{}'\nduration 4.000\n", escape_concat_path(frame)));
-            t0 += 4_000;
+            concat_lines.push_str(&format!("file '{}'\nduration 2.000\n", escape_concat_path(frame)));
+            t0 += 2_000;
         }
         if t1 > t0 {
             let mid = t0 + (t1 - t0) / 2;
@@ -736,6 +736,29 @@ fn collect_static_segment_intervals(
     }
 
     Ok(total_ms)
+}
+
+fn finalize_vfr_concat_lines(concat_lines: &mut String, last_frame: Option<PathBuf>) {
+    let Some(frame) = last_frame else {
+        return;
+    };
+    let escaped = escape_concat_path(&frame);
+    let trimmed = concat_lines.trim_end_matches('\n');
+    if let Some(pos) = trimmed.rfind("\nduration ") {
+        let dur_str = &trimmed[pos + "\nduration ".len()..];
+        if let Ok(secs) = dur_str.trim().parse::<f64>() {
+            let dur_ms = (secs * 1000.0).round() as u64;
+            if dur_ms > 80 {
+                let prefix = &trimmed[..pos];
+                let head_secs = (dur_ms - 40) as f64 / 1000.0;
+                *concat_lines = format!(
+                    "{prefix}\nduration {head_secs:.3}\nfile '{escaped}'\nduration 0.040\nfile '{escaped}'\n"
+                );
+                return;
+            }
+        }
+    }
+    concat_lines.push_str(&format!("file '{escaped}'\n"));
 }
 
 fn write_srt_cues_file(path: &Path, cues: &[(u64, u64, String)]) -> Result<()> {
@@ -783,9 +806,7 @@ fn static_segment_args(
         &mut last_frame,
         &mut srt_cues,
     )?;
-    if let Some(frame) = last_frame {
-        concat_lines.push_str(&format!("file '{}'\n", escape_concat_path(&frame)));
-    }
+    finalize_vfr_concat_lines(&mut concat_lines, last_frame);
 
     let subtitles = if !srt_cues.is_empty() {
         let path = frames_dir.join(format!("{prefix}_static.srt"));
@@ -917,6 +938,29 @@ fn parse_pcm16_wav(bytes: &[u8]) -> Option<(u32, u16, &[u8])> {
     Some((sample_rate, channels, data))
 }
 
+fn apply_pcm16_micro_fade(samples: &mut [i16], channels: usize, fade_frames: usize) {
+    if channels == 0 || samples.is_empty() {
+        return;
+    }
+    let total_frames = samples.len() / channels;
+    let fade = fade_frames.min(total_frames / 4);
+    if fade == 0 {
+        return;
+    }
+    for f in 0..fade {
+        let t = (f as f64 + 0.5) / fade as f64;
+        let gain_in = 0.5 * (1.0 - (std::f64::consts::PI * t).cos());
+        let gain_out = 0.5 * (1.0 + (std::f64::consts::PI * t).cos());
+        let out_frame = total_frames - fade + f;
+        for c in 0..channels {
+            samples[f * channels + c] =
+                (samples[f * channels + c] as f64 * gain_in).round() as i16;
+            samples[out_frame * channels + c] =
+                (samples[out_frame * channels + c] as f64 * gain_out).round() as i16;
+        }
+    }
+}
+
 fn try_assemble_batch_pcm_wav(
     batch_segs: &[&TimelineSegment],
     seg_durations: &[u64],
@@ -954,11 +998,16 @@ fn try_assemble_batch_pcm_wav(
         return Ok(false);
     };
     let block_align = channels as usize * 2;
-    let target_bytes_per_seg: Vec<usize> = seg_durations
-        .iter()
-        .map(|&ms| ((ms as u128 * sample_rate as u128) / 1000) as usize * block_align)
-        .collect();
-    let total_payload: usize = target_bytes_per_seg.iter().sum();
+    let mut target_bytes_per_seg: Vec<usize> = Vec::with_capacity(seg_durations.len());
+    let mut cum_ms = 0u64;
+    let mut prev_bytes = 0usize;
+    for &ms in seg_durations {
+        cum_ms += ms;
+        let end_bytes = ((cum_ms as u128 * sample_rate as u128) / 1000) as usize * block_align;
+        target_bytes_per_seg.push(end_bytes.saturating_sub(prev_bytes));
+        prev_bytes = end_bytes;
+    }
+    let total_payload = prev_bytes;
     if total_payload > (u32::MAX as usize).saturating_sub(44) {
         return Ok(false);
     }
@@ -982,13 +1031,23 @@ fn try_assemble_batch_pcm_wav(
     w.write_all(&data_u32.to_le_bytes())?;
 
     let zeros = [0u8; 32 * 1024];
+    let fade_frames = ((sample_rate as usize * 8) / 1000).max(1);
     for (idx, path_opt) in seg_refs.into_iter().enumerate() {
         let target = target_bytes_per_seg[idx];
         let written = if let Some(path_str) = path_opt {
             let (_, _, data) = parse_pcm16_wav(&file_cache[path_str]).unwrap();
             let aligned_len = (data.len() / block_align) * block_align;
             let copy_len = aligned_len.min(target);
-            w.write_all(&data[..copy_len])?;
+            let mut samples: Vec<i16> = data[..copy_len]
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            apply_pcm16_micro_fade(&mut samples, channels as usize, fade_frames);
+            let mut out_bytes = Vec::with_capacity(samples.len() * 2);
+            for s in samples {
+                out_bytes.extend_from_slice(&s.to_le_bytes());
+            }
+            w.write_all(&out_bytes)?;
             copy_len
         } else {
             0
@@ -1038,9 +1097,7 @@ fn static_batch_args(
         seg_durations.push(seg_ms);
         batch_offset_ms += seg_ms;
     }
-    if let Some(frame) = last_frame {
-        concat_lines.push_str(&format!("file '{}'\n", escape_concat_path(&frame)));
-    }
+    finalize_vfr_concat_lines(&mut concat_lines, last_frame);
 
     let vfr_list_path = frames_dir.join(format!("{batch_prefix}_static_vfr.txt"));
     std::fs::write(&vfr_list_path, concat_lines)?;
@@ -1203,6 +1260,163 @@ fn static_batch_args(
     Ok(args)
 }
 
+async fn assemble_master_chapter_wav(
+    entries: &[RenderEntry],
+    out_wav: &Path,
+    ffmpeg: &Path,
+) -> Result<u64> {
+    use std::io::Write;
+
+    const SAMPLE_RATE: u32 = 48_000;
+    const CHANNELS: u16 = 2;
+    const BLOCK_ALIGN: usize = 4; // 2 channels * 2 bytes
+
+    let total_ms: u64 = entries
+        .iter()
+        .map(|e| e.segment.duration_ms + e.segment.pause_ms)
+        .sum();
+    let total_frames = ((total_ms as u128 * SAMPLE_RATE as u128) / 1000) as usize;
+    let total_payload = total_frames
+        .checked_mul(BLOCK_ALIGN)
+        .ok_or_else(|| anyhow!("Thời lượng audio chương vượt quá giới hạn."))?;
+    if total_payload > (u32::MAX as usize).saturating_sub(44) {
+        anyhow::bail!("File WAV tổng hợp vượt quá giới hạn 4 GB.");
+    }
+
+    let tmp_wav = out_wav.with_extension("tmp.wav");
+    if let Some(parent) = tmp_wav.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let file = std::fs::File::create(&tmp_wav)?;
+    let mut w = std::io::BufWriter::with_capacity(256 * 1024, file);
+    let data_u32 = total_payload as u32;
+    let riff_u32 = data_u32 + 36;
+    let byte_rate = SAMPLE_RATE * BLOCK_ALIGN as u32;
+    w.write_all(b"RIFF")?;
+    w.write_all(&riff_u32.to_le_bytes())?;
+    w.write_all(b"WAVEfmt ")?;
+    w.write_all(&16u32.to_le_bytes())?;
+    w.write_all(&1u16.to_le_bytes())?;
+    w.write_all(&CHANNELS.to_le_bytes())?;
+    w.write_all(&SAMPLE_RATE.to_le_bytes())?;
+    w.write_all(&byte_rate.to_le_bytes())?;
+    w.write_all(&(BLOCK_ALIGN as u16).to_le_bytes())?;
+    w.write_all(&16u16.to_le_bytes())?;
+    w.write_all(b"data")?;
+    w.write_all(&data_u32.to_le_bytes())?;
+
+    let zeros = [0u8; 32 * 1024];
+    let fade_frames = ((SAMPLE_RATE as usize * 8) / 1000).max(1);
+    let mut written_frames = 0usize;
+    let mut cum_ms = 0u64;
+
+    for entry in entries {
+        let seg_ms = entry.segment.duration_ms + entry.segment.pause_ms;
+        cum_ms += seg_ms;
+        let target_end_frame = ((cum_ms as u128 * SAMPLE_RATE as u128) / 1000) as usize;
+        let budget_frames = target_end_frame.saturating_sub(written_frames);
+
+        let mut wrote_frames = 0usize;
+        if let Some(path_str) = entry
+            .segment
+            .audio_abs_path
+            .as_deref()
+            .filter(|p| Path::new(p).is_file())
+        {
+            let file_bytes = std::fs::read(path_str)?;
+            let mut stereo_samples: Vec<i16> =
+                if let Some((sr, ch, data)) = parse_pcm16_wav(&file_bytes)
+                    && sr == SAMPLE_RATE
+                {
+                    let ch_usize = ch as usize;
+                    let frame_bytes = ch_usize * 2;
+                    let n_frames = data.len() / frame_bytes;
+                    let mut out = Vec::with_capacity(n_frames * 2);
+                    if ch_usize == 1 {
+                        for b in data[..n_frames * 2].chunks_exact(2) {
+                            let s = i16::from_le_bytes([b[0], b[1]]);
+                            out.push(s);
+                            out.push(s);
+                        }
+                    } else {
+                        for b in data[..n_frames * frame_bytes].chunks_exact(frame_bytes) {
+                            out.push(i16::from_le_bytes([b[0], b[1]]));
+                            out.push(i16::from_le_bytes([b[2], b[3]]));
+                        }
+                    }
+                    out
+                } else {
+                    let child = Command::new(ffmpeg)
+                        .hide_window()
+                        .args([
+                            "-v",
+                            "error",
+                            "-i",
+                            path_str,
+                            "-ar",
+                            "48000",
+                            "-ac",
+                            "2",
+                            "-f",
+                            "s16le",
+                            "pipe:1",
+                        ])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .kill_on_drop(true)
+                        .spawn()
+                        .with_context(|| format!("Failed to decode audio {path_str}"))?;
+                    let _pg = ProcessGroup::new().ok().inspect(|pg| {
+                        if let Some(pid) = child.id() {
+                            let _ = pg.assign_pid(pid);
+                        }
+                    });
+                    let out = child.wait_with_output().await?;
+                    if !out.status.success() {
+                        let _ = std::fs::remove_file(&tmp_wav);
+                        anyhow::bail!(
+                            "Không giải mã được audio {}: {}",
+                            path_str,
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        );
+                    }
+                    let usable = (out.stdout.len() / 4) * 4;
+                    out.stdout[..usable]
+                        .chunks_exact(2)
+                        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                        .collect()
+                };
+
+            let keep_frames = (stereo_samples.len() / 2).min(budget_frames);
+            if keep_frames > 0 {
+                stereo_samples.truncate(keep_frames * 2);
+                apply_pcm16_micro_fade(&mut stereo_samples, 2, fade_frames);
+                let mut pcm_bytes = Vec::with_capacity(stereo_samples.len() * 2);
+                for s in stereo_samples {
+                    pcm_bytes.extend_from_slice(&s.to_le_bytes());
+                }
+                w.write_all(&pcm_bytes)?;
+                wrote_frames = keep_frames;
+            }
+        }
+
+        let mut rem_bytes = budget_frames.saturating_sub(wrote_frames) * BLOCK_ALIGN;
+        while rem_bytes > 0 {
+            let chunk = rem_bytes.min(zeros.len());
+            w.write_all(&zeros[..chunk])?;
+            rem_bytes -= chunk;
+        }
+        written_frames += budget_frames;
+    }
+
+    w.flush()?;
+    drop(w);
+    std::fs::rename(&tmp_wav, out_wav)?;
+    Ok(total_ms)
+}
+
 async fn run_ffmpeg_with_progress(
     ffmpeg: &Path,
     args: &[String],
@@ -1282,7 +1496,7 @@ fn segment_render_hash(
     decorations: &serde_json::Value,
 ) -> String {
     let payload = serde_json::json!({
-        "renderer": "v5_4k_still_vfr",
+        "renderer": "v6_clean_audio_vfr",
         "clips": clips,
         "audio": audio_path,
         "total_ms": total_ms,
@@ -1482,6 +1696,27 @@ pub async fn render_chapter_video(
             segment,
             extra_identity,
         });
+    }
+
+    // Never truncate spoken audio: if a WAV on disk exceeds segment.duration_ms, extend the segment & last clip.
+    for entry in &mut entries {
+        if let Some(audio_p) = entry
+            .segment
+            .audio_abs_path
+            .as_deref()
+            .filter(|p| Path::new(p).is_file())
+        {
+            if let Ok(bytes) = std::fs::read(audio_p)
+                && let Some(actual_ms) = crate::tts::parse_wav_duration_ms(&bytes)
+                && actual_ms > entry.segment.duration_ms
+            {
+                let delta = actual_ms - entry.segment.duration_ms;
+                entry.segment.duration_ms = actual_ms;
+                if let Some(last_clip) = entry.segment.clips.last_mut() {
+                    last_clip.duration_ms = last_clip.duration_ms.saturating_add(delta);
+                }
+            }
+        }
     }
 
     let mut intro_ms = 0u64;
@@ -2333,24 +2568,42 @@ pub async fn render_chapter_video(
             }
         }
     }
-    let part_files: Vec<PathBuf> = units
+    let part_files: Vec<(PathBuf, u64)> = units
         .into_iter()
         .map(|u| match u {
-            RenderUnit::Single { part_path, .. } => part_path,
-            RenderUnit::StaticBatch { batch_path, .. } => batch_path,
+            RenderUnit::Single {
+                entry_idx,
+                part_path,
+                ..
+            } => {
+                let seg = &entries[entry_idx].segment;
+                (part_path, seg.duration_ms + seg.pause_ms)
+            }
+            RenderUnit::StaticBatch {
+                batch_path,
+                total_ms,
+                ..
+            } => (batch_path, total_ms),
         })
         .collect();
 
-    // Final concat demuxer (-c copy) into intermediate joined MP4
+    // Final assembly: stream-copy video packets from concat demuxer + single-pass AAC encode
+    // from one continuous 48 kHz stereo PCM master WAV (zero AAC boundary glitches/drift).
     let concat_list = render_dir.join("parts_concat.txt");
     let concat_body = part_files
         .iter()
-        .map(|p| format!("file '{}'", p.display().to_string().replace('\'', "'\\''")))
+        .map(|(p, ms)| {
+            format!(
+                "file '{}'\nduration {:.3}",
+                p.display().to_string().replace('\'', "'\\''"),
+                (*ms).max(40) as f64 / 1000.0
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
     std::fs::write(&concat_list, &concat_body)?;
 
-    let joined_mp4 = render_dir.join("tmp_joined.mp4");
+    let master_wav = render_dir.join("tmp_master_audio.wav");
     let final_name = if preview_540p {
         "preview_540p.mp4"
     } else {
@@ -2374,24 +2627,99 @@ pub async fn render_chapter_video(
             final_name,
             ResourceKind::Ffmpeg,
             |_token| async {
+                let tmp_final = final_output.with_extension("tmp.mp4");
                 let result: Result<String> = async {
-                    let mut concat_args = vec![
-                        "-f".into(),
-                        "concat".into(),
-                        "-safe".into(),
-                        "0".into(),
-                        "-i".into(),
-                        concat_list.display().to_string(),
-                        "-c".into(),
-                        "copy".into(),
-                    ];
-                    if !has_bgm {
-                        concat_args.extend(["-movflags".into(), "+faststart".into()]);
-                    }
-                    concat_args.push(joined_mp4.display().to_string());
+                    assemble_master_chapter_wav(&entries, &master_wav, &ffmpeg).await?;
+                    let audio_bitrate = if preview_540p { "192k" } else { "256k" };
+                    let total_secs = (total_duration_ms as f64 / 1000.0).max(0.5);
+
+                    let args: Vec<String> = if !has_bgm {
+                        vec![
+                            "-f".into(),
+                            "concat".into(),
+                            "-safe".into(),
+                            "0".into(),
+                            "-i".into(),
+                            concat_list.display().to_string(),
+                            "-i".into(),
+                            master_wav.display().to_string(),
+                            "-map".into(),
+                            "0:v:0".into(),
+                            "-map".into(),
+                            "1:a:0".into(),
+                            "-c:v".into(),
+                            "copy".into(),
+                            "-c:a".into(),
+                            "aac".into(),
+                            "-ar".into(),
+                            "48000".into(),
+                            "-ac".into(),
+                            "2".into(),
+                            "-b:a".into(),
+                            audio_bitrate.into(),
+                            "-t".into(),
+                            format!("{total_secs:.3}"),
+                            "-movflags".into(),
+                            "+faststart".into(),
+                            tmp_final.display().to_string(),
+                        ]
+                    } else {
+                        let fade_in = 1.5_f64.min(total_secs * 0.25);
+                        let bgm_chain = if total_secs > 4.0 {
+                            let fade_out_start = (total_secs - 2.0).max(fade_in);
+                            format!(
+                                "[2:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={:.3},afade=t=in:st=0:d={fade_in:.2},afade=t=out:st={fade_out_start:.2}:d=2.0,atrim=0:{total_secs:.3},asetpts=PTS-STARTPTS[bgm_raw]",
+                                timeline.bgm_volume.clamp(0.0, 1.0)
+                            )
+                        } else {
+                            format!(
+                                "[2:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={:.3},afade=t=in:st=0:d={fade_in:.2},atrim=0:{total_secs:.3},asetpts=PTS-STARTPTS[bgm_raw]",
+                                timeline.bgm_volume.clamp(0.0, 1.0)
+                            )
+                        };
+                        let filter = format!(
+                            "[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asplit=2[voice][sc];{bgm_chain};[bgm_raw][sc]sidechaincompress=threshold=0.03:ratio=4:attack=30:release=350[bgm_duck];[voice][bgm_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.891:attack=5:release=60:level=disabled:latency=enabled[aout]"
+                        );
+                        vec![
+                            "-f".into(),
+                            "concat".into(),
+                            "-safe".into(),
+                            "0".into(),
+                            "-i".into(),
+                            concat_list.display().to_string(),
+                            "-i".into(),
+                            master_wav.display().to_string(),
+                            "-stream_loop".into(),
+                            "-1".into(),
+                            "-i".into(),
+                            timeline.bgm_path.clone().unwrap(),
+                            "-filter_complex".into(),
+                            filter,
+                            "-map".into(),
+                            "0:v:0".into(),
+                            "-map".into(),
+                            "[aout]".into(),
+                            "-c:v".into(),
+                            "copy".into(),
+                            "-c:a".into(),
+                            "aac".into(),
+                            "-ar".into(),
+                            "48000".into(),
+                            "-ac".into(),
+                            "2".into(),
+                            "-b:a".into(),
+                            audio_bitrate.into(),
+                            "-t".into(),
+                            format!("{total_secs:.3}"),
+                            "-movflags".into(),
+                            "+faststart".into(),
+                            tmp_final.display().to_string(),
+                        ]
+                    };
+
                     run_ffmpeg_with_progress(
                         &ffmpeg,
-                        &concat_args,
+                        &args,
                         total_duration_ms * 1000,
                         engine,
                         &final_job,
@@ -2399,49 +2727,13 @@ pub async fn render_chapter_video(
                         final_name,
                     )
                     .await?;
-
-                    if !has_bgm {
-                        std::fs::rename(&joined_mp4, &final_output)?;
-                    } else {
-                        // Only the audio is mixed here with sidechain auto-ducking and smooth fade-in/out.
-                        // Logo and subtitles are already in the cached parts, so video is stream-copied.
-                        let tmp_final = final_output.with_extension("tmp.mp4");
-                        let total_secs = (total_duration_ms as f64 / 1000.0).max(0.5);
-                        let fade_in = 1.5_f64.min(total_secs * 0.25);
-                        let bgm_chain = if total_secs > 4.0 {
-                            let fade_out_start = (total_secs - 2.0).max(fade_in);
-                            format!(
-                                "[1:a]volume={:.2},afade=t=in:st=0:d={fade_in:.2},afade=t=out:st={fade_out_start:.2}:d=2.0[bgm_raw]",
-                                timeline.bgm_volume.clamp(0.0, 1.0)
-                            )
-                        } else {
-                            format!(
-                                "[1:a]volume={:.2},afade=t=in:st=0:d={fade_in:.2}[bgm_raw]",
-                                timeline.bgm_volume.clamp(0.0, 1.0)
-                            )
-                        };
-                        let filter = format!(
-                            "[0:a]asplit=2[voice][sc];{bgm_chain};[bgm_raw][sc]sidechaincompress=threshold=0.03:ratio=4:attack=30:release=350[bgm_duck];[voice][bgm_duck]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]"
-                        );
-                        let audio_bitrate = if preview_540p { "192k" } else { "256k" };
-                        let args = vec![
-                            "-i".into(), joined_mp4.display().to_string(),
-                            "-stream_loop".into(), "-1".into(), "-i".into(), timeline.bgm_path.clone().unwrap(),
-                            "-filter_complex".into(), filter,
-                            "-map".into(), "0:v".into(), "-map".into(), "[aout]".into(),
-                            "-c:v".into(), "copy".into(), "-c:a".into(), "aac".into(),
-                            "-b:a".into(), audio_bitrate.into(), "-movflags".into(), "+faststart".into(),
-                            tmp_final.display().to_string(),
-                        ];
-                        run_ffmpeg_with_progress(&ffmpeg, &args, total_duration_ms * 1000, engine, &final_job, chapter_id, final_name).await?;
-                        std::fs::rename(&tmp_final, &final_output)?;
-                        let _ = std::fs::remove_file(&joined_mp4);
-                    }
-
-                    let _ = std::fs::remove_file(&concat_list);
+                    std::fs::rename(&tmp_final, &final_output)?;
                     Ok(final_output.display().to_string())
                 }
                 .await;
+                let _ = std::fs::remove_file(&master_wav);
+                let _ = std::fs::remove_file(&tmp_final);
+                let _ = std::fs::remove_file(&concat_list);
                 result.map_err(|error| JobError::Permanent(error.to_string()))
             },
         )

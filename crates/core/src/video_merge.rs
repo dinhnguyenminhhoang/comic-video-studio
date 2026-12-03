@@ -149,10 +149,11 @@ async fn probe(ffprobe: &Path, video: &Path) -> Result<Probe> {
     })
 }
 
-fn concat_line(path: &Path) -> String {
+fn concat_entry(path: &Path, duration_ms: u64) -> String {
     format!(
-        "file '{}'",
-        path.display().to_string().replace('\'', "'\\''")
+        "file '{}'\nduration {:.3}",
+        path.display().to_string().replace('\'', "'\\''"),
+        duration_ms.max(40) as f64 / 1000.0
     )
 }
 
@@ -190,8 +191,13 @@ async fn reencode_args(inputs: &[ResolvedInput], first: &Probe, output: &Path) -
         }
         args.push("-i".to_string());
         args.push(input.path.display().to_string());
+        let audio_fade = if input.is_trimmed {
+            ",afade=t=in:st=0:d=0.012,areverse,afade=t=in:st=0:d=0.012,areverse"
+        } else {
+            ""
+        };
         filters.push_str(&format!(
-            "[{n}:v:0]scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={rate},setpts=PTS-STARTPTS,format=yuv420p[v{n}];[{n}:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a{n}];"
+            "[{n}:v:0]scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={rate},setpts=PTS-STARTPTS,format=yuv420p[v{n}];[{n}:a:0]aresample=48000,aformat=channel_layouts=stereo{audio_fade},asetpts=PTS-STARTPTS[a{n}];"
         ));
         concat_inputs.push_str(&format!("[v{n}][a{n}]"));
     }
@@ -203,7 +209,21 @@ async fn reencode_args(inputs: &[ResolvedInput], first: &Probe, output: &Path) -
     args.extend(["-map", "[v]", "-map", "[a]"].map(String::from));
     let encoder = detect_ffmpeg_capabilities().await.recommended_encoder;
     args.extend(video_codec_args(&encoder, false).into_iter().map(String::from));
-    args.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
+    args.extend(
+        [
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-b:a",
+            "256k",
+            "-movflags",
+            "+faststart",
+        ]
+        .map(String::from),
+    );
     args.push(output.display().to_string());
     args
 }
@@ -408,13 +428,74 @@ pub async fn merge_videos(parts: &[MergePart], output: &Path) -> Result<()> {
     if !any_trimmed && same_format {
         let body = inputs
             .iter()
-            .map(|i| concat_line(&i.path))
+            .map(|i| concat_entry(&i.path, i.keep_duration_ms))
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(&list, body)?;
         args.extend(["-f", "concat", "-safe", "0", "-i"].map(String::from));
         args.push(list.display().to_string());
-        args.extend(["-c", "copy", "-movflags", "+faststart"].map(String::from));
+
+        if inputs.len() <= 48 {
+            for input in &inputs {
+                args.push("-i".into());
+                args.push(input.path.display().to_string());
+            }
+            let filter = if inputs.len() == 1 {
+                "[1:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[aout]".to_string()
+            } else {
+                let mut f = String::new();
+                let mut labels = String::new();
+                for j in 0..inputs.len() {
+                    let in_idx = j + 1;
+                    f.push_str(&format!(
+                        "[{in_idx}:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a{j}];"
+                    ));
+                    labels.push_str(&format!("[a{j}]"));
+                }
+                f.push_str(&format!("{labels}concat=n={}:v=0:a=1[aout]", inputs.len()));
+                f
+            };
+            args.extend([
+                "-filter_complex".into(),
+                filter,
+                "-map".into(),
+                "0:v:0".into(),
+                "-map".into(),
+                "[aout]".into(),
+                "-c:v".into(),
+                "copy".into(),
+                "-c:a".into(),
+                "aac".into(),
+                "-ar".into(),
+                "48000".into(),
+                "-ac".into(),
+                "2".into(),
+                "-b:a".into(),
+                "256k".into(),
+                "-movflags".into(),
+                "+faststart".into(),
+            ]);
+        } else {
+            args.extend(
+                [
+                    "-c:v",
+                    "copy",
+                    "-af",
+                    "aresample=48000:async=1:first_pts=0",
+                    "-c:a",
+                    "aac",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-b:a",
+                    "256k",
+                    "-movflags",
+                    "+faststart",
+                ]
+                .map(String::from),
+            );
+        }
         args.push(temporary.display().to_string());
     } else {
         args.extend(reencode_args(&inputs, &inputs[0].probe, &temporary).await);
