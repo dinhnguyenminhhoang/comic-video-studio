@@ -1,4 +1,4 @@
-//! How the AI should talk in Vietnamese: regional words, trend slang, teencode and swearing.
+//! How the AI should talk in English: regional style, internet slang, chat abbreviations, and profanity.
 //!
 //! A series with the default style gets no extra instructions, so its prompts and the request
 //! cache stay exactly as they were.
@@ -11,33 +11,20 @@ const MAX_PHRASE_CHARS: usize = 80;
 const MAX_MEANING_CHARS: usize = 200;
 const MAX_AVOID_CHARS: usize = 1000;
 
-/// Abbreviations a Vietnamese voice would spell out or misread, with how they are said.
+/// English internet/recap abbreviations expanded for natural spoken TTS.
 const SPOKEN_ABBREVIATIONS: &[(&str, &str)] = &[
-    ("ko", "không"),
-    ("hok", "hông"),
-    ("đc", "được"),
-    ("dc", "được"),
-    ("vk", "vợ"),
-    ("ck", "chồng"),
-    ("ny", "người yêu"),
-    ("mn", "mọi người"),
-    ("ae", "anh em"),
-    ("cx", "cũng"),
-    ("vs", "với"),
-    ("bh", "bây giờ"),
-    ("trc", "trước"),
-    ("ntn", "như thế nào"),
-    ("j", "gì"),
-    ("z", "vậy"),
-    ("qtqđ", "quá trời quá đất"),
-    ("clgt", "cái gì thế"),
-    ("vl", "vãi"),
-    ("vcl", "vãi cả lúa"),
-    ("vkl", "vãi cả lúa"),
-    ("đm", "đờ mờ"),
-    ("dm", "đờ mờ"),
-    ("đcm", "đờ cờ mờ"),
-    ("cmn", "con mẹ nó"),
+    ("lol", "L O L"),
+    ("lmao", "L M A O"),
+    ("vs", "versus"),
+    ("mc", "M C"),
+    ("op", "O P"),
+    ("npc", "N P C"),
+    ("tbh", "to be honest"),
+    ("ngl", "not gonna lie"),
+    ("idk", "I don't know"),
+    ("fr", "for real"),
+    ("wtf", "what the heck"),
+    ("af", "as heck"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,31 +72,31 @@ fn region_rule(region: Region) -> Option<&'static str> {
     match region {
         Region::Standard => None,
         Region::Northern => Some(
-            "Giọng miền Bắc (Hà Nội): dùng từ như thế, đấy, nhé, cơ mà, chả, ối giời ơi, thôi xong.",
+            "Casual US Recap style: conversational, punchy American YouTube storytelling with crisp phrasing and relatable reactions.",
         ),
         Region::Central => Some(
-            "Giọng miền Trung (Huế, Nghệ Tĩnh): dùng từ như mô, tê, răng, rứa, chi, ni, nớ, hỉ; giữ câu đủ dễ hiểu cho người vùng khác.",
+            "Dramatic UK Fantasy style: vivid, theatrical British English phrasing with epic gravitas suited for cultivation and fantasy worlds.",
         ),
         Region::Southern => Some(
-            "Giọng miền Nam (Sài Gòn): dùng từ như tui, hông, hen, nghen, dữ thần, quá xá, bà con ơi.",
+            "High-Energy Street Slang style: fast-paced, bold American street and internet energy with hyped-up delivery.",
         ),
         Region::Mekong => Some(
-            "Giọng miền Tây sông nước: dùng từ như hổng, qua, bậu, chèn đét ơi, mèn ơi, quá trời quá đất, dữ hôn.",
+            "Dry Deadpan US style: understated, razor-sharp, deadpan American sarcasm reacting to absurd twists.",
         ),
     }
 }
 
 fn profanity_rule(level: u8) -> &'static str {
     match level {
-        0 => "Không chửi thề, không từ tục.",
+        0 => "Zero profanity and zero swear words.",
         1 => {
-            "Chửi thề mức NHẸ: chỉ cảm thán đời thường như vãi, đỉnh vãi chưởng, trời đất ơi, má ơi, toang thật rồi. Không chửi thẳng mặt."
+            "Mild PG-13 profanity: light exclamations like damn, hell, crap, or screwed when fitting. No strong slurs or heavy swearing."
         }
         2 => {
-            "Chửi thề mức VỪA: được dùng từ gắt như vãi cả nồi, đậu má, mẹ nó, khốn nạn, thằng chó, ngu như bò khi cảnh đáng chửi. Khoảng vài câu một lần."
+            "Moderate profanity: strong words like bastard, asshole, bitch, or pissed off are allowed in tense confrontations—only when earned, every few lines at most."
         }
         _ => {
-            "Chửi thề mức NẶNG ĐÔ cho khán giả người lớn: được chửi thẳng như dân giang hồ nói chuyện (đéo, đệch mợ, vãi cả đái, mẹ kiếp, thằng chó đẻ) ở cao trào, cãi vã, đánh nhau. Không nhồi vào mọi câu."
+            "R-rated profanity for mature audiences: raw street/action profanity (fuck, motherfucker, bullshit, bastard) is allowed during heated fights, betrayals, and climaxes. Do not force it into every sentence."
         }
     }
 }
@@ -121,30 +108,29 @@ pub fn instructions(style: &LanguageStyle, task: WritingTask) -> Option<String> 
     }
     let mut rules = Vec::new();
     rules.push(match task {
-        WritingTask::Translation => "Chỉ đổi CÁCH NÓI của câu dịch: giữ đúng nghĩa, không thêm sự kiện hay lời bình. Mức độ suồng sã phải hợp tính cách, tuổi và vai vế người nói; nhân vật trang nghiêm hoặc trẻ em nói nhẹ hơn hẳn. Tính cách (`personality`), kiểu nói (`speech_style`) và xưng hô gốc của từng nhân vật được ưu tiên tuyệt đối hơn tiếng lóng, giọng cà khịa hay chửi thề. SFX không áp dụng.",
-        WritingTask::Narration => "Áp dụng cho lời kể trong `segments`. `chapter_summary` phải viết trung tính, đầy đủ chữ, không từ lóng và không từ tục. Giọng cà khịa hoặc tiếng lóng chỉ dành cho lời bình của người kể, TUYỆT ĐỐI không làm méo mó tính cách, thái độ, cách xưng hô hay tên gọi chuẩn của từng nhân vật.",
+        WritingTask::Translation => "Adjust ONLY the tone and phrasing of dialogue: preserve exact meaning without adding plot events or commentary. Match informality to the speaker's age, rank, and personality—dignified elders and children speak cleanly. Each character's `personality`, `speech_style`, and directed `pronouns` ALWAYS override slang, sarcasm, or profanity. Never apply to SFX.",
+        WritingTask::Narration => "Apply to narration in `segments`. `chapter_summary` MUST remain neutral, full-word English with zero slang and zero profanity. Sarcastic commentary or slang belongs strictly to the narrator's remarks—NEVER distort a character's core personality, demeanor, forms of address, or canonical name.",
     }.to_string());
     if let Some(rule) = region_rule(style.region) {
         rules.push(rule.to_string());
     }
     if style.cheeky {
-        rules.push("Giọng điệu láo cá, cà khịa, tưng tửng: trêu chọc, mỉa mai, ví von bựa về hành động của nhân vật, như đang kể cho bạn thân nghe.".into());
+        rules.push("Cheeky, sarcastic recap voice: roast bad decisions, point out irony, and deliver witty commentary like telling a wild story to a friend.".into());
     }
     if style.trend_slang {
-        rules.push("Chêm tiếng lóng, câu trend của giới trẻ Việt đúng ngữ cảnh (ví dụ: u là trời, xỉu ngang, ét o ét, ô dề, flex, out trình, toang, gét gô, hết nước chấm). Không dùng quá một cụm trend mỗi một đến hai câu, không dùng sai nghĩa (ví dụ: hết nước chấm chỉ để khen hay/tuyệt vời, không dùng cho cảnh hoảng sợ).".into());
+        rules.push("Use modern US recap/internet slang naturally where it fits the moment (e.g., deadass, no cap, built different, cooked, lowkey, aura, folded, wild). At most one slang phrase per 1–2 sentences, and never misuse it out of context.".into());
     }
     rules.push(profanity_rule(style.profanity).to_string());
     rules.push(if style.teencode {
         let allowed = SPOKEN_ABBREVIATIONS
             .iter()
-            // Swear abbreviations are only offered when swearing is allowed.
             .filter(|(short, _)| style.profanity >= 2 || !is_swear_abbreviation(short))
             .map(|(short, _)| *short)
             .collect::<Vec<_>>()
             .join(", ");
-        format!("Viết kiểu teencode vừa phải để phụ đề có chất mạng. Chỉ dùng các chữ viết tắt sau để giọng đọc phát âm đúng: {allowed}. Không viết tắt tên nhân vật và thuật ngữ. Mọi từ khác vẫn bắt buộc viết tiếng Việt có dấu đầy đủ và đúng chính tả; tuyệt đối không viết tiếng Việt không dấu hoặc gõ lỗi Telex.")
+        format!("Use light internet shorthand sparingly for snappy subtitles. Only use these abbreviations so TTS pronounces them cleanly: {allowed}. Never abbreviate character names or glossary terms.")
     } else {
-        "Viết đầy đủ chữ để giọng đọc phát âm đúng, không teencode, không viết tắt kiểu vl, đm, ko, đc.".into()
+        "Write full English words so TTS pronounces everything naturally; avoid internet shorthand like lol, wtf, or ngl.".into()
     });
     let phrases = style
         .phrases
@@ -157,19 +143,19 @@ pub fn instructions(style: &LanguageStyle, task: WritingTask) -> Option<String> 
         .collect::<Vec<_>>();
     if !phrases.is_empty() {
         rules.push(format!(
-            "Từ/câu người dùng muốn có, ưu tiên dùng khi hợp cảnh, không gượng ép: {}.",
+            "Preferred user catchphrases/slang (use naturally when context fits, never force): {}.",
             phrases.join("; ")
         ));
     }
     if !style.avoid.trim().is_empty() {
         rules.push(format!(
-            "TUYỆT ĐỐI không dùng các từ/câu sau: {}.",
+            "STRICTLY avoid using these words or phrases: {}.",
             style.avoid.trim()
         ));
     }
-    rules.push("Giới hạn luôn áp dụng: không miệt thị vùng miền, dân tộc, giới tính, tôn giáo hay khuyết tật; không tả tình dục; không nhắc hoặc xúc phạm người thật; không dùng lời lẽ tục tĩu nhắm vào trẻ em. Giữ đúng tên riêng và Glossary.".into());
+    rules.push("Always enforce: no slurs or hate speech targeting race, ethnicity, gender, religion, or disability; no explicit sexual descriptions; no attacks on real people; no profanity directed at children. Keep proper names and Glossary exact.".into());
     Some(format!(
-        "## Ngôn ngữ và giọng điệu (ưu tiên hơn mọi quy tắc về từ lóng, Hán Việt/thuần Việt và văn phong ở trên)\n{}",
+        "## Language & Tone Overrides (take priority over general style presets above)\n{}",
         rules
             .iter()
             .map(|r| format!("- {r}"))
@@ -187,10 +173,7 @@ pub fn system_prompt(base: &str, style: &LanguageStyle, task: WritingTask) -> St
 }
 
 fn is_swear_abbreviation(short: &str) -> bool {
-    matches!(
-        short,
-        "vl" | "vcl" | "vkl" | "đm" | "dm" | "đcm" | "cmn" | "clgt"
-    )
+    matches!(short, "wtf" | "af")
 }
 
 fn capitalized(word: &str) -> String {
@@ -223,15 +206,16 @@ pub fn spoken_rules(
         }))
         .map(str::trim)
         .collect();
-    for (short, spoken) in SPOKEN_ABBREVIATIONS {
-        let mut variants = vec![((*short).to_string(), (*spoken).to_string())];
-        // A lone capital such as "Z" is more often a rank or a name than teencode.
+    for (short, default_spoken) in SPOKEN_ABBREVIATIONS {
+        let spoken = match *short {
+            "wtf" if style.profanity >= 2 => "what the fuck",
+            "af" if style.profanity >= 2 => "as fuck",
+            _ => *default_spoken,
+        };
+        let mut variants = vec![((*short).to_string(), spoken.to_string())];
         if short.chars().count() > 1 {
             variants.push((capitalized(short), capitalized(spoken)));
-        }
-        // Swear abbreviations are also shouted; others ("DC", "NY") mean something else.
-        if is_swear_abbreviation(short) {
-            variants.push((short.to_uppercase(), (*spoken).to_string()));
+            variants.push((short.to_uppercase(), spoken.to_string()));
         }
         rules.extend(
             variants

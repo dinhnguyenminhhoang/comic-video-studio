@@ -59,6 +59,31 @@ const DRAMA_KEYWORDS: &[&str] = &[
     "cẩn thận",
     "khoan đã",
     "dừng lại",
+    "but",
+    "suddenly",
+    "however",
+    "until",
+    "impossible",
+    "shocked",
+    "little did they know",
+    "plot twist",
+    "secret",
+    "betray",
+    "betrayal",
+    "truth",
+    "revealed",
+    "unleashed",
+    "terrifying",
+    "awakened",
+    "wait",
+    "stop",
+    "no way",
+    "danger",
+    "trap",
+    "ambush",
+    "realized",
+    "too late",
+    "shattered",
 ];
 
 const HOOK_OPENING_KEYWORDS: &[&str] = &[
@@ -74,6 +99,19 @@ const HOOK_OPENING_KEYWORDS: &[&str] = &[
     "bí mật",
     "hãy nhìn",
     "cuối cùng",
+    "wait",
+    "why",
+    "what",
+    "impossible",
+    "no way",
+    "suddenly",
+    "just then",
+    "watch out",
+    "secret",
+    "turns out",
+    "everyone thought",
+    "little did",
+    "finally",
 ];
 
 const DANGLING_END_WORDS: &[&str] = &[
@@ -98,6 +136,29 @@ const DANGLING_END_WORDS: &[&str] = &[
     "thì",
     "nên",
     "tuy",
+    "and",
+    "but",
+    "or",
+    "so",
+    "because",
+    "when",
+    "while",
+    "if",
+    "although",
+    "though",
+    "until",
+    "unless",
+    "that",
+    "which",
+    "who",
+    "with",
+    "from",
+    "into",
+    "onto",
+    "about",
+    "then",
+    "however",
+    "therefore",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,15 +367,15 @@ fn fallback_caption(
     } else {
         format!(" #{series_tag}")
     };
-    if is_highlight {
-        format!(
-            "{hook_title} — {series_name} Chương {chapter_number} #truyentranh #reviewtruyen #shorts{extra_tag}"
-        )
-    } else {
-        format!(
-            "{hook_title} | {series_name} Chương {chapter_number} (Phần {part}/{total}) #truyentranh #reviewtruyen #shorts{extra_tag}"
-        )
-    }
+    crate::output_labels::short_fallback_caption(
+        series_name,
+        chapter_number,
+        part,
+        total,
+        hook_title,
+        is_highlight,
+        &extra_tag,
+    )
 }
 
 /// Scores how good a cut right AFTER `segments[i]` is for viewer retention.
@@ -1847,7 +1908,7 @@ pub async fn render_chapter_shorts(
         let total_ms = (intro_ms + body_ms + outro_ms).max(400);
 
         let part_label = if settings.show_part_badge && settings.mode == ShortCutMode::Sequential {
-            Some(format!("PHẦN {}/{}", clip.index, total_enabled))
+            Some(crate::output_labels::short_part_badge(clip.index, total_enabled))
         } else {
             None
         };

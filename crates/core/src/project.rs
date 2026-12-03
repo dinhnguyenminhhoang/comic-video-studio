@@ -297,7 +297,7 @@ pub fn manual_ai_characters(characters: &[CharacterRecord]) -> Vec<serde_json::V
             c.series_id, c.name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
         ]).to_string().as_bytes()));
         c.id != original_id || !c.aliases.is_empty()
-            || c.description != "Nhân vật do AI nhận diện từ nội dung truyện."
+            || !crate::output_labels::is_default_ai_description(&c.description)
             || !c.profile.vietnamese_name.is_empty() || !c.profile.gender.is_empty()
             || !c.profile.age.is_empty() || !c.profile.personality.is_empty()
             || !c.profile.speech_style.is_empty() || !c.profile.pronouns.is_empty()

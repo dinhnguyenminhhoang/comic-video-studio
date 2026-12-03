@@ -1817,7 +1817,7 @@ pub(crate) async fn ensure_ai_speaker_bounded(
         )
     );
     sqlx::query("INSERT INTO characters (id, series_id, name, description, ref_panel_ids_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING")
-        .bind(&id).bind(series_id).bind(&name).bind("Nhân vật do AI nhận diện từ nội dung truyện.")
+        .bind(&id).bind(series_id).bind(&name).bind(crate::output_labels::DEFAULT_AI_CHARACTER_DESCRIPTION)
         .bind(serde_json::to_string(&panel_id.into_iter().collect::<Vec<_>>())?).execute(&mut *conn).await?;
     Ok(Some(id))
 }

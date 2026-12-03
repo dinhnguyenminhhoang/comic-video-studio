@@ -283,7 +283,7 @@ export function ShortsSettingsFields({
             compact={compactCards}
             title="Mở đầu Video Short (Intro riêng)"
             subtitle="Chạy trước từng phần Short (khuyên giữ ngắn 1–3 giây)"
-            placeholder="Ví dụ: {hook} — Phần {part}/{total}!"
+            placeholder="Ví dụ: {hook} — Part {part}/{total}!"
             value={value.intro ?? defaultVideoCard()}
             onChange={(intro) => update({ intro })}
             extraPlaceholders={["{part}", "{total}", "{hook}"]}
@@ -292,7 +292,7 @@ export function ShortsSettingsFields({
             compact={compactCards}
             title="Kết thúc Video Short (Outro riêng)"
             subtitle="CTA kéo người xem sang phần sau hoặc video dài"
-            placeholder="Ví dụ: Bấm follow để xem tiếp phần sau của {series} chương {chapter} nhé!"
+            placeholder="Ví dụ: Follow for the next part of {series} Chapter {chapter}!"
             value={value.outro ?? defaultVideoCard()}
             onChange={(outro) => update({ outro })}
             extraPlaceholders={["{part}", "{total}", "{hook}"]}

@@ -101,20 +101,12 @@ fn from_row(row: &SqliteRow) -> Compilation {
 
 impl Compilation {
     pub fn label(&self) -> String {
-        if self.from_number == self.to_number {
-            format!("chương {}", self.from_number)
-        } else {
-            format!("chương {}–{}", self.from_number, self.to_number)
-        }
+        crate::output_labels::chapter_range_lower(&self.from_number, &self.to_number)
     }
 }
 
 pub fn range_label(from_number: &str, to_number: &str) -> String {
-    if from_number == to_number {
-        format!("Chương {from_number}")
-    } else {
-        format!("Chương {from_number}–{to_number}")
-    }
+    crate::output_labels::chapter_range_label(from_number, to_number)
 }
 
 /// Resolves the output MP4 path of a compilation (preferring the recorded existing file).

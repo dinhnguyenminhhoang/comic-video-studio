@@ -10,6 +10,7 @@ pub mod job;
 pub mod language;
 pub mod library;
 pub mod models;
+pub mod output_labels;
 pub mod process_group;
 pub mod project;
 pub mod render;

@@ -32,14 +32,14 @@ export function LanguageStyleFields({ value, onChange }: {
       <button type="button" className="px-2 text-xs text-zinc-500 hover:text-white" onClick={() => onChange(defaultLanguageStyle())}>Xóa hết tùy chỉnh</button>
     </div>
     <div className="grid gap-3 sm:grid-cols-3">
-      {toggle("trend_slang", "Từ lóng & trend", "u là trời, xỉu ngang, toang, flex…")}
+      {toggle("trend_slang", "Từ lóng & trend", "deadass, no cap, built different, cooked…")}
       {toggle("cheeky", "Láo cá, cà khịa", "Trêu chọc, mỉa mai, ví von tưng tửng.")}
-      {toggle("teencode", "Teencode", "ko, đc, vk… trên phụ đề; giọng đọc vẫn đọc đủ chữ.")}
+      {toggle("teencode", "Viết tắt mạng", "lol, wtf, vs, mc… trên phụ đề; giọng đọc tự đọc thành lời.")}
     </div>
     <div className="grid gap-4 sm:grid-cols-2">
-      <label className="space-y-1 text-xs text-zinc-400">Phương ngữ<select className={inputClass} value={value.region} onChange={e => update({ region: e.target.value as Region })}>
-        <option value="standard">Phổ thông</option><option value="northern">Miền Bắc</option><option value="central">Miền Trung</option><option value="southern">Miền Nam</option><option value="mekong">Miền Tây</option>
-      </select><span className="block text-zinc-500">Chỉ đổi từ ngữ; chất giọng chọn ở tab Giọng đọc.</span></label>
+      <label className="space-y-1 text-xs text-zinc-400">Sắc thái vùng / văn phong<select className={inputClass} value={value.region} onChange={e => update({ region: e.target.value as Region })}>
+        <option value="standard">Tiếng Anh Mỹ chuẩn (Standard US)</option><option value="northern">Recap US tự nhiên (Casual US)</option><option value="central">Giả tưởng Anh (Dramatic UK)</option><option value="southern">Slang đường phố (High-Energy US)</option><option value="mekong">Mỉa mai lạnh lùng (Deadpan US)</option>
+      </select><span className="block text-zinc-500">Chỉ đổi cách hành văn; chất giọng chọn ở tab Giọng đọc.</span></label>
       <label className="space-y-1 text-xs text-zinc-400">Chửi thề: <strong className="text-zinc-200">{PROFANITY[value.profanity]}</strong>
         <input aria-label="Mức chửi thề" type="range" min={0} max={3} step={1} className="mt-2 block w-full accent-indigo-500" value={value.profanity} onChange={e => update({ profanity: Number(e.target.value) })} />
         {value.profanity >= 2 && <span className="block text-amber-300">YouTube có thể giới hạn kiếm tiền hoặc độ tuổi; một số model AI sẽ tự nói giảm.</span>}

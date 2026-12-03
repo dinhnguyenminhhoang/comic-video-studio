@@ -58,9 +58,9 @@ impl From<CliProvider> for ProviderId {
 }
 
 #[derive(Parser)]
-#[command(name = "pipeline-cli", about = "Headless CLI runner for Comic Video Studio")]
+#[command(name = "pipeline-cli", about = "Headless CLI runner for Comic Video Studio EN")]
 struct Cli {
-    /// Custom workspace root directory (defaults to Documents/ComicVideoStudio)
+    /// Custom workspace root directory (defaults to Documents/ComicVideoStudio-EN)
     #[arg(long)]
     workspace: Option<PathBuf>,
 

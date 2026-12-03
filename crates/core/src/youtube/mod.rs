@@ -268,7 +268,7 @@ async fn default_document(pool: &SqlitePool, chapter_id: &str) -> Result<Publish
         .await?
         .context("Không tìm thấy bộ truyện.")?;
     let fitted = fit_metadata(ChapterMetadataSuggestion {
-        title: format!("{} - Chương {}", series.name, chapter.number),
+        title: crate::output_labels::youtube_chapter_title(&series.name, &chapter.number),
         description: chapter.summary,
         tags: vec![series.name],
     });
@@ -302,7 +302,10 @@ async fn default_compilation_document(
         if compilation.chapter_ids.len() == 1 {
             descriptions.push(summary.to_string());
         } else {
-            descriptions.push(format!("Chương {}: {}", chapter.number, summary));
+            descriptions.push(crate::output_labels::youtube_compilation_chapter_line(
+                &chapter.number,
+                summary,
+            ));
         }
     }
     let fitted = fit_metadata(ChapterMetadataSuggestion {
@@ -505,11 +508,11 @@ async fn default_short_document(
 
     let hook = clip.hook_title.trim();
     let base_title = if hook.is_empty() {
-        format!("{} - Chương {} Phần {}", series.name, chapter.number, clip.index)
+        crate::output_labels::youtube_short_fallback_title(&series.name, &chapter.number, clip.index)
     } else if total_clips > 1 {
-        format!("{hook} | {} C{} P{}", series.name, chapter.number, clip.index)
+        format!("{hook} | {} Ch.{} Pt.{}", series.name, chapter.number, clip.index)
     } else {
-        format!("{hook} | {} C{}", series.name, chapter.number)
+        format!("{hook} | {} Ch.{}", series.name, chapter.number)
     };
     let raw_title = if base_title.to_lowercase().contains("#shorts") {
         base_title
@@ -521,7 +524,12 @@ async fn default_short_document(
         base_title
     };
 
-    let footer = format!("{} — Chương {} (Phần {}/{})", series.name, chapter.number, clip.index, total_clips.max(1));
+    let footer = crate::output_labels::youtube_short_footer(
+        &series.name,
+        &chapter.number,
+        clip.index,
+        total_clips.max(1),
+    );
     let raw_description = if clip.caption.trim().is_empty() {
         footer
     } else {
@@ -529,12 +537,11 @@ async fn default_short_document(
     };
 
     let mut raw_tags = extract_hashtags(&clip.caption);
-    for t in [
-        "shorts".to_string(),
-        "truyentranh".to_string(),
-        "reviewtruyen".to_string(),
-        series.name.clone(),
-    ] {
+    for t in crate::output_labels::YOUTUBE_SHORT_DEFAULT_TAGS
+        .iter()
+        .map(|s| (*s).to_string())
+        .chain(std::iter::once(series.name.clone()))
+    {
         if !raw_tags.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
             raw_tags.push(t);
         }

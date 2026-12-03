@@ -4,7 +4,7 @@ use crate::ai::prompts::load_prompt;
 use crate::ai::providers::{
     HttpLlmProvider, generate_validated_json_with_check,
 };
-use crate::ai::vietnamese::validate_vietnamese_text;
+use crate::ai::english::validate_memory_document_english;
 use crate::ai::{ChatMessage, ContentPart, LlmProvider, UnifiedRequest};
 use crate::db::{self, SqlitePool};
 use crate::job::{JobEngine, JobError, ResourceKind, RetryPolicy};
@@ -386,9 +386,7 @@ pub async fn merge_characters(
             target.ref_panel_ids.push(reference.clone());
         }
     }
-    if target.description.is_empty()
-        || target.description == "Nhân vật do AI nhận diện từ nội dung truyện."
-    {
+    if crate::output_labels::is_default_ai_description(&target.description) {
         target.description = source.description.clone();
     }
     macro_rules! fill {
@@ -557,6 +555,35 @@ pub(crate) fn is_generic_appearance_name(name: &str) -> bool {
         "nhóm người ",
         "người ",
         "cường giả ",
+        "young man ",
+        "young woman ",
+        "old man ",
+        "old woman ",
+        "girl ",
+        "boy ",
+        "man ",
+        "woman ",
+        "child ",
+        "group of ",
+        "powerhouse ",
+        "character ",
+        "person ",
+        "mysterious ",
+        "horned ",
+        "masked ",
+        "silver-haired ",
+        "white-haired ",
+        "black-haired ",
+        "red-haired ",
+        "green-haired ",
+        "blue-haired ",
+        "purple-haired ",
+        "blonde-haired ",
+        "blond-haired ",
+        "brown-haired ",
+        "golden-haired ",
+        "gray-haired ",
+        "grey-haired ",
     ];
     let markers = [
         "tóc",
@@ -577,6 +604,33 @@ pub(crate) fn is_generic_appearance_name(name: &str) -> bool {
         "bị thương",
         "phẫn nộ",
         "cầm ",
+        "hair",
+        "haired",
+        "robe",
+        "armor",
+        "dress",
+        "eyes",
+        "beard",
+        "scar",
+        "mask",
+        "horn",
+        "cloak",
+        "sword",
+        "wearing",
+        "with ",
+        "in black",
+        "in white",
+        "in red",
+        "in blue",
+        "in green",
+        "in gold",
+        "warrior",
+        "figure",
+        "man",
+        "woman",
+        "girl",
+        "boy",
+        "elder",
     ];
     prefixes.iter().any(|p| norm.starts_with(p)) && markers.iter().any(|m| norm.contains(m))
 }
@@ -600,6 +654,8 @@ fn name_match_terms(name: &str) -> Vec<String> {
             let descriptors = [
                 "tóc", "áo", "nhân", "người", "nam", "nữ", "lão", "thiếu", "cậu", "cô", "tiểu",
                 "đại", "trưởng", "gia", "phủ", "tông", "môn",
+                "hair", "haired", "robe", "armor", "man", "woman", "girl", "boy", "old", "young",
+                "warrior", "figure",
             ];
             if suffix.chars().count() >= 5
                 && !words[words.len() - 2..]
@@ -816,7 +872,7 @@ pub async fn retrieve_context(
     );
     let Some(number) = chapter_number(&chapter.number) else {
         return Ok(
-            json!({"warning":"Số chương không phải số; không lấy bộ nhớ chương khác để tránh sai thứ tự."}),
+            json!({"warning":"Chapter number is not numeric; skipping prior chapter memory to avoid ordering errors."}),
         );
     };
     let previous = list_memories(pool, series_id)
@@ -1231,7 +1287,7 @@ pub async fn prompt_context(
                 }
                 if !mc.appearance.trim().is_empty() {
                     let desc = item["description"].as_str().unwrap_or_default().trim();
-                    let merged_app = if !desc.is_empty() && desc != "Nhân vật do AI nhận diện từ nội dung truyện." {
+                    let merged_app = if !crate::output_labels::is_default_ai_description(desc) {
                         crate::ai::character_guard::merge_trait_text(desc, &mc.appearance, 500)
                     } else {
                         mc.appearance.clone()
@@ -1379,8 +1435,7 @@ pub async fn extract_memory(
     request: UnifiedRequest,
 ) -> Result<MemoryDocument> {
     let (doc, _) = generate_validated_json_with_check::<MemoryDocument, _>(provider, request, |d| {
-        validate_vietnamese_text(&d.summary)?;
-        validate_vietnamese_text(&d.rolling_summary)?;
+        validate_memory_document_english(d)?;
         Ok(())
     })
     .await?;
@@ -1395,8 +1450,7 @@ async fn extract_memory_checked(
     speaker_counts: &std::collections::HashMap<String, usize>,
 ) -> Result<MemoryDocument> {
     let (doc, _) = generate_validated_json_with_check::<MemoryDocument, _>(provider, request, |d| {
-        validate_vietnamese_text(&d.summary)?;
-        validate_vietnamese_text(&d.rolling_summary)?;
+        validate_memory_document_english(d)?;
         crate::ai::character_guard::validate_memory_document_characters(bible, d, speaker_counts)?;
         Ok(())
     })

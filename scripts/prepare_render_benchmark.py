@@ -12,7 +12,7 @@ import uuid
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chapter", required=True, help="Chapter UUID")
-    parser.add_argument("--workspace", type=Path, default=Path.home() / "Documents" / "ComicVideoStudio")
+    parser.add_argument("--workspace", type=Path, default=Path.home() / "Documents" / "ComicVideoStudio-EN")
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[1] / ".playwright-mcp" / "speed-audit")
     args = parser.parse_args()
     source = args.workspace.resolve()

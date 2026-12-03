@@ -10,7 +10,7 @@ use crate::ai::providers::{
     HttpLlmProvider, InvalidOutput, generate_validated_json, generate_validated_json_with_check,
     prepare_image_jpeg_bytes,
 };
-use crate::ai::vietnamese::{is_ocr_noise, validate_vietnamese_text};
+use crate::ai::english::{is_ocr_noise, validate_english_text};
 use crate::ai::{ChatMessage, ContentPart, UnifiedRequest};
 use crate::db::{
     SqlitePool, VisionPanelDialogues, apply_ai_translations, apply_vision_dialogues,
@@ -907,7 +907,7 @@ async fn vision_chapter(
                     |chunk, _done| {
                         let mut parts = vec![ContentPart {
                             text: Some(format!(
-                                "Bộ truyện: {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory): {}\n\nDưới đây là {} khung cần phân tích. Mỗi khung gồm một dòng thông tin, rồi đến ảnh của khung đó. Mảng `panels` phải có đúng {} phần tử, theo đúng thứ tự này. scene_summary dưới 40 từ.",
+                                "Series: {}\nContext (JSON containing project, characters, glossary, story_memory): {}\n\nBelow are {} panels to analyze. Each panel has one metadata line followed by its image. The `panels` array must contain exactly {} items in this exact order. Keep `scene_summary` under 40 words in natural English.",
                                 series.name, char_context, chunk.len(), chunk.len()
                             )),
                             image_path: None,
@@ -915,7 +915,7 @@ async fn vision_chapter(
                         for item in chunk {
                             parts.push(ContentPart {
                                 text: Some(format!(
-                                    "panel_id: {} | Vùng chữ có sẵn: {}",
+                                    "panel_id: {} | Existing text regions: {}",
                                     item.panel_id, item.ocr_desc
                                 )),
                                 image_path: None,
@@ -947,10 +947,13 @@ async fn vision_chapter(
                     |_chunk, output| {
                         let mut converted = Vec::with_capacity(output.panels.len());
                         for p in &output.panels {
-                            validate_vietnamese_text(&p.scene_summary)?;
+                            validate_english_text(&p.scene_summary)?;
+                            for c in &p.characters {
+                                validate_english_text(c)?;
+                            }
                             for d in &p.dialogues {
                                 if d.text_kind != "sfx" {
-                                    validate_vietnamese_text(&d.text_vi)?;
+                                    validate_english_text(&d.text_vi)?;
                                 }
                             }
                             converted.push(ScenePanelSummary {
@@ -1597,7 +1600,7 @@ async fn translate_chapter(
                             role: "user".into(),
                             parts: vec![ContentPart {
                                 text: Some(format!(
-                                    "Bộ truyện: {}\nDịch đúng {} câu trong `items` sang tiếng Việt. Mảng `translations` phải có đúng {} phần tử, mỗi region_id trong `items` xuất hiện một lần. Dữ liệu (JSON):\n{}",
+                                    "Series: {}\nTranslate exactly {} lines in `items` into natural spoken English. The `translations` array must contain exactly {} items, with each region_id from `items` appearing once. Data (JSON):\n{}",
                                     series.name,
                                     chunk.len(),
                                     chunk.len(),
@@ -1624,7 +1627,7 @@ async fn translate_chapter(
                             }
                             let is_edited = chunk.iter().any(|r| r.id == t.region_id && r.edited);
                             if !is_edited {
-                                validate_vietnamese_text(&t.translation)?;
+                                validate_english_text(&t.translation)?;
                             }
                         }
                         crate::ai::character_guard::validate_translate_characters(
@@ -2077,7 +2080,7 @@ pub(crate) async fn run_generate_script_configured(
                             let item = if !r.translation.trim().is_empty() {
                                 json!({
                                     "panel_id": panel_id,
-                                    "vi": r.translation.trim(),
+                                    "en": r.translation.trim(),
                                     "speaker": speaker,
                                     "emotion": r.emotion,
                                     "text_kind": r.text_kind,
@@ -2086,7 +2089,7 @@ pub(crate) async fn run_generate_script_configured(
                                 json!({
                                     "panel_id": panel_id,
                                     "src": r.src_text.trim(),
-                                    "vi": "",
+                                    "en": "",
                                     "speaker": speaker,
                                     "emotion": r.emotion,
                                     "text_kind": r.text_kind,
@@ -2318,20 +2321,20 @@ pub(crate) async fn run_generate_script_configured(
                         let active_cast_dossier = bible.active_cast_dossier(&chunk_hints, false);
                         let opening = if chunk.first() == chapter_panel_ids.first() {
                             if direct_opening {
-                                "BẮT ĐẦU TRỰC TIẾP bằng diễn biến truyện đầu tiên. Các khung giới thiệu/credit đã bị bỏ. Bỏ quy tắc Hook: không chào, không mở bài, không tóm tắt lại, không bịa câu mở đầu và không nhắc phần đã bỏ."
+                                "START DIRECTLY with the first story event. Intro/credit panels have been removed. Skip the Hook rule: no greeting, no intro, no recap, no invented opening, and do not mention skipped panels."
                             } else {
-                                "MỞ ĐẦU CHƯƠNG: đoạn đầu là Hook ngắn gọn, kịch tính."
+                                "CHAPTER OPENING: start with a punchy, high-curiosity 5-8 second Hook."
                             }
                         } else {
-                            "KHÔNG PHẢI MỞ ĐẦU: bỏ quy tắc Hook, không chào, không giới thiệu lại, kể nối tiếp liền mạch."
+                            "NOT AN OPENING: skip the Hook rule, no greeting, no re-introduction; continue seamlessly."
                         };
                         let ending = if chunk.last() == chapter_panel_ids.last() {
-                            "KẾT THÚC CHƯƠNG: đây là phần cuối của chương."
+                            "CHAPTER ENDING: this is the final part of the chapter."
                         } else {
-                            "Chương vẫn tiếp tục sau phần này: chưa kết thúc chương."
+                            "The chapter continues after this part: do not wrap up the chapter yet."
                         };
                         let payload = format!(
-                            "Bộ truyện: {} (Chương {}). Bạn đang viết lời kể cho trang {}–{} trên tổng {} trang.\n{opening} {ending}\nPhong cách riêng: {}\nĐộ dài mục tiêu cho phần này: khoảng {} từ tiếng Việt. Giữ sát mức độ dài này; gộp các khung liên tiếp vào cùng một đoạn thay vì tách thành nhiều đoạn dài lê thê. Không kéo dài các tình tiết ngắn.\nQUY TẮC PHỦ KHUNG BẮT BUỘC: gán ĐẦY ĐỦ mọi panel_id trong danh sách bên dưới, mỗi ID xuất hiện đúng một lần và đúng thứ tự đọc, xuyên suốt các phần tử `segments` (gộp các panel_id liền nhau khi cần).\n`chapter_summary` chỉ tóm tắt diễn biến của riêng phần này trong 1–2 câu tiếng Việt có dấu đầy đủ.\nToàn cảnh mạch truyện chương này (chỉ dùng để tạo Hook mở đầu trúng cao trào và giữ nhịp — chỉ viết lời kể cho các panel_id của phần này): {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory của các chương trước): {}\nHồ sơ BẮT BUỘC của nhân vật đang xuất hiện trong phần này (active_cast_dossier — dùng đúng tên, bộc lộ chính xác 100% tính cách, khẩu khí và xưng hô): {}\nDanh sách nhân vật đã xác nhận trong cả chương (chapter_confirmed_characters): {}\nLời kể ngay trước phần này (kể nối tiếp, không lặp lại): {}\nDanh sách panel_id của phần này theo thứ tự đọc: {}\nMô tả cảnh (Vision scenes): {}\nThoại đã dịch chuẩn (Translated dialogues): {}",
+                            "Series: {} (Chapter {}). You are writing narration for pages {}–{} of {} total pages.\n{opening} {ending}\nStyle prompt: {}\nTarget length for this part: about {} English words. Stay close to this word count; combine consecutive panels into a single flowing segment rather than splitting into bloated paragraphs. Do not pad short beats.\nMANDATORY PANEL COVERAGE RULE: assign EVERY panel_id listed below, each appearing once in exact reading order across `segments` (group adjacent panel_ids when needed).\n`chapter_summary` must summarize ONLY this part's events in 1–2 neutral English sentences.\nChapter arc overview (use ONLY to aim the opening hook at peak tension and keep pacing—narrate ONLY the panel_ids in this part): {}\nContext (JSON containing project, characters, glossary, prior chapter story_memory): {}\nMANDATORY active character dossiers for this part (active_cast_dossier — use exact canonical names and express 100% of each character's personality, speech style, and pronouns): {}\nChapter-confirmed character roster (chapter_confirmed_characters): {}\nNarration just before this part (continue seamlessly without repeating): {}\nPanel IDs for this part in reading order: {}\nVision scenes: {}\nTranslated dialogues: {}",
                             series.name,
                             chapter.number,
                             unit.page_no,
@@ -2371,9 +2374,9 @@ pub(crate) async fn run_generate_script_configured(
                         }
                     },
                     |chunk, output| {
-                        validate_vietnamese_text(&output.chapter_summary)?;
+                        validate_english_text(&output.chapter_summary)?;
                         for seg in &output.segments {
-                            validate_vietnamese_text(&seg.text)?;
+                            validate_english_text(&seg.text)?;
                         }
                         let raw_segs: Vec<(String, Vec<String>)> = output
                             .segments
@@ -2598,7 +2601,7 @@ pub async fn rewrite_script_segment(
     let req = UnifiedRequest {
         model: profile.model.clone(),
         system: system_prompt(
-            "Bạn là biên tập viên lời kể review truyện tranh tiếng Việt. Chỉ viết lại ĐÚNG đoạn lời kể được cung cấp theo yêu cầu của người dùng. Giữ đúng tên nhân vật, tính cách, cách nói và xưng hô theo hồ sơ. Bắt buộc viết tiếng Việt có dấu đầy đủ, đúng chính tả, không viết dính chữ, không gõ lỗi Telex. Trả về JSON `{ \"text\": \"...\" }`.",
+            "You are an English comic recap script editor. Rewrite ONLY the provided narration segment according to the user's request. Keep character names, personalities, speech styles, and relationships consistent with the provided profiles. Write natural spoken English with no Markdown or raw IDs. Return JSON `{ \"text\": \"...\" }`.",
             &series.project_settings.language,
             WritingTask::Narration,
         ),
@@ -2606,7 +2609,7 @@ pub async fn rewrite_script_segment(
             role: "user".into(),
             parts: vec![ContentPart {
                 text: Some(format!(
-                    "Hồ sơ nhân vật liên quan (giữ đúng tên, tính cách, khẩu khí và xưng hô): {}\nThuật ngữ (Glossary): {}\nĐoạn lời kể hiện tại:\n{}\n\nYêu cầu chỉnh sửa:\n{}",
+                    "Relevant character profiles (keep names, personalities, speech styles, and relationships consistent): {}\nGlossary: {}\nCurrent narration:\n{}\n\nEdit request:\n{}",
                     json!(active_cast_dossier),
                     series.glossary_json,
                     target.text,
@@ -2644,9 +2647,9 @@ pub async fn rewrite_script_segment(
                         RewriteSegmentOutput,
                         _,
                     >(&provider, req, |out| {
-                        validate_vietnamese_text(&out.text)?;
+                        validate_english_text(&out.text)?;
                         if crate::ai::character_guard::contains_raw_character_id(&out.text) {
-                            return Err("Lời kể không được chứa mã ID `ai-...` hay UUID.".into());
+                            return Err("Narration must not contain raw IDs (`ai-...` or UUID).".into());
                         }
                         Ok(())
                     })
@@ -2837,7 +2840,7 @@ pub async fn generate_compilation_metadata(
         } else {
             format!(" ({})", chapter.title.trim())
         };
-        summary_parts.push(format!("Chương {}{}: {}", chapter.number, title_part, s));
+        summary_parts.push(format!("Chapter {}{}: {}", chapter.number, title_part, s));
     }
     let combined_raw = summary_parts.join("\n");
     let combined: String = combined_raw.chars().take(12_000).collect();
@@ -3096,7 +3099,7 @@ mod batching_checkpoint_tests {
         let series = crate::db::create_series(
             &pool,
             "Cache fixture",
-            "vi",
+            "en",
             crate::models::ReadingDirection::Ltr,
             "",
         )

@@ -11,8 +11,6 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
-const DEFAULT_AI_DESCRIPTION: &str = "Nhân vật do AI nhận diện từ nội dung truyện.";
-
 const HONORIFIC_PREFIXES: &[&str] = &[
     "đại quản gia ",
     "quản gia ",
@@ -29,11 +27,27 @@ const HONORIFIC_PREFIXES: &[&str] = &[
     "tiền bối ",
     "tiểu ",
     "lão ",
+    "young master ",
+    "sect leader ",
+    "senior brother ",
+    "junior sister ",
+    "patriarch ",
+    "princess ",
+    "general ",
+    "grandpa ",
+    "master ",
+    "prince ",
+    "elder ",
+    "lady ",
+    "lord ",
 ];
 
 const SHORT_NAME_DESCRIPTORS: &[&str] = &[
     "tóc", "áo", "nhân", "người", "nam", "nữ", "lão", "thiếu", "cậu", "cô", "tiểu", "đại",
     "trưởng", "gia", "phủ", "tông", "môn",
+    "hair", "haired", "robe", "robed", "armor", "armored", "dress", "man", "woman", "girl",
+    "boy", "old", "young", "elder", "master", "lord", "lady", "warrior", "figure", "person",
+    "mysterious", "horned", "masked",
 ];
 
 const HAIR_COLOR_CUES: &[&str] = &[
@@ -51,6 +65,34 @@ const HAIR_COLOR_CUES: &[&str] = &[
     "tóc hồng",
     "tóc cam",
     "tóc xám",
+    "black hair",
+    "black-haired",
+    "purple hair",
+    "purple-haired",
+    "silver hair",
+    "silver-haired",
+    "white hair",
+    "white-haired",
+    "red hair",
+    "red-haired",
+    "blonde hair",
+    "blonde-haired",
+    "blond hair",
+    "blond-haired",
+    "golden hair",
+    "golden-haired",
+    "blue hair",
+    "blue-haired",
+    "green hair",
+    "green-haired",
+    "brown hair",
+    "brown-haired",
+    "pink hair",
+    "pink-haired",
+    "gray hair",
+    "gray-haired",
+    "grey hair",
+    "grey-haired",
 ];
 
 const EXTRA_VISUAL_CUES: &[(&str, usize)] = &[
@@ -89,6 +131,36 @@ const EXTRA_VISUAL_CUES: &[(&str, usize)] = &[
     ("phụ nữ", 1),
     ("cô gái", 1),
     ("nhỏ nhắn", 1),
+    ("black robe", 2),
+    ("white robe", 2),
+    ("blue robe", 2),
+    ("red robe", 2),
+    ("green robe", 2),
+    ("purple robe", 2),
+    ("golden armor", 2),
+    ("gold armor", 2),
+    ("black armor", 2),
+    ("red dress", 2),
+    ("white dress", 2),
+    ("black dress", 2),
+    ("red eyes", 2),
+    ("blue eyes", 2),
+    ("golden eyes", 2),
+    ("white beard", 2),
+    ("long beard", 2),
+    ("horned", 2),
+    ("dragon horns", 2),
+    ("scar", 2),
+    ("scarred", 2),
+    ("mask", 2),
+    ("masked", 2),
+    ("young man", 1),
+    ("young woman", 1),
+    ("old man", 1),
+    ("old woman", 1),
+    ("girl", 1),
+    ("boy", 1),
+    ("warrior", 1),
 ];
 
 pub fn normalize_name(s: &str) -> String {
@@ -128,7 +200,12 @@ pub fn strip_honorific_prefix(norm: &str) -> Option<&str> {
     for prefix in HONORIFIC_PREFIXES {
         if let Some(rest) = norm.strip_prefix(prefix) {
             let rest = rest.trim();
-            if rest.split_whitespace().count() >= 2 && rest.chars().count() >= 5 {
+            let is_long_prefix = prefix.trim().split_whitespace().count() >= 2 || prefix.trim().chars().count() >= 5;
+            if is_long_prefix {
+                if rest.chars().count() >= 2 {
+                    return Some(rest);
+                }
+            } else if rest.split_whitespace().count() >= 2 && rest.chars().count() >= 5 {
                 return Some(rest);
             }
         }
@@ -177,6 +254,17 @@ fn is_meta_placeholder_trait(clause: &str) -> bool {
         "khong neu trong",
         "trong phan prose",
         "khong co hanh dong rieng noi bat",
+        "not enough dialogue",
+        "not mentioned in this chapter",
+        "no direct action in this chapter",
+        "unclear in this chapter",
+        "in the prose",
+        "insufficient dialogue",
+        "not enough information",
+        "no dialogue in this chapter",
+        "not shown in this chapter",
+        "unable to determine",
+        "unknown in this chapter",
     ];
     PLACEHOLDERS.iter().any(|p| folded.contains(p))
 }
@@ -244,6 +332,21 @@ pub fn extract_appearance_tokens(text: &str) -> HashSet<String> {
     for cue in HAIR_COLOR_CUES {
         if norm.contains(cue) {
             tokens.insert((*cue).to_string());
+            if let Some(color) = cue.strip_suffix("-haired") {
+                let normalized_color = match color {
+                    "blond" => "blonde",
+                    "grey" => "gray",
+                    other => other,
+                };
+                tokens.insert(format!("{normalized_color} hair"));
+            } else if let Some(color) = cue.strip_suffix(" hair") {
+                let normalized_color = match color {
+                    "blond" => "blonde",
+                    "grey" => "gray",
+                    other => other,
+                };
+                tokens.insert(format!("{normalized_color} hair"));
+            }
         }
     }
     for (cue, _) in EXTRA_VISUAL_CUES {
@@ -391,7 +494,7 @@ pub struct CharacterBible {
 fn is_manual_character(c: &CharacterRecord) -> bool {
     !c.id.starts_with("ai-")
         || !c.aliases.is_empty()
-        || (!c.description.trim().is_empty() && c.description.trim() != DEFAULT_AI_DESCRIPTION)
+        || !crate::output_labels::is_default_ai_description(&c.description)
         || !c.profile.vietnamese_name.trim().is_empty()
         || !c.profile.gender.trim().is_empty()
         || !c.profile.age.trim().is_empty()
@@ -525,7 +628,7 @@ impl CharacterBible {
                 continue;
             }
 
-            let desc = if c.description.trim() == DEFAULT_AI_DESCRIPTION {
+            let desc = if crate::output_labels::is_default_ai_description(&c.description) {
                 String::new()
             } else {
                 c.description.trim().to_string()
@@ -1098,6 +1201,9 @@ fn find_leaked_generic_phrases(text: &str) -> Vec<String> {
             r"(?iu)\b(",
             r"(?:thằng nhóc|cậu bé|thiếu niên|thiếu nữ|cô gái|người phụ nữ|nam nhân|nam tử|nữ nhân|lão giả|gã|tên|nhân vật)\s+",
             r"(?:tóc\s+\p{L}+(?:\s+\p{L}+)?|mặc\s+(?:áo|váy|y phục)\s+\p{L}+(?:\s+\p{L}+)?|áo\s+\p{L}+(?:\s+\p{L}+)?|uy hiếp)",
+            r"|(?:young man|young woman|old man|old woman|girl|boy|man|woman|warrior|figure)\s+(?:with\s+[a-z-]+\s+(?:hair|beard|eyes|armor|robe|robes|mask|horns)|in\s+(?:a\s+)?[a-z-]+\s+(?:robe|robes|armor|dress|cloak|outfit))",
+            r"|(?:silver|white|black|red|green|blue|purple|blonde|blond|golden|brown|gray|grey)-haired\s+(?:old\s+man|old\s+woman|young\s+man|young\s+woman|man|woman|girl|boy|elder|warrior)",
+            r"|horned\s+warrior|mysterious\s+(?:man|woman|figure|elder)|masked\s+(?:man|woman|figure|warrior)",
             r")\b"
         ))
         .unwrap()
@@ -1118,14 +1224,14 @@ pub fn validate_vision_characters(
     for panel in panels {
         if contains_raw_character_id(&panel.scene_summary) {
             return Err(
-                "scene_summary không được chứa mã ID `ai-...` hay UUID. Hãy dùng tên hiển thị tiếng Việt của nhân vật."
+                "scene_summary must not contain raw IDs (`ai-...` or UUID). Use the character's English display name."
                     .into(),
             );
         }
         for c in &panel.characters {
             if is_raw_id_or_uuid(c) || contains_raw_character_id(c) {
                 return Err(format!(
-                    "Trường `characters` của khung {} chứa mã ID `{c}`. Phải ghi tên hiển thị tiếng Việt của nhân vật.",
+                    "Panel {} `characters` field contains raw ID `{c}`. Use the character's canonical English display name.",
                     panel.panel_id
                 ));
             }
@@ -1133,7 +1239,7 @@ pub fn validate_vision_characters(
                 && let Some(matched) = bible.resolve_generic_by_appearance(c, &prior_pool)
             {
                 return Err(format!(
-                    "Khung {} đang ghi mô tả chung `{c}` nhưng ngoại hình khớp với nhân vật đã biết `{}` (ngoại hình: `{}`). Hãy dùng đúng tên `{}`.",
+                    "Panel {} uses generic description `{c}` which matches known character `{}` (appearance: `{}`). Use `{}` instead.",
                     panel.panel_id, matched.canonical_name, matched.appearance, matched.canonical_name
                 ));
             }
@@ -1149,7 +1255,7 @@ pub fn validate_vision_characters(
 
         for d in &panel.dialogues {
             if contains_raw_character_id(&d.text_vi) {
-                return Err("Lời thoại `text_vi` không được chứa mã ID `ai-...` hay UUID.".into());
+                return Err("Dialogue `text_vi` must not contain raw IDs (`ai-...` or UUID).".into());
             }
             if let Some(speaker) = d.speaker.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 && is_generic_appearance_name(speaker)
@@ -1157,7 +1263,7 @@ pub fn validate_vision_characters(
                 if let Some(matched) = bible.resolve_generic_by_appearance(speaker, &prior_pool) {
                     let target = matched.id.as_deref().unwrap_or(&matched.canonical_name);
                     return Err(format!(
-                        "Người nói `{speaker}` ở khung {} khớp với nhân vật đã có `{}` (id: `{target}`, ngoại hình: `{}`). Hãy dùng đúng `{target}`.",
+                        "Speaker `{speaker}` in panel {} matches known character `{}` (id: `{target}`, appearance: `{}`). Use `{target}`.",
                         panel.panel_id, matched.canonical_name, matched.appearance
                     ));
                 }
@@ -1168,7 +1274,7 @@ pub fn validate_vision_characters(
                     {
                         let target = cand.id.as_deref().unwrap_or(&cand.canonical_name);
                         return Err(format!(
-                            "Người nói `{speaker}` ở khung {} khớp với nhân vật `{}` vừa xuất hiện trong lời thoại (id: `{target}`). Hãy dùng `{target}`.",
+                            "Speaker `{speaker}` in panel {} matches character `{}` named in dialogue (id: `{target}`). Use `{target}`.",
                             panel.panel_id, cand.canonical_name
                         ));
                     }
@@ -1200,7 +1306,7 @@ pub fn validate_translate_characters(
     for out in outputs {
         if contains_raw_character_id(&out.translation) {
             return Err(format!(
-                "Bản dịch của `{}` không được chứa mã ID `ai-...` hay UUID.",
+                "Translation for `{}` must not contain raw IDs (`ai-...` or UUID).",
                 out.region_id
             ));
         }
@@ -1215,7 +1321,7 @@ pub fn validate_translate_characters(
         };
         if speaker.starts_with("ai-") && bible.resolve_name(speaker).is_none() {
             return Err(format!(
-                "Speaker `{speaker}` cho câu `{}` là ID không tồn tại trong hồ sơ. Hãy dùng đúng ID có sẵn hoặc tên nhân vật.",
+                "Speaker `{speaker}` for `{}` is an unknown ID. Use an existing character ID or canonical English name.",
                 out.region_id
             ));
         }
@@ -1224,7 +1330,7 @@ pub fn validate_translate_characters(
         {
             let target = matched.id.as_deref().unwrap_or(&matched.canonical_name);
             return Err(format!(
-                "Speaker `{speaker}` cho câu `{}` khớp với nhân vật đã biết `{}` (id: `{target}`, ngoại hình: `{}`). Hãy chuẩn hóa speaker về `{target}`.",
+                "Speaker `{speaker}` for `{}` matches known character `{}` (id: `{target}`, appearance: `{}`). Normalize speaker to `{target}`.",
                 out.region_id, matched.canonical_name, matched.appearance
             ));
         }
@@ -1242,7 +1348,7 @@ pub fn validate_script_characters(
 ) -> std::result::Result<(), String> {
     if contains_raw_character_id(summary) {
         return Err(
-            "chapter_summary không được chứa mã ID `ai-...` hay UUID. Hãy dùng tên tiếng Việt của nhân vật."
+            "chapter_summary must not contain raw IDs (`ai-...` or UUID). Use the character's English name."
                 .into(),
         );
     }
@@ -1251,7 +1357,7 @@ pub fn validate_script_characters(
     for (text, panel_ids) in segments {
         if contains_raw_character_id(text) {
             return Err(
-                "Lời kể trong `segments[].text` không được chứa mã ID `ai-...` hay UUID. Hãy dùng tên nhân vật."
+                "Narration in `segments[].text` must not contain raw IDs (`ai-...` or UUID). Use character names."
                     .into(),
             );
         }
@@ -1318,7 +1424,7 @@ pub fn validate_script_characters(
                 && !bible.matches_text(matched, &seg_norm, &seg_folded)
             {
                 return Err(format!(
-                    "Lời kể đang gọi nhân vật đã biết `{}` bằng mô tả ngoại hình `{phrase}`. Hãy thay bằng đúng tên `{}` và thể hiện đúng tính cách của họ.",
+                    "Narration refers to known character `{}` via generic appearance `{phrase}`. Replace it with `{}` and express their true personality.",
                     matched.canonical_name, matched.canonical_name
                 ));
             }
@@ -1346,7 +1452,7 @@ pub fn validate_script_characters(
                 let c = &bible.characters[idx];
                 if !bible.matches_text(c, &text_norm, &text_folded) {
                     return Err(format!(
-                        "Nhân vật `{}` nói {count} câu thoại trong phần này nhưng chưa được gọi tên trong lời kể. Hãy nêu rõ tên `{}` và bộc lộ đúng tính cách/khẩu khí của họ.",
+                        "Character `{}` speaks {count} dialogue lines in this section but is never named in the narration. Name `{}` explicitly and reflect their personality and speech style.",
                         c.canonical_name, c.canonical_name
                     ));
                 }
@@ -1364,7 +1470,7 @@ pub fn validate_memory_document_characters(
 ) -> std::result::Result<(), String> {
     if contains_raw_character_id(&doc.summary) || contains_raw_character_id(&doc.rolling_summary) {
         return Err(
-            "Tóm tắt và mạch truyện không được chứa mã ID `ai-...` hay UUID. Hãy dùng tên tiếng Việt."
+            "summary and rolling_summary must not contain raw IDs (`ai-...` or UUID). Use English character names."
                 .into(),
         );
     }
@@ -1378,7 +1484,7 @@ pub fn validate_memory_document_characters(
     for c in &doc.characters {
         if is_raw_id_or_uuid(&c.name) || contains_raw_character_id(&c.name) {
             return Err(format!(
-                "Tên nhân vật `{}` trong bộ nhớ là mã ID. Phải ghi tên tiếng Việt.",
+                "Character name `{}` in memory is a raw ID. Use their canonical English name.",
                 c.name
             ));
         }
@@ -1386,7 +1492,7 @@ pub fn validate_memory_document_characters(
             && let Some(matched) = bible.resolve_generic_by_appearance(&c.name, &prior_pool)
         {
             return Err(format!(
-                "Nhân vật `{}` trong bộ nhớ khớp với nhân vật đã biết `{}` (ngoại hình: `{}`). Hãy dùng tên `{}`.",
+                "Memory character `{}` matches known character `{}` (appearance: `{}`). Use `{}`.",
                 c.name, matched.canonical_name, matched.appearance, matched.canonical_name
             ));
         }
@@ -1395,7 +1501,7 @@ pub fn validate_memory_document_characters(
             && normalize_name(&existing.canonical_name) != normalize_name(&c.name)
         {
             return Err(format!(
-                "Tên `{}` là bí danh của `{}`. Hãy đặt `{}` ở trường `name` và giữ `{}` trong `aliases`.",
+                "Name `{}` is an alias of `{}`. Put `{}` in `name` and keep `{}` in `aliases`.",
                 c.name, existing.canonical_name, existing.canonical_name, c.name
             ));
         }
@@ -1405,7 +1511,7 @@ pub fn validate_memory_document_characters(
             .unwrap_or(0);
         if count >= 2 && c.personality.trim().is_empty() && c.speech_style.trim().is_empty() {
             return Err(format!(
-                "Nhân vật `{}` nói {count} câu thoại trong chương nhưng để trống cả `personality` và `speech_style`. Hãy ghi rõ tính cách và cách nói thể hiện qua chương.",
+                "Character `{}` speaks {count} lines in this chapter but left both `personality` and `speech_style` empty. Describe their personality and speech style.",
                 c.name
             ));
         }
@@ -1417,7 +1523,7 @@ pub fn validate_memory_document_characters(
             || contains_raw_character_id(&r.from)
             || contains_raw_character_id(&r.to)
         {
-            return Err("Quan hệ `from`/`to` không được chứa mã ID `ai-...` hay UUID.".into());
+            return Err("Relationship `from`/`to` must not contain raw IDs (`ai-...` or UUID).".into());
         }
     }
 

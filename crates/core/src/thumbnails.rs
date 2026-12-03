@@ -169,11 +169,7 @@ async fn collect_chapter_sources(
 }
 
 fn compilation_badge(from_number: &str, to_number: &str) -> String {
-    if from_number == to_number {
-        format!("CHƯƠNG {from_number}")
-    } else {
-        format!("CHƯƠNG {from_number}–{to_number}")
-    }
+    crate::output_labels::chapter_range_badge(from_number, to_number)
 }
 
 pub async fn get_chapter_thumbnails(
@@ -197,7 +193,7 @@ pub async fn get_chapter_thumbnails(
     let badge = saved
         .as_ref()
         .map(|s| s.badge.clone())
-        .unwrap_or_else(|| format!("CHƯƠNG {}", chapter.number));
+        .unwrap_or_else(|| crate::output_labels::chapter_badge(&chapter.number));
     let generated = saved.filter(|set| {
         set.source_ids
             .iter()

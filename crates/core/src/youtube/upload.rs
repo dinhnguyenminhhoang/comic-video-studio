@@ -838,8 +838,8 @@ fn request_body(document: &PublishDocument) -> Value {
             "description": document.description,
             "tags": document.tags,
             "categoryId": document.category_id,
-            "defaultLanguage": "vi",
-            "defaultAudioLanguage": "vi",
+            "defaultLanguage": crate::output_labels::YOUTUBE_DEFAULT_LANGUAGE,
+            "defaultAudioLanguage": crate::output_labels::YOUTUBE_DEFAULT_AUDIO_LANGUAGE,
         },
         "status": {
             "privacyStatus": document.privacy.as_str(),

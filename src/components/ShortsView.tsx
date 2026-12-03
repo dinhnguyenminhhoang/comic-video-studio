@@ -419,8 +419,8 @@ function ChapterShortsView() {
       id: `short_manual_${Date.now().toString(36)}`,
       index: nextIdx,
       enabled: true,
-      hook_title: timeline.segments[startIdx].text.slice(0, 48).trim() || `Phần ${nextIdx}`,
-      caption: `${series?.name ?? "Truyện tranh"} — Phần ${nextIdx} #truyentranh #shorts`,
+      hook_title: timeline.segments[startIdx].text.slice(0, 48).trim() || `Part ${nextIdx}`,
+      caption: `${series?.name ?? "Comic"} — Part ${nextIdx} #manhua #shorts`,
       cut_reason: "Phân đoạn thêm thủ công",
       start_segment_idx: startIdx,
       end_segment_idx: endIdx,
@@ -981,7 +981,7 @@ function ChapterShortsView() {
                             compact
                             title={`Kết thúc riêng Phần ${clip.index}`}
                             subtitle="Bật để ghi đè Kết thúc Short mặc định"
-                            placeholder="Xem tiếp phần {part}…"
+                            placeholder="Follow for Part {part}!"
                             value={clip.outro_override ?? defaultVideoCard()}
                             onChange={(card) =>
                               updateClip(clip.id, {

@@ -27,10 +27,28 @@ _VIENEU_INSTANCE: Any = None
 def list_local_tts_voices(engine: str) -> dict[str, Any]:
     """Inspect installed presets without importing the SDK or downloading model weights."""
     if engine == "edge":
-        return {"engine": engine, "installed": importlib.util.find_spec("edge_tts") is not None,
-                "version": None, "default_voice": "vi-VN-NamMinhNeural", "message": None,
-                "voices": [{"id": "vi-VN-NamMinhNeural", "name": "Nam Minh", "description": "Nam · Edge miễn phí", "gender": "male"},
-                           {"id": "vi-VN-HoaiMyNeural", "name": "Hoài My", "description": "Nữ · Edge miễn phí", "gender": "female"}]}
+        return {
+            "engine": engine,
+            "installed": importlib.util.find_spec("edge_tts") is not None,
+            "version": None,
+            "default_voice": "en-US-AndrewMultilingualNeural",
+            "message": None,
+            "voices": [
+                {"id": "en-US-AndrewMultilingualNeural", "name": "Andrew Multilingual", "description": "Nam US · Trầm ấm, kể chuyện hay", "gender": "male"},
+                {"id": "en-US-ChristopherNeural", "name": "Christopher", "description": "Nam US · Sâu lắng, kịch tính", "gender": "male"},
+                {"id": "en-US-GuyNeural", "name": "Guy", "description": "Nam US · Tự nhiên, review hay", "gender": "male"},
+                {"id": "en-US-BrianMultilingualNeural", "name": "Brian Multilingual", "description": "Nam US · Rõ ràng, điềm tĩnh", "gender": "male"},
+                {"id": "en-US-EricNeural", "name": "Eric", "description": "Nam US · Năng động, gãy gọn", "gender": "male"},
+                {"id": "en-US-SteffanNeural", "name": "Steffan", "description": "Nam US · Trưởng thành, sắc nét", "gender": "male"},
+                {"id": "en-US-JennyNeural", "name": "Jenny", "description": "Nữ US · Thân thiện, rõ chữ", "gender": "female"},
+                {"id": "en-US-AriaNeural", "name": "Aria", "description": "Nữ US · Biểu cảm cao", "gender": "female"},
+                {"id": "en-US-EmmaMultilingualNeural", "name": "Emma Multilingual", "description": "Nữ US · Tự nhiên, mượt mà", "gender": "female"},
+                {"id": "en-US-AvaMultilingualNeural", "name": "Ava Multilingual", "description": "Nữ US · Ấm áp, cuốn hút", "gender": "female"},
+                {"id": "en-GB-RyanNeural", "name": "Ryan", "description": "Nam UK · Giọng Anh lịch lãm", "gender": "male"},
+                {"id": "en-GB-SoniaNeural", "name": "Sonia", "description": "Nữ UK · Giọng Anh sang trọng", "gender": "female"},
+                {"id": "en-AU-WilliamNeural", "name": "William", "description": "Nam AU · Giọng Úc khỏe khoắn", "gender": "male"},
+            ],
+        }
     if engine != "vieneu":
         raise ValueError(f"Engine local không hợp lệ: {engine}")
     try:
@@ -64,7 +82,7 @@ def _clean_text_for_tts(text: str) -> str:
         .replace("–", ", ")
         .replace("…", ", ")
     )
-    cleaned = re.sub(r"(\d+)\s*%", r"\1 phần trăm", cleaned)
+    cleaned = re.sub(r"(\d+)\s*%", r"\1 percent", cleaned)
     cleaned = re.sub(r"\.{2,}", ", ", cleaned)
     cleaned = re.sub(r"!{2,}", "!", cleaned)
     cleaned = re.sub(r"\?{2,}", "?", cleaned)
@@ -404,9 +422,14 @@ def _normalized_voice(voice: str) -> str:
             raise ValueError("Hãy chọn một giọng VieNeu cụ thể.")
         return f"vieneu:{preset}"
     aliases = {
-        "": "vi-VN-NamMinhNeural", "default": "vi-VN-NamMinhNeural", "alloy": "vi-VN-NamMinhNeural",
-        "nam": "vi-VN-NamMinhNeural", "namminh": "vi-VN-NamMinhNeural", "vi-vn-namminhneural": "vi-VN-NamMinhNeural",
-        "nu": "vi-VN-HoaiMyNeural", "hoaimy": "vi-VN-HoaiMyNeural", "nova": "vi-VN-HoaiMyNeural", "vi-vn-hoaimyneural": "vi-VN-HoaiMyNeural",
+        "": "en-US-AndrewMultilingualNeural",
+        "default": "en-US-AndrewMultilingualNeural",
+        "nam": "en-US-AndrewMultilingualNeural",
+        "namminh": "en-US-AndrewMultilingualNeural",
+        "vi-vn-namminhneural": "en-US-AndrewMultilingualNeural",
+        "nu": "en-US-AvaMultilingualNeural",
+        "hoaimy": "en-US-AvaMultilingualNeural",
+        "vi-vn-hoaimyneural": "en-US-AvaMultilingualNeural",
         "vieneu": "vieneu",
     }
     return aliases.get(voice.strip().lower(), voice.strip())
@@ -415,7 +438,7 @@ def _normalized_voice(voice: str) -> str:
 def synthesize_local_tts(
     text: str,
     out_path: Path,
-    voice: str = "vi-VN-NamMinhNeural",
+    voice: str = "en-US-AndrewMultilingualNeural",
     speed: float = 1.15,
     pitch: float = 0.0,
     volume: float = 1.0,

@@ -24,7 +24,7 @@ impl Workspace {
         let base = dirs::document_dir()
             .or_else(dirs::home_dir)
             .context("Could not determine user Documents or Home directory")?;
-        Ok(base.join("ComicVideoStudio"))
+        Ok(base.join("ComicVideoStudio-EN"))
     }
 
     pub fn default_models_dir() -> Result<PathBuf> {
@@ -48,7 +48,7 @@ impl Workspace {
         let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
             .open(self.root.join("application.lock"))
             .context("Không mở được khóa thư viện.")?;
-        file.try_lock().map_err(|e| anyhow::anyhow!("Không thể khóa thư viện: {e}. Chỉ mở một cửa sổ Comic Video Studio dùng thư viện này; hãy đóng bản đã cài hoặc bản chạy thử còn lại."))?;
+        file.try_lock().map_err(|e| anyhow::anyhow!("Không thể khóa thư viện: {e}. Chỉ mở một cửa sổ Comic Video Studio EN dùng thư viện này; hãy đóng bản đã cài hoặc bản chạy thử còn lại."))?;
         Ok(file)
     }
 

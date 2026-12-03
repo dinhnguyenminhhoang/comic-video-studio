@@ -931,7 +931,7 @@ impl Default for TtsConfig {
         Self {
             backend: TtsBackend::Local,
             model: "".into(),
-            voice: "vi-VN-NamMinhNeural".into(),
+            voice: "en-US-AndrewMultilingualNeural".into(),
             speed: 1.15,
             pitch: 0.0,
             volume: 1.0,

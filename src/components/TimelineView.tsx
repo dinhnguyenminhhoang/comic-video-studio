@@ -775,7 +775,7 @@ function ChapterTimelineView() {
                 compact
                 title="Mở đầu (Intro)"
                 subtitle="Chạy trước nội dung truyện"
-                placeholder="Chào mừng bạn đến với…"
+                placeholder="Ví dụ: {series} — Chapter {chapter}"
                 value={timeline.intro ?? defaultVideoCard()}
                 onChange={(intro) => setTimeline({ ...timeline, intro })}
               />
@@ -783,7 +783,7 @@ function ChapterTimelineView() {
                 compact
                 title="Kết thúc (Outro)"
                 subtitle="Chạy sau khi hết nội dung"
-                placeholder="Cảm ơn bạn đã theo dõi, nhớ ủng hộ mình nhé!"
+                placeholder="Ví dụ: Thanks for watching!"
                 value={timeline.outro ?? defaultVideoCard()}
                 onChange={(outro) => setTimeline({ ...timeline, outro })}
               />

@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "comic-video-studio"
-version = "1.2.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "pipeline-core",
@@ -3267,7 +3267,7 @@ checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
 name = "pipeline-cli"
-version = "1.2.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3280,7 +3280,7 @@ dependencies = [
 
 [[package]]
 name = "pipeline-core"
-version = "1.2.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",

@@ -1,18 +1,18 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Comic Video Studio",
-  "version": "1.2.0",
-  "identifier": "com.comicvideo.studio",
+  "productName": "Comic Video Studio EN",
+  "version": "1.0.0",
+  "identifier": "com.comicvideo.studio.en",
   "build": {
     "beforeDevCommand": "pnpm dev",
-    "devUrl": "http://localhost:1420",
+    "devUrl": "http://localhost:1430",
     "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist"
   },
   "app": {
     "windows": [
       {
-        "title": "Comic Video Studio",
+        "title": "Comic Video Studio EN",
         "width": 1280,
         "height": 800,
         "minWidth": 1024,

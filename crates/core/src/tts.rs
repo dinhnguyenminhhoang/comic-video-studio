@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
 
-pub const DEFAULT_VOICE_PREVIEW_SAMPLE: &str = "Ai cũng cười nhạo gọi hắn là phế vật — cho đến khi hắn rút kiếm chém vỡ cả lôi đài chỉ bằng một chiêu!";
+pub const DEFAULT_VOICE_PREVIEW_SAMPLE: &str = crate::output_labels::DEFAULT_VOICE_PREVIEW_SAMPLE;
 
 /// Deterministic cache hash for a segment's TTS audio (Plan Section 2 Step 8).
 pub fn tts_cache_key(text: &str, cfg: &TtsConfig) -> String {
@@ -76,10 +76,10 @@ pub fn normalized_local_voice(voice: &str) -> String {
         }
     }
     match voice.trim().to_lowercase().as_str() {
-        "" | "default" | "alloy" | "nam" | "namminh" | "vi-vn-namminhneural" => {
-            "vi-VN-NamMinhNeural".into()
+        "" | "default" | "nam" | "namminh" | "vi-vn-namminhneural" => {
+            "en-US-AndrewMultilingualNeural".into()
         }
-        "nu" | "hoaimy" | "nova" | "vi-vn-hoaimyneural" => "vi-VN-HoaiMyNeural".into(),
+        "nu" | "hoaimy" | "vi-vn-hoaimyneural" => "en-US-AvaMultilingualNeural".into(),
         "vieneu" => "vieneu".into(),
         _ => voice.trim().to_string(),
     }
@@ -209,18 +209,32 @@ pub fn pronunciation_text(
     result
 }
 
+fn emotion_to_english(emotion: &str) -> &str {
+    match emotion.trim().to_lowercase().as_str() {
+        "trung tính" | "neutral" => "neutral",
+        "hồi hộp" | "suspense" | "tense" | "fear" | "sợ" => "suspenseful",
+        "giận" | "angry" | "anger" => "angry",
+        "buồn" | "sad" | "sadness" => "sad",
+        "vui" | "happy" | "joy" => "cheerful",
+        "dịu dàng" | "gentle" => "gentle",
+        "kinh ngạc" | "surprised" => "surprised",
+        _ => emotion.trim(),
+    }
+}
+
 pub fn delivery_config(base: &TtsConfig, emotion: &str, level: u8) -> TtsConfig {
     let mut cfg = base.clone();
     if !emotion.trim().is_empty() {
+        let emotion_en = emotion_to_english(emotion);
         cfg.instructions = format!(
-            "{}\nĐọc tiếng Việt với cảm xúc: {}. Cường độ {}/5. Chỉ đọc lời văn, không đọc chỉ dẫn.",
+            "{}\nRead in natural, engaging American English with emotion: {}. Intensity: {}/5. Speak only the narration text; never read stage directions.",
             cfg.instructions,
-            emotion.trim(),
+            emotion_en,
             level
         );
     }
     if cfg.backend == TtsBackend::Local && !is_vieneu_voice(&cfg.voice) {
-        let emotion = emotion.to_lowercase();
+        let emotion = emotion.trim().to_lowercase();
         let (speed, pitch, volume) = match emotion.as_str() {
             "hồi hộp" | "suspense" | "tense" | "fear" | "sợ" => (0.92, -0.4, 0.96),
             "giận" | "angry" | "anger" => (1.07, 0.8, 1.08),
@@ -407,7 +421,7 @@ async fn synthesize_gemini_tts(
         part["speech_metadata"] = json!({"style": cfg.instructions});
     } else if !cfg.instructions.trim().is_empty() {
         part["text"] = json!(format!(
-            "{}\n\nHãy đọc nguyên văn phần sau:\n{}",
+            "{}\n\nRead the following text verbatim:\n{}",
             cfg.instructions, text
         ));
     }
@@ -1057,9 +1071,9 @@ pub async fn probe_audio_duration_ms(audio_path: &Path) -> Result<u64> {
 fn normalize_default_and_local_voice(voice_cfg: &mut TtsConfig) {
     if voice_cfg.voice.trim().is_empty() {
         voice_cfg.voice = match voice_cfg.backend {
-            TtsBackend::Local => "vi-VN-NamMinhNeural",
-            TtsBackend::Gemini => "Kore",
-            _ => "alloy",
+            TtsBackend::Local => "en-US-AndrewMultilingualNeural",
+            TtsBackend::Gemini => "Charon",
+            _ => "onyx",
         }
         .into();
     }
@@ -1709,38 +1723,38 @@ mod tests {
     fn local_cache_separates_voices_and_does_not_reuse_legacy_fallback_audio() {
         let male = TtsConfig::default();
         let female = TtsConfig {
-            voice: "vi-VN-HoaiMyNeural".into(),
+            voice: "en-US-AvaMultilingualNeural".into(),
             ..male.clone()
         };
         assert_ne!(
-            tts_cache_key("Cùng một câu", &male),
-            tts_cache_key("Cùng một câu", &female)
+            tts_cache_key("Same sentence", &male),
+            tts_cache_key("Same sentence", &female)
         );
         let alias = TtsConfig {
-            voice: "namminh".into(),
+            voice: "nam".into(),
             ..male.clone()
         };
         assert_eq!(
-            tts_cache_key("Cùng một câu", &male),
-            tts_cache_key("Cùng một câu", &alias)
+            tts_cache_key("Same sentence", &male),
+            tts_cache_key("Same sentence", &alias)
         );
         let legacy = sha256_hex(
-            json!({"version":2,"text":"Cùng một câu","config":male})
+            json!({"version":2,"text":"Same sentence","config":male})
                 .to_string()
                 .as_bytes(),
         );
-        assert_ne!(tts_cache_key("Cùng một câu", &male), legacy);
+        assert_ne!(tts_cache_key("Same sentence", &male), legacy);
     }
 
     #[test]
     fn mismatched_worker_voice_engine_or_missing_policy_is_rejected() {
         let cfg = TtsConfig::default();
-        assert!(validate_local_identity(&json!({"engine":"edge_tts","voice":"vi-VN-NamMinhNeural","engine_policy":"strict-v1"}), &cfg).is_ok());
+        assert!(validate_local_identity(&json!({"engine":"edge_tts","voice":"en-US-AndrewMultilingualNeural","engine_policy":"strict-v1"}), &cfg).is_ok());
         for invalid in [
-            json!({"engine":"edge_tts","voice":"vi-VN-HoaiMyNeural","engine_policy":"strict-v1"}),
-            json!({"engine":"windows_sapi","voice":"vi-VN-NamMinhNeural","engine_policy":"strict-v1"}),
-            json!({"engine":"edge_tts","voice":"vi-VN-NamMinhNeural"}),
-            json!({"engine":"fallback_wav","voice":"vi-VN-NamMinhNeural","engine_policy":"strict-v1"}),
+            json!({"engine":"edge_tts","voice":"en-US-AvaMultilingualNeural","engine_policy":"strict-v1"}),
+            json!({"engine":"windows_sapi","voice":"en-US-AndrewMultilingualNeural","engine_policy":"strict-v1"}),
+            json!({"engine":"edge_tts","voice":"en-US-AndrewMultilingualNeural"}),
+            json!({"engine":"fallback_wav","voice":"en-US-AndrewMultilingualNeural","engine_policy":"strict-v1"}),
         ] {
             assert!(validate_local_identity(&invalid, &cfg).is_err());
         }

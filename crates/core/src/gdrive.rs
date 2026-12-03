@@ -401,7 +401,7 @@ pub fn sanitize_drive_folder_name(name: &str, fallback: &str) -> String {
 pub fn drive_folder_segments(kind: &str, series_name: &str, chapter_number: &str) -> [String; 3] {
     let root_kind = if kind == "shorts" { "shorts" } else { "video" };
     let series_dir = sanitize_drive_folder_name(series_name, "Series");
-    let chap_dir = format!("Chương {}", sanitize_drive_folder_name(chapter_number, "0"));
+    let chap_dir = crate::output_labels::drive_chapter_folder(&sanitize_drive_folder_name(chapter_number, "0"));
     [root_kind.to_string(), series_dir, chap_dir]
 }
 

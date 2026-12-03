@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
 
-const SERVICE_NAME: &str = "com.comicvideo.studio";
+const SERVICE_NAME: &str = "com.comicvideo.studio.en";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyStatus {

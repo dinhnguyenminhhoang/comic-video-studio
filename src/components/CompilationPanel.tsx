@@ -139,7 +139,7 @@ export function CompilationPanel() {
               <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${STATUS[item.status].className}`}>
                 {item.status === "merging" && <Loader2 className="h-3 w-3 animate-spin" />}{STATUS[item.status].label}
               </span>
-              <span className="text-sm text-zinc-100">{item.series_name} · Chương {item.from_number === item.to_number ? item.from_number : `${item.from_number}–${item.to_number}`}</span>
+              <span className="text-sm text-zinc-100">{item.series_name} · Chapter {item.from_number === item.to_number ? item.from_number : `${item.from_number}–${item.to_number}`}</span>
               <span className="text-zinc-500">{item.source === "trigger" ? "Tự động" : "Thủ công"}</span>
               <span className="text-zinc-400">{item.ready_count}/{item.chapter_ids.length} chương có video</span>
               <span className="ml-auto flex gap-2">

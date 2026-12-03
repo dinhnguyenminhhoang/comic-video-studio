@@ -95,8 +95,8 @@ export function ThumbnailPanel({ chapterId, compilationId, refreshToken = 0, onU
         </h3>
         <p className="mt-1 max-w-3xl text-xs text-zinc-400">
           {isCompilation
-            ? "Ghép ảnh từ các chương trong tập gộp, chữ tiếng Việt viền đậm, 3 bố cục để chọn."
-            : "Ghép ảnh từ truyện, chữ tiếng Việt viền đậm, 3 bố cục để chọn. App tự tạo khi xuất video 1080p và giữ ảnh bạn đã chọn."}
+            ? "Ghép ảnh từ các chương trong tập gộp, chữ tiếng Anh viền đậm, 3 bố cục để chọn."
+            : "Ghép ảnh từ truyện, chữ tiếng Anh viền đậm, 3 bố cục để chọn. App tự tạo khi xuất video 1080p và giữ ảnh bạn đã chọn."}
         </p>
       </div>
       <span className="rounded-md border border-emerald-500/20 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-300">3840×2160 · 16:9 · JPG · &lt;2 MB</span>
@@ -108,7 +108,7 @@ export function ThumbnailPanel({ chapterId, compilationId, refreshToken = 0, onU
           <input aria-label="Tiêu đề thumbnail" maxLength={120} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Tên truyện hoặc câu tiêu đề ngắn, đúng nội dung video" className="mt-1.5 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none" />
         </label>
         <label className="text-xs text-zinc-400">Dòng phụ / phạm vi chương
-          <input aria-label="Dòng phụ thumbnail" maxLength={45} value={badge} onChange={(event) => setBadge(event.target.value)} placeholder="Ví dụ: CHƯƠNG 1–10" className="mt-1.5 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none" />
+          <input aria-label="Dòng phụ thumbnail" maxLength={45} value={badge} onChange={(event) => setBadge(event.target.value)} placeholder="Ví dụ: CHAPTER 1–10" className="mt-1.5 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none" />
         </label>
       </fieldset>
       <div className="mt-3 flex flex-wrap items-center gap-3">

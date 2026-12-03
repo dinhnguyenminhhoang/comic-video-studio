@@ -175,8 +175,11 @@ export default function App() {
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
       <aside className="flex w-60 shrink-0 flex-col border-r border-zinc-800 bg-zinc-900/60">
-        <h1 className="border-b border-zinc-800 px-4 py-4 text-base font-semibold tracking-tight text-white">
-          Comic Video Studio
+        <h1 className="flex items-center justify-between border-b border-zinc-800 px-4 py-4 text-base font-semibold tracking-tight text-white">
+          <span>Comic Video Studio</span>
+          <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-indigo-300">
+            EN Edition
+          </span>
         </h1>
 
         <nav className="flex-1 space-y-4 overflow-y-auto p-2">

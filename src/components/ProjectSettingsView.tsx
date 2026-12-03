@@ -115,14 +115,14 @@ export function ProjectSettingsView() {
             <VideoCardFields
               title="Mở đầu video (Intro)"
               subtitle="Phát trước khi vào nội dung truyện: câu chào mừng kèm ảnh minh họa (hoặc dùng khung truyện đầu tiên nếu không chọn ảnh)."
-              placeholder="Ví dụ: Chào mừng bạn đến với {series} chương {chapter}!"
+              placeholder="Ví dụ: {series} — Chapter {chapter}"
               value={settings.intro ?? defaultVideoCard()}
               onChange={intro => updateSettings({ intro })}
             />
             <VideoCardFields
               title="Kết thúc video (Outro)"
               subtitle="Phát sau khi hết truyện: lời cảm ơn / kêu gọi đăng ký kênh kèm ảnh kết thúc."
-              placeholder="Ví dụ: Cảm ơn bạn đã theo dõi, nhớ like và đăng ký kênh ủng hộ mình nhé!"
+              placeholder="Ví dụ: Thanks for watching! Like and subscribe for more!"
               value={settings.outro ?? defaultVideoCard()}
               onChange={outro => updateSettings({ outro })}
             />

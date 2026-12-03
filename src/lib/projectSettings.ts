@@ -29,15 +29,15 @@ export const inputClass = "w-full rounded-md border border-zinc-700 bg-zinc-950 
 export const buttonClass = "rounded-md bg-indigo-600 px-3 py-2 text-sm text-white hover:bg-indigo-500 disabled:opacity-40";
 export const secondaryButtonClass = "rounded-md border border-zinc-700 px-3 py-2 text-sm text-zinc-200 hover:bg-zinc-800 disabled:opacity-40";
 export const DEFAULT_VOICE_PREVIEW_SAMPLE =
-  "Ai cũng cười nhạo gọi hắn là phế vật — cho đến khi hắn rút kiếm chém vỡ cả lôi đài chỉ bằng một chiêu!";
+  "Everyone laughed and called him trash — until he drew his blade and shattered the entire arena in a single strike!";
 
 export const defaultTtsConfig: TtsConfig = {
-  backend: "local", model: "", voice: "vi-VN-NamMinhNeural", speed: 1.15,
+  backend: "local", model: "", voice: "en-US-AndrewMultilingualNeural", speed: 1.15,
   pitch: 0, volume: 1, instructions: "",
 };
 export function backendDefaults(backend: TtsBackend): Pick<TtsConfig, "backend" | "model" | "voice"> {
   return { backend, model: backend === "local" ? "" : backend === "gemini" ? "gemini-2.5-flash-preview-tts" : "gpt-4o-mini-tts",
-    voice: backend === "local" ? "vi-VN-NamMinhNeural" : backend === "gemini" ? "Kore" : "alloy" };
+    voice: backend === "local" ? "en-US-AndrewMultilingualNeural" : backend === "gemini" ? "Charon" : "onyx" };
 }
 export function defaultProjectSettings(): ProjectSettings {
   return { genre: "", setting: "", plot_summary: "", style_preset: "dramatic", emotion_level: 3,
@@ -58,10 +58,27 @@ export function sameTtsConfig(left: TtsConfig | null | undefined, right: TtsConf
     && left.speed === right.speed && left.pitch === right.pitch && left.volume === right.volume && left.instructions === right.instructions;
 }
 
+const EN_EDGE_VOICE_NAMES: Record<string, string> = {
+  "en-US-AndrewMultilingualNeural": "Andrew Multilingual (US)",
+  "en-US-ChristopherNeural": "Christopher (US)",
+  "en-US-GuyNeural": "Guy (US)",
+  "en-US-BrianMultilingualNeural": "Brian Multilingual (US)",
+  "en-US-EricNeural": "Eric (US)",
+  "en-US-SteffanNeural": "Steffan (US)",
+  "en-US-JennyNeural": "Jenny (US)",
+  "en-US-AriaNeural": "Aria (US)",
+  "en-US-EmmaMultilingualNeural": "Emma Multilingual (US)",
+  "en-US-AvaMultilingualNeural": "Ava Multilingual (US)",
+  "en-GB-RyanNeural": "Ryan (UK)",
+  "en-GB-SoniaNeural": "Sonia (UK)",
+  "en-AU-WilliamNeural": "William (AU)",
+};
+
 export function voiceLabel(voice: string | null | undefined): string {
+  if (voice && voice in EN_EDGE_VOICE_NAMES) return EN_EDGE_VOICE_NAMES[voice];
   if (voice?.startsWith("vieneu:")) return `VieNeu · ${voice.slice(7)}`;
-  if (voice === "vi-VN-NamMinhNeural") return "Nam Minh";
-  if (voice === "vi-VN-HoaiMyNeural") return "Hoài My";
+  if (voice === "vi-VN-NamMinhNeural") return "Nam Minh (legacy)";
+  if (voice === "vi-VN-HoaiMyNeural") return "Hoài My (legacy)";
   if (voice === "vieneu") return "VieNeu-TTS";
   return voice || "Chưa ghi nhận giọng";
 }

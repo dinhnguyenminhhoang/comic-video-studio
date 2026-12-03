@@ -15,8 +15,9 @@ pub fn smart_segment_pause_ms(text: &str, emotion: &str) -> u64 {
     let emo = emotion.trim().to_lowercase();
     let high_drama = matches!(
         emo.as_str(),
-        "hồi hộp" | "kinh ngạc" | "giận" | "buồn" | "suspense" | "tense" | "surprised" | "angry" | "sad"
+        "hồi hộp" | "kinh ngạc" | "giận" | "buồn" | "suspense" | "tense" | "fear" | "surprised" | "angry" | "sad"
     );
+    let _is_calm = matches!(emo.as_str(), "trung tính" | "neutral" | "dịu dàng" | "gentle" | "vui" | "happy" | "joy");
     if high_drama
         || trimmed.ends_with('?')
         || trimmed.ends_with('!')

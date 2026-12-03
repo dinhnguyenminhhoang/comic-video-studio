@@ -6,14 +6,14 @@ use serde_json::{Map, Value, json};
 /// drop it, so without this the model would never learn the name of the outer key.
 pub fn instructions(schema: &Value) -> String {
     format!(
-        "## Khuôn JSON bắt buộc\n\
-         Chỉ trả về MỘT object JSON đúng khuôn dưới đây. Ký tự đầu tiên là {{ và ký tự cuối cùng là }}.\n\
+        "## Required JSON Shape\n\
+         Return ONLY ONE JSON object matching the exact shape below. The first character must be {{ and the last character must be }}.\n\
          {}\n\
-         - Giữ nguyên tên khóa. Không bỏ khóa ngoài cùng, không thêm khóa khác.\n\
-         - [ ... ] là mảng, có thể gồm nhiều phần tử cùng khuôn. Mỗi phần tử {{ ... }} phải là object có tên khóa, không phải mảng giá trị.\n\
-         - Chữ trong < > chỉ mô tả giá trị cần điền, không chép lại. Dấu | nghĩa là chọn đúng một giá trị.\n\
-         - Trong chuỗi, dấu nháy kép phải viết là \\\" và xuống dòng phải viết là \\n.\n\
-         - Không Markdown, không ```, không giải thích.",
+         - Keep all key names exact. Do not omit top-level keys or add extra keys.\n\
+         - [ ... ] is an array and may hold multiple items of the same shape. Every {{ ... }} element must be a keyed object, never a bare value array.\n\
+         - Text inside < > describes the value to fill in—do not copy the placeholder literally. `|` means choose exactly one value.\n\
+         - Inside strings, escape double quotes as \\\" and newlines as \\n.\n\
+         - No Markdown, no ``` fences, and no explanations.",
         skeleton(schema, "")
     )
 }
@@ -22,12 +22,12 @@ pub fn instructions(schema: &Value) -> String {
 /// such as "map, expected a sequence" makes models turn every object into an array.
 pub fn correction(schema: Option<&Value>, problem: &str) -> String {
     let shape = schema.map_or_else(
-        || "Chỉ trả về JSON hợp lệ, không giải thích.".to_string(),
+        || "Return valid JSON only, with no explanations.".to_string(),
         instructions,
     );
     format!(
-        "Câu trả lời trước chưa dùng được: {problem}\n\
-         Hãy trả lại TOÀN BỘ câu trả lời, giữ nguyên nội dung đúng và sửa lại khuôn.\n\n{shape}"
+        "The previous answer could not be used: {problem}\n\
+         Return the ENTIRE answer again, keeping the valid content and fixing the JSON shape.\n\n{shape}"
     )
 }
 
@@ -40,16 +40,16 @@ pub fn describe_problem(value: &Value, schema: Option<&Value>, error: &str) -> S
         .map(String::as_str)
         .collect();
     if !names.is_empty() && !value.is_object() {
-        format!("ngoài cùng phải là object có khóa {}.", names.join(", "))
+        format!("top-level value must be an object with keys: {}.", names.join(", "))
     } else if !missing.is_empty() {
-        format!("thiếu khóa ngoài cùng: {}.", missing.join(", "))
+        format!("missing top-level keys: {}.", missing.join(", "))
     } else if let Some(field) = error
         .strip_prefix("missing field `")
         .and_then(|rest| rest.split('`').next())
     {
-        format!("có phần tử thiếu hoặc để trống khóa {field}.")
+        format!("an item is missing or has an empty key `{field}`.")
     } else {
-        "có khóa sai kiểu dữ liệu hoặc sai khuôn phần tử.".to_string()
+        "a field has the wrong data type or invalid item shape.".to_string()
     }
 }
 
