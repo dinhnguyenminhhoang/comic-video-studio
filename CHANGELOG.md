@@ -4,6 +4,19 @@
 
 ## [Chưa phát hành]
 
+## [1.2.0] - 2026-12-03
+
+### Thêm
+
+- Mục **Bước 9b · Video Short**: cắt Video Short từ timeline theo cao trào bằng AI hoặc thuật toán nhịp kịch tính, mở đầu/kết thúc riêng khác video chính, xuất khung hình dọc `9:16` hoặc ngang `16:9`, cùng tùy chọn tự xuất Short ngay trong Bước 9 và quy trình tự động.
+- Tab **Đăng Video Short lên YouTube** trong Bước 10 hỗ trợ đăng lẻ từng phần hoặc đăng hàng loạt kèm phụ đề `.srt`.
+- Đồng bộ **Google Drive cho Video Short** và tự động tổ chức cây thư mục 3 tầng `video/<Bộ truyện>/Chương <số>/` và `shorts/<Bộ truyện>/Chương <số>/`.
+- Chức năng **dọn dẹp file local an toàn** sau khi đã xác nhận đẩy lên Google Drive (theo chương tại Bước 9 / 9b hoặc quét dọn toàn bộ tại Cài đặt, tự động giữ lại file đã sửa sau upload, chương đang chạy hoặc video 1080p đang chờ ghép tổng hợp).
+
+### Sửa
+
+- Lọc bỏ câu giữ chỗ rác khi gộp tính cách/khẩu khí (`merge_trait_text`) và ưu tiên sắp xếp `visual_character_roster` theo các nhân vật hoạt động ở arc gần nhất trong `character_guard` để giữ nhất quán 100% tên, ngoại hình, tính cách và xưng hô ở các chương dài kỳ.
+
 ## [1.1.0] - 2026-12-03
 
 ### Thêm
@@ -36,6 +49,7 @@ Bản phát hành đầu tiên.
 - Gộp chương và tự động theo dõi chương mới.
 - Đăng YouTube, tạo thumbnail, đẩy Google Drive.
 
-[Chưa phát hành]: https://github.com/dinhnguyenminhhoang/comic-video-studio-/compare/v1.1.0...HEAD
+[Chưa phát hành]: https://github.com/dinhnguyenminhhoang/comic-video-studio-/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/dinhnguyenminhhoang/comic-video-studio-/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/dinhnguyenminhhoang/comic-video-studio-/compare/v1.0.0.0...v1.1.0
 [1.0.0.0]: https://github.com/dinhnguyenminhhoang/comic-video-studio-/releases/tag/v1.0.0.0
