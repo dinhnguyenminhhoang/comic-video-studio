@@ -201,7 +201,7 @@ pub async fn detect_ffmpeg_capabilities() -> FfmpegCapabilities {
     caps
 }
 
-fn save_jpeg_quality(rgb: &image::RgbImage, out_path: &Path, quality: u8) -> Result<()> {
+pub(crate) fn save_jpeg_quality(rgb: &image::RgbImage, out_path: &Path, quality: u8) -> Result<()> {
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -222,7 +222,7 @@ fn save_jpeg_quality(rgb: &image::RgbImage, out_path: &Path, quality: u8) -> Res
 }
 
 /// Crops an optional panel bounding box from `image_path`.
-fn load_cropped_source(image_path: &Path, bbox: Option<&PanelBbox>) -> Result<DynamicImage> {
+pub(crate) fn load_cropped_source(image_path: &Path, bbox: Option<&PanelBbox>) -> Result<DynamicImage> {
     let mut src = image::open(image_path)
         .with_context(|| format!("Cannot open clip image {}", image_path.display()))?;
 
@@ -240,14 +240,14 @@ fn load_cropped_source(image_path: &Path, bbox: Option<&PanelBbox>) -> Result<Dy
 }
 
 #[derive(Clone)]
-struct PrebakedLogo {
-    image: std::sync::Arc<RgbaImage>,
-    cache_key: String,
-    position: LogoPosition,
-    margin: u32,
+pub(crate) struct PrebakedLogo {
+    pub(crate) image: std::sync::Arc<RgbaImage>,
+    pub(crate) cache_key: String,
+    pub(crate) position: LogoPosition,
+    pub(crate) margin: u32,
 }
 
-fn prepare_prebaked_logo(
+pub(crate) fn prepare_prebaked_logo(
     timeline: &TimelineDocument,
     out_w: u32,
     preview: bool,
@@ -360,7 +360,7 @@ fn compose_blurred_frame(
 }
 
 /// Disk-cached 4K-crisp frame composer keyed by source metadata + bbox + output dimensions.
-fn compose_blurred_frame_cached(
+pub(crate) fn compose_blurred_frame_cached(
     image_path: &Path,
     bbox: Option<&PanelBbox>,
     out_w: u32,
@@ -428,7 +428,7 @@ fn compose_blurred_frame_cached(
 /// for smooth top-to-bottom comic scrolling (`MotionPreset::ScrollDown`).
 /// Returns `Ok(true)` if the scaled strip is taller than `out_h` (scroll needed), or `Ok(false)`
 /// if it already fits inside `out_h` (caller should use standard framed zoom/pan).
-fn prepare_scroll_assets(
+pub(crate) fn prepare_scroll_assets(
     src: &DynamicImage,
     out_w: u32,
     out_h: u32,
@@ -467,7 +467,7 @@ fn prepare_scroll_assets(
     Ok(true)
 }
 
-fn motion_vf_filter(motion: MotionPreset, out_w: u32, out_h: u32, fps: u32, frames: u64) -> String {
+pub(crate) fn motion_vf_filter(motion: MotionPreset, out_w: u32, out_h: u32, fps: u32, frames: u64) -> String {
     let f = frames.max(2);
     let denom = f - 1;
     // Cap supersampling at higher resolutions so 4K zoompan stays fast and bounded in RAM.
@@ -546,7 +546,7 @@ pub(crate) fn video_codec_args(encoder: &str, preview_540p: bool) -> Vec<&'stati
 }
 
 /// Escapes a Windows path for FFmpeg's `subtitles` filter (libass).
-fn escape_ffmpeg_subtitle_path(path: &Path) -> String {
+pub(crate) fn escape_ffmpeg_subtitle_path(path: &Path) -> String {
     path.display()
         .to_string()
         .replace('\\', "/")
@@ -608,7 +608,7 @@ fn decorate_clip_args(
     ]);
 }
 
-fn escape_concat_path(path: &Path) -> String {
+pub(crate) fn escape_concat_path(path: &Path) -> String {
     path.display().to_string().replace('\\', "/").replace('\'', "'\\''")
 }
 
@@ -738,7 +738,7 @@ fn collect_static_segment_intervals(
     Ok(total_ms)
 }
 
-fn finalize_vfr_concat_lines(concat_lines: &mut String, last_frame: Option<PathBuf>) {
+pub(crate) fn finalize_vfr_concat_lines(concat_lines: &mut String, last_frame: Option<PathBuf>) {
     let Some(frame) = last_frame else {
         return;
     };
@@ -900,7 +900,7 @@ fn static_segment_args(
     Ok(Some(args))
 }
 
-fn parse_pcm16_wav(bytes: &[u8]) -> Option<(u32, u16, &[u8])> {
+pub(crate) fn parse_pcm16_wav(bytes: &[u8]) -> Option<(u32, u16, &[u8])> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return None;
     }
@@ -938,7 +938,7 @@ fn parse_pcm16_wav(bytes: &[u8]) -> Option<(u32, u16, &[u8])> {
     Some((sample_rate, channels, data))
 }
 
-fn apply_pcm16_micro_fade(samples: &mut [i16], channels: usize, fade_frames: usize) {
+pub(crate) fn apply_pcm16_micro_fade(samples: &mut [i16], channels: usize, fade_frames: usize) {
     if channels == 0 || samples.is_empty() {
         return;
     }
@@ -1417,7 +1417,7 @@ async fn assemble_master_chapter_wav(
     Ok(total_ms)
 }
 
-async fn run_ffmpeg_with_progress(
+pub(crate) async fn run_ffmpeg_with_progress(
     ffmpeg: &Path,
     args: &[String],
     total_duration_us: u64,
@@ -1485,7 +1485,7 @@ async fn run_ffmpeg_with_progress(
     Ok(())
 }
 
-fn segment_render_hash(
+pub(crate) fn segment_render_hash(
     clips: &[TimelineClip],
     audio_path: Option<&str>,
     total_ms: u64,

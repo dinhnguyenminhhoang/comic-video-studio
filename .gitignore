@@ -21,6 +21,7 @@ src-tauri/binaries/*.exe
 worker/.venv/
 worker/.pytest_cache/
 worker/.pytest_tmp/
+.pytest_tmp/
 worker/build/
 worker/dist/
 worker/src/*.egg-info/

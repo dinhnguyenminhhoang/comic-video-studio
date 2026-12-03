@@ -157,10 +157,36 @@ fn split_trait_clauses(text: &str) -> Vec<String> {
     clauses
 }
 
+fn is_meta_placeholder_trait(clause: &str) -> bool {
+    let folded = strip_vietnamese_diacritics(clause);
+    if folded.is_empty() {
+        return true;
+    }
+    const PLACEHOLDERS: &[&str] = &[
+        "chuong nay khong co du",
+        "chuong nay chua co du",
+        "khong co du loi thoai",
+        "chua co du loi thoai",
+        "chua co du chi tiet",
+        "chua co du tinh tiet",
+        "khong co hanh dong moi",
+        "khong co du hanh dong",
+        "khong co hanh dong truc tiep",
+        "khong ro trong",
+        "chua neu",
+        "khong neu trong",
+        "trong phan prose",
+        "khong co hanh dong rieng noi bat",
+    ];
+    PLACEHOLDERS.iter().any(|p| folded.contains(p))
+}
+
 /// Non-destructively merges trait text (personality, speech_style, appearance) across chapters.
 pub fn merge_trait_text(existing: &str, incoming: &str, max_chars: usize) -> String {
-    let existing_clauses = split_trait_clauses(existing);
-    let incoming_clauses = split_trait_clauses(incoming);
+    let mut existing_clauses = split_trait_clauses(existing);
+    existing_clauses.retain(|c| !is_meta_placeholder_trait(c));
+    let mut incoming_clauses = split_trait_clauses(incoming);
+    incoming_clauses.retain(|c| !is_meta_placeholder_trait(c));
     if existing_clauses.is_empty() {
         return clip_chars(&incoming_clauses.join("; "), max_chars);
     }
@@ -978,9 +1004,39 @@ impl CharacterBible {
     }
 
     pub fn visual_roster_json(&self) -> Vec<Value> {
-        self.characters
+        let max_seen = self
+            .characters
+            .iter()
+            .filter_map(|c| c.last_seen_chapter)
+            .fold(0.0_f64, f64::max);
+
+        let mut eligible: Vec<&BibleCharacter> = self
+            .characters
             .iter()
             .filter(|c| !c.is_generic && (c.appeared_before || c.manual_authored))
+            .collect();
+
+        eligible.sort_by(|a, b| {
+            let a_recent = a
+                .last_seen_chapter
+                .is_some_and(|n| max_seen > 0.0 && n >= max_seen - 45.0);
+            let b_recent = b
+                .last_seen_chapter
+                .is_some_and(|n| max_seen > 0.0 && n >= max_seen - 45.0);
+            b_recent
+                .cmp(&a_recent)
+                .then_with(|| {
+                    b.last_seen_chapter
+                        .unwrap_or(-1.0)
+                        .total_cmp(&a.last_seen_chapter.unwrap_or(-1.0))
+                })
+                .then_with(|| b.appearance_count.cmp(&a.appearance_count))
+                .then_with(|| b.manual_authored.cmp(&a.manual_authored))
+                .then_with(|| a.canonical_name.cmp(&b.canonical_name))
+        });
+
+        eligible
+            .into_iter()
             .take(60)
             .map(|c| {
                 let mut obj = serde_json::Map::new();
@@ -989,13 +1045,31 @@ impl CharacterBible {
                 }
                 obj.insert("name".into(), json!(c.canonical_name));
                 if !c.aliases.is_empty() {
-                    obj.insert("aliases".into(), json!(c.aliases.iter().take(8).collect::<Vec<_>>()));
+                    obj.insert(
+                        "aliases".into(),
+                        json!(c.aliases.iter().take(8).collect::<Vec<_>>()),
+                    );
                 }
                 if !c.appearance.is_empty() {
                     obj.insert("appearance".into(), json!(clip_chars(&c.appearance, 220)));
                 }
                 if !c.personality.is_empty() {
                     obj.insert("personality".into(), json!(clip_chars(&c.personality, 180)));
+                }
+                if !c.speech_style.is_empty() {
+                    obj.insert(
+                        "speech_style".into(),
+                        json!(clip_chars(&c.speech_style, 120)),
+                    );
+                }
+                if !c.faction.is_empty() {
+                    obj.insert("faction".into(), json!(clip_chars(&c.faction, 100)));
+                }
+                if !c.status.is_empty() {
+                    obj.insert("status".into(), json!(clip_chars(&c.status, 140)));
+                }
+                if let Some(last_seen) = c.last_seen_chapter {
+                    obj.insert("last_seen_chapter".into(), json!(last_seen));
                 }
                 Value::Object(obj)
             })
@@ -1348,4 +1422,56 @@ pub fn validate_memory_document_characters(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_trait_text_filters_meta_placeholders_and_keeps_real_traits() {
+        let existing = "Chương này không có đủ lời thoại để nhận định phong cách nói.";
+        let incoming = "Tự tin, sắc sảo; Chương này chưa có đủ chi tiết";
+        assert_eq!(merge_trait_text(existing, incoming, 500), "Tự tin, sắc sảo");
+
+        let keep = merge_trait_text(
+            "Trầm ổn, quyết đoán",
+            "Không có hành động mới để đánh giá; Giữ chữ tín",
+            500,
+        );
+        assert_eq!(keep, "Trầm ổn, quyết đoán; Giữ chữ tín");
+    }
+
+    #[test]
+    fn visual_roster_prioritizes_recent_arc_characters_when_over_60() {
+        let mut bible = CharacterBible::default();
+        for i in 1..=65 {
+            bible.characters.push(BibleCharacter {
+                canonical_name: format!("Nhân Vật Cũ {i}"),
+                appearance: format!("Áo {i}"),
+                appeared_before: true,
+                appearance_count: 5,
+                last_seen_chapter: Some(10.0),
+                ..Default::default()
+            });
+        }
+        bible.characters.push(BibleCharacter {
+            canonical_name: "Nhuận Tường".into(),
+            appearance: "Giáp vảy vàng đen, sừng rồng".into(),
+            personality: "Ngạo mạn".into(),
+            speech_style: "Khinh miệt".into(),
+            faction: "Hoàng tộc Bắc Hải".into(),
+            status: "Đối đầu tại Hồng Nguyệt Thành".into(),
+            appeared_before: true,
+            appearance_count: 2,
+            last_seen_chapter: Some(557.0),
+            ..Default::default()
+        });
+
+        let roster = bible.visual_roster_json();
+        assert_eq!(roster.len(), 60);
+        assert_eq!(roster[0]["name"], "Nhuận Tường");
+        assert_eq!(roster[0]["faction"], "Hoàng tộc Bắc Hải");
+        assert_eq!(roster[0]["last_seen_chapter"], 557.0);
+    }
 }

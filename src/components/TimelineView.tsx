@@ -12,19 +12,25 @@ import {
   Music,
   RefreshCw,
   Save,
+  Scissors,
   Subtitles,
+  Trash2,
 } from "lucide-react";
+import { confirmDialog } from "../lib/dialog";
 import {
   isTauriRuntime,
   tauriApi,
   toAssetUrl,
   type Compilation,
+  type DriveUploadRecord,
   type FfmpegCapabilities,
   type GoogleDriveStatus,
   type GoogleDriveUploadResult,
   type LogoPosition,
   type MotionPreset,
   type RenderResult,
+  type ShortsPlanDocument,
+  type ShortsSettings,
   type TimelineDocument,
   type VideoResolution,
 } from "../lib/tauriApi";
@@ -41,9 +47,10 @@ function resolutionPresetFor(width?: number, height?: number) {
     RESOLUTION_PRESETS[0]
   );
 }
-import { defaultVideoCard } from "../lib/projectSettings";
+import { defaultShortsSettings, defaultVideoCard } from "../lib/projectSettings";
 import { useAppStore } from "../store/useAppStore";
 import { CoverageNotice } from "./CoverageNotice";
+import { ShortsSettingsFields } from "./ShortsSettingsFields";
 import { ThumbnailPanel } from "./ThumbnailPanel";
 import { VideoCardFields } from "./VideoCardFields";
 
@@ -66,14 +73,27 @@ function ChapterTimelineView() {
   const {
     selectedChapterId,
     selectedSeriesId,
+    seriesList,
     selectedCompilationId,
     setSelectedCompilationId,
     setPublishMode,
     setActiveTab,
   } = useAppStore();
+  const series = seriesList.find((s) => s.id === selectedSeriesId) ?? null;
   const [compilations, setCompilations] = useState<Compilation[]>([]);
   const [bannerMode, setBannerMode] = useState<"chapter" | "compilation">("chapter");
   const [timeline, setTimeline] = useState<TimelineDocument | null>(null);
+  const [shortsPlan, setShortsPlan] = useState<ShortsPlanDocument | null>(null);
+  const [autoMakeShorts, setAutoMakeShorts] = useState<boolean>(
+    () => !!series?.project_settings?.shorts?.auto_generate
+  );
+  const [inlineShortsSettings, setInlineShortsSettings] = useState<ShortsSettings>(() => ({
+    ...defaultShortsSettings(),
+    ...series?.project_settings?.shorts,
+    intro: { ...defaultVideoCard(), ...series?.project_settings?.shorts?.intro },
+    outro: { ...defaultVideoCard(), ...series?.project_settings?.shorts?.outro },
+  }));
+  const [showInlineShorts, setShowInlineShorts] = useState(false);
   const [chapterPageCount, setChapterPageCount] = useState<number>(0);
   const [caps, setCaps] = useState<FfmpegCapabilities | null>(null);
   const [srtPreview, setSrtPreview] = useState<string>("");
@@ -83,6 +103,8 @@ function ChapterTimelineView() {
   const [uploadingDrive, setUploadingDrive] = useState(false);
   const [lastDriveUpload, setLastDriveUpload] =
     useState<GoogleDriveUploadResult | null>(null);
+  const [driveUploads, setDriveUploads] = useState<DriveUploadRecord[]>([]);
+  const [cleaningDriveLocal, setCleaningDriveLocal] = useState(false);
   const [videoVersion, setVideoVersion] = useState(0);
   const [manualBusy, setBusy] = useState(false);
   const automaticRun = useAppStore(s => s.autoRuns.find(r => r.chapter_id === s.selectedChapterId && (r.status === "queued" || r.status === "running")));
@@ -104,7 +126,9 @@ function ChapterTimelineView() {
   useEffect(() => {
     if (!isTauriRuntime() || !selectedChapterId) {
       setTimeline(null);
+      setShortsPlan(null);
       setChapterPageCount(0);
+      setDriveUploads([]);
       return;
     }
     tauriApi
@@ -112,10 +136,29 @@ function ChapterTimelineView() {
       .then(setTimeline)
       .catch(() => {});
     tauriApi
+      .listChapterDriveUploads(selectedChapterId)
+      .then(setDriveUploads)
+      .catch(() => {});
+    tauriApi
+      .getChapterShortsPlan(selectedChapterId)
+      .then((plan) => {
+        setShortsPlan(plan);
+        const raw = plan?.settings ?? series?.project_settings?.shorts;
+        const hydrated: ShortsSettings = {
+          ...defaultShortsSettings(),
+          ...raw,
+          intro: { ...defaultVideoCard(), ...raw?.intro },
+          outro: { ...defaultVideoCard(), ...raw?.outro },
+        };
+        setInlineShortsSettings(hydrated);
+        setAutoMakeShorts(plan ? plan.settings.auto_generate : !!series?.project_settings?.shorts?.auto_generate);
+      })
+      .catch(() => {});
+    tauriApi
       .listChapterPages(selectedChapterId)
       .then((pgs) => setChapterPageCount(pgs.length))
       .catch(() => {});
-  }, [selectedChapterId]);
+  }, [selectedChapterId, series?.project_settings?.shorts]);
 
   const handleBuildTimeline = async () => {
     if (!isTauriRuntime() || !selectedChapterId) return;
@@ -201,11 +244,15 @@ function ChapterTimelineView() {
         filePath: explicitPath ?? lastRender?.output_abs_path ?? null,
       });
       setLastDriveUpload(up);
+      tauriApi
+        .listChapterDriveUploads(selectedChapterId)
+        .then(setDriveUploads)
+        .catch(() => {});
       const mb = (up.size_bytes / (1024 * 1024)).toFixed(1);
       setNotice(
         `Đã đẩy "${up.file_name}" (${mb} MB) lên Google Drive${
           up.srt_file_id ? " kèm file phụ đề .srt" : ""
-        }!`
+        }${up.local_deleted ? " (đã tự xóa file local)" : ""}!`
       );
     } catch (err) {
       setNotice(`Lỗi đẩy Google Drive: ${String(err)}`);
@@ -234,11 +281,52 @@ function ChapterTimelineView() {
       );
       setLastRender(res);
       setVideoVersion((n) => n + 1);
-      setNotice(
-        `Render xong (${res.encoder_used}): ${res.segments_rendered} đoạn mới, tái sử dụng ${res.segments_reused_from_cache} đoạn cache.${res.thumbnail_warning ? ` ${res.thumbnail_warning}` : ""}`
-      );
+      let statusMsg = `Render xong (${res.encoder_used}): ${res.segments_rendered} đoạn mới, tái sử dụng ${res.segments_reused_from_cache} đoạn cache.${res.thumbnail_warning ? ` ${res.thumbnail_warning}` : ""}`;
+      if (!preview540p && autoMakeShorts) {
+        setNotice(`${statusMsg} Đang phân tích & xuất Video Short…`);
+        const nextShortSettings: ShortsSettings = {
+          ...inlineShortsSettings,
+          auto_generate: true,
+        };
+        if (shortsPlan) {
+          const savedPlan = await tauriApi.saveChapterShortsPlan({
+            ...shortsPlan,
+            settings: nextShortSettings,
+          });
+          setShortsPlan(savedPlan);
+        } else {
+          const planned = await tauriApi.planChapterShorts(
+            selectedChapterId,
+            nextShortSettings,
+            false
+          );
+          setShortsPlan(planned);
+        }
+        const shortsRes = await tauriApi.renderChapterShorts(selectedChapterId, null);
+        const updatedPlan = await tauriApi.getChapterShortsPlan(selectedChapterId);
+        if (updatedPlan) setShortsPlan(updatedPlan);
+        statusMsg += ` Video Short: ${shortsRes.rendered_count} mới, ${shortsRes.reused_count} cache (xem ở Bước 9b · Video Short).`;
+      }
+      setNotice(statusMsg);
       if (!preview540p && autoUploadDrive && driveStatus?.configured) {
         await handleUploadToDrive(false, res.output_abs_path);
+        if (autoMakeShorts && (driveStatus.auto_upload_shorts ?? true)) {
+          setNotice("Đang đẩy Video Short lên Google Drive...");
+          try {
+            const shortsDrive = await tauriApi.uploadChapterShortsToDrive({
+              chapterId: selectedChapterId,
+            });
+            const uploads = await tauriApi
+              .listChapterDriveUploads(selectedChapterId)
+              .catch(() => []);
+            setDriveUploads(uploads);
+            setNotice(
+              `Đã đẩy video chính & ${shortsDrive.succeeded} Video Short lên Google Drive!`
+            );
+          } catch (shortErr) {
+            setNotice(`Video chính đã đẩy Drive; lỗi đẩy Short: ${String(shortErr)}`);
+          }
+        }
       }
     } catch (err) {
       setNotice(`Lỗi render: ${String(err)}`);
@@ -271,6 +359,45 @@ function ChapterTimelineView() {
       </div>
     );
   }
+
+  const uploadedLocalVideos = driveUploads.filter(
+    (u) => u.kind === "video" && u.local_exists && !u.local_deleted_at
+  );
+
+  const handleCleanupLocalVideo = async () => {
+    if (!isTauriRuntime() || !selectedChapterId) return;
+    setCleaningDriveLocal(true);
+    try {
+      const ok = await confirmDialog({
+        title: "Dọn file video đã đẩy lên Google Drive",
+        message:
+          "Xóa file video & SRT local đã xác nhận có trên Google Drive cùng thư mục cache render tạm của chương này? Video 1080p đang chờ ghép tổng hợp sẽ tự động được giữ lại.",
+        confirmLabel: "Dọn file local",
+        danger: true,
+      });
+      if (!ok) return;
+      const res = await tauriApi.cleanupUploadedLocalFiles({
+        chapterId: selectedChapterId,
+        includeRenderCache: true,
+        kindFilter: "video",
+      });
+      const uploads = await tauriApi
+        .listChapterDriveUploads(selectedChapterId)
+        .catch(() => []);
+      setDriveUploads(uploads);
+      const freedMb = (res.freed_bytes / (1024 * 1024)).toFixed(1);
+      const deletedCount = res.deleted_videos + res.deleted_srts;
+      const skipNote =
+        res.skipped.length > 0 ? ` (${res.skipped[0]})` : "";
+      setNotice(
+        `Đã xóa ${deletedCount} file local & ${res.deleted_cache_dirs} thư mục cache (giải phóng ${freedMb} MB)${skipNote}.`
+      );
+    } catch (err) {
+      setNotice(`Lỗi dọn file local: ${String(err)}`);
+    } finally {
+      setCleaningDriveLocal(false);
+    }
+  };
 
   const totalSec = timeline
     ? timeline.segments.reduce((acc, s) => acc + (s.duration_ms + s.pause_ms) / 1000, 0)
@@ -392,7 +519,7 @@ function ChapterTimelineView() {
             disabled={busy || uploadingDrive || !driveStatus?.configured}
             title={
               driveStatus?.configured
-                ? `Đẩy thẳng lên Google Drive (Thư mục: ${driveStatus.folder_id || "Root"})`
+                ? `Đẩy thẳng lên Google Drive (Thư mục gốc: ${driveStatus.folder_id || "Root"}/video/...)`
                 : "Chưa cấu hình Google Drive (vào tab Cài đặt)"
             }
             className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
@@ -404,6 +531,22 @@ function ChapterTimelineView() {
             )}
             Đẩy Google Drive
           </button>
+          {uploadedLocalVideos.length > 0 && (
+            <button
+              type="button"
+              onClick={handleCleanupLocalVideo}
+              disabled={busy || uploadingDrive || cleaningDriveLocal}
+              title="Xóa bản video local đã xác nhận có trên Google Drive để tiết kiệm dung lượng"
+              className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-40"
+            >
+              {cleaningDriveLocal ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="h-3.5 w-3.5" />
+              )}
+              Dọn file đã lên Drive
+            </button>
+          )}
         </div>
       </div>
 
@@ -427,16 +570,30 @@ function ChapterTimelineView() {
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
                   <span className="truncate">
                     Drive: <strong>{lastDriveUpload.file_name}</strong>
+                    {lastDriveUpload.local_deleted && " (đã dọn máy)"}
                   </span>
-                  <a
-                    href={lastDriveUpload.web_view_link}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 font-medium text-emerald-300 underline hover:text-emerald-100"
-                  >
-                    Mở trên Google Drive
-                    <ExternalLink className="h-3 w-3" />
-                  </a>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {lastDriveUpload.folder_url && (
+                      <a
+                        href={lastDriveUpload.folder_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 font-medium text-teal-300 underline hover:text-teal-100"
+                      >
+                        Mở thư mục Drive
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    )}
+                    <a
+                      href={lastDriveUpload.web_view_link}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 font-medium text-emerald-300 underline hover:text-emerald-100"
+                    >
+                      Mở trên Google Drive
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
                 </div>
               )}
             </div>
@@ -449,16 +606,30 @@ function ChapterTimelineView() {
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
                   <span className="truncate">
                     Drive: <strong>{lastDriveUpload.file_name}</strong>
+                    {lastDriveUpload.local_deleted && " (đã dọn máy)"}
                   </span>
-                  <a
-                    href={lastDriveUpload.web_view_link}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 font-medium text-emerald-300 underline hover:text-emerald-100"
-                  >
-                    Mở trên Google Drive
-                    <ExternalLink className="h-3 w-3" />
-                  </a>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {lastDriveUpload.folder_url && (
+                      <a
+                        href={lastDriveUpload.folder_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 font-medium text-teal-300 underline hover:text-teal-100"
+                      >
+                        Mở thư mục Drive
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    )}
+                    <a
+                      href={lastDriveUpload.web_view_link}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 font-medium text-emerald-300 underline hover:text-emerald-100"
+                    >
+                      Mở trên Google Drive
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
                 </div>
               )}
             </div>
@@ -616,6 +787,69 @@ function ChapterTimelineView() {
                 value={timeline.outro ?? defaultVideoCard()}
                 onChange={(outro) => setTimeline({ ...timeline, outro })}
               />
+            </div>
+          )}
+
+          {timeline && (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 text-xs space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1.5 font-semibold text-white">
+                  <Scissors className="h-3.5 w-3.5 text-indigo-400" />
+                  Tạo kèm Video Short khi Render
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("shorts")}
+                  className="text-[11px] font-medium text-indigo-300 hover:text-indigo-100 underline"
+                >
+                  Mở mục Video Short (9b) →
+                </button>
+              </div>
+              <label className="flex cursor-pointer items-start gap-2 text-zinc-200">
+                <input
+                  type="checkbox"
+                  checked={autoMakeShorts}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setAutoMakeShorts(checked);
+                    setInlineShortsSettings((prev) => ({ ...prev, auto_generate: checked }));
+                  }}
+                  className="mt-0.5 h-4 w-4 accent-indigo-500"
+                />
+                <span>
+                  Tự động cắt &amp; xuất Video Short ngay sau khi Render {activeResolution.shortLabel}
+                </span>
+              </label>
+
+              {autoMakeShorts && (
+                <div className="space-y-2 border-t border-zinc-800 pt-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
+                    <span>
+                      {inlineShortsSettings.aspect === "vertical9x16" ? "9:16 Dọc" : "16:9 Ngang"} ·{" "}
+                      {inlineShortsSettings.mode === "sequential" ? "Cắt trọn bộ" : "Highlight"} · ~{inlineShortsSettings.target_duration_sec}s
+                      {(inlineShortsSettings.intro?.enabled || inlineShortsSettings.outro?.enabled)
+                        ? " · Có Intro/Outro Short riêng"
+                        : ""}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowInlineShorts((v) => !v)}
+                      className="rounded border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-zinc-800"
+                    >
+                      {showInlineShorts ? "Thu gọn" : "Chỉnh mở đầu / kết thúc Short"}
+                    </button>
+                  </div>
+                  {showInlineShorts && (
+                    <div className="pt-1">
+                      <ShortsSettingsFields
+                        compactCards
+                        value={inlineShortsSettings}
+                        onChange={setInlineShortsSettings}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

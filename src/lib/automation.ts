@@ -12,6 +12,7 @@ const STEP_LABELS: Record<string, string> = {
   tts: "Tạo giọng đọc",
   timeline: "Dựng timeline",
   render: "Render video",
+  shorts: "Tạo Video Short",
   upload: "Đẩy Google Drive",
 };
 

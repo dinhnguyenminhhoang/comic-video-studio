@@ -2,20 +2,28 @@
 use pipeline_core::Workspace;
 use pipeline_core::db::{SqlitePool, create_series, upsert_chapter};
 use pipeline_core::job::{JobEngine, ResourceLimits};
-use pipeline_core::models::{ChapterMetadataSuggestion, PipelineStep, ReadingDirection};
-use pipeline_core::timeline::chapter_render_dir;
+use pipeline_core::models::{
+    ChapterMetadataSuggestion, LogoPosition, MotionPreset, PipelineStep, ReadingDirection,
+    ShortClipSpec, ShortsPlanDocument, ShortsSettings, TimelineClip, TimelineDocument,
+    TimelineSegment, VideoCard,
+};
+use pipeline_core::shorts::{save_chapter_shorts_plan, timeline_segments_hash};
+use pipeline_core::timeline::{chapter_render_dir, save_chapter_timeline};
 use pipeline_core::youtube::auth::{
     ApiConfig, Credentials, SCOPE_READONLY, SCOPE_UPLOAD, SESSION_EXPIRED_MESSAGE, authorize,
     pkce_challenge, refresh_access_token,
 };
 use pipeline_core::youtube::upload::{
-    YoutubeUploadResult, is_uploading, is_uploading_compilation, publish_chapter_with,
-    publish_compilation_with, set_compilation_thumbnail_with, set_video_thumbnail_with,
+    YoutubeUploadResult, is_uploading, is_uploading_compilation, is_uploading_short,
+    publish_chapter_with, publish_compilation_with, publish_short_with, publish_shorts_batch_with,
+    set_compilation_thumbnail_with, set_video_thumbnail_with,
 };
 use pipeline_core::youtube::{
-    Privacy, PublishDocument, fit_metadata, get_compilation_publish_state, get_publish_state,
-    load_compilation_publish_document, load_publish_document, save_compilation_publish_document,
-    save_publish_document, tags_length,
+    Privacy, PublishDocument, ShortPublishDraftInput, fit_metadata,
+    get_chapter_shorts_publish_state, get_compilation_publish_state, get_publish_state,
+    load_compilation_publish_document, load_publish_document,
+    save_chapter_shorts_publish_documents, save_compilation_publish_document,
+    save_publish_document, save_short_publish_document, tags_length,
 };
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -1094,4 +1102,294 @@ async fn compilation_publish_default_document_save_upload_and_thumbnail() {
     .await
     .unwrap_err();
     assert!(merging_err.to_string().contains("đang ghép video"));
+}
+
+async fn setup_chapter_with_two_shorts(f: &Fixture, render_second: bool) -> (PathBuf, Option<PathBuf>) {
+    let img = f.ws.root().join("panel.png");
+    std::fs::write(&img, b"fake-png").unwrap();
+    let segs = vec![
+        TimelineSegment {
+            segment_id: "s1".into(),
+            idx: 0,
+            text: "Đoạn cao trào 1!".into(),
+            audio_abs_path: None,
+            duration_ms: 15_000,
+            pause_ms: 0,
+            motion: MotionPreset::Static,
+            clips: vec![TimelineClip {
+                panel_id: "p1".into(),
+                image_abs_path: img.display().to_string(),
+                bbox: None,
+                duration_ms: 15_000,
+                motion: MotionPreset::Static,
+            }],
+        },
+        TimelineSegment {
+            segment_id: "s2".into(),
+            idx: 1,
+            text: "Đoạn cao trào 2!".into(),
+            audio_abs_path: None,
+            duration_ms: 15_000,
+            pause_ms: 0,
+            motion: MotionPreset::Static,
+            clips: vec![TimelineClip {
+                panel_id: "p2".into(),
+                image_abs_path: img.display().to_string(),
+                bbox: None,
+                duration_ms: 15_000,
+                motion: MotionPreset::Static,
+            }],
+        },
+    ];
+    let tl = TimelineDocument {
+        chapter_id: f.chapter.clone(),
+        fps: 24,
+        width: 1920,
+        height: 1080,
+        bgm_path: None,
+        bgm_volume: 0.12,
+        burn_subtitles: true,
+        logo_path: None,
+        logo_position: LogoPosition::TopRight,
+        logo_opacity: 0.85,
+        intro: VideoCard::default(),
+        outro: VideoCard::default(),
+        segments: segs,
+    };
+    save_chapter_timeline(&f.pool, &f.ws, &tl).await.unwrap();
+
+    let shorts_dir = chapter_render_dir(&f.pool, &f.ws, &f.chapter)
+        .await
+        .unwrap()
+        .join("shorts");
+    std::fs::create_dir_all(&shorts_dir).unwrap();
+    let short1_mp4 = shorts_dir.join("short_01.mp4");
+    std::fs::write(&short1_mp4, VIDEO).unwrap();
+    let short2_mp4 = if render_second {
+        let p = shorts_dir.join("short_02.mp4");
+        std::fs::write(&p, b"1234567890").unwrap();
+        Some(p)
+    } else {
+        None
+    };
+
+    let plan = ShortsPlanDocument {
+        chapter_id: f.chapter.clone(),
+        source_timeline_hash: timeline_segments_hash(&tl),
+        planner_source: "heuristic".into(),
+        planner_note: None,
+        settings: ShortsSettings::default(),
+        clips: vec![
+            ShortClipSpec {
+                id: "short_01".into(),
+                index: 1,
+                enabled: true,
+                hook_title: "Cú lật kèo cực gắt".into(),
+                caption: "Cú lật kèo cực gắt #truyentranh #review".into(),
+                cut_reason: "Cao trào".into(),
+                start_segment_idx: 0,
+                end_segment_idx: 0,
+                body_duration_ms: 15_000,
+                intro_override: None,
+                outro_override: None,
+                output_abs_path: Some(short1_mp4.display().to_string()),
+                srt_abs_path: None,
+                rendered_duration_ms: Some(15_000),
+                rendered_at: None,
+            },
+            ShortClipSpec {
+                id: "short_02".into(),
+                index: 2,
+                enabled: true,
+                hook_title: "Thân phận thật sự lộ diện".into(),
+                caption: "Thân phận thật sự #shorts".into(),
+                cut_reason: "Cliffhanger".into(),
+                start_segment_idx: 1,
+                end_segment_idx: 1,
+                body_duration_ms: 15_000,
+                intro_override: None,
+                outro_override: None,
+                output_abs_path: short2_mp4.as_ref().map(|p| p.display().to_string()),
+                srt_abs_path: None,
+                rendered_duration_ms: short2_mp4.as_ref().map(|_| 15_000),
+                rendered_at: None,
+            },
+        ],
+    };
+    save_chapter_shorts_plan(&f.pool, &f.ws, &plan).await.unwrap();
+    (short1_mp4, short2_mp4)
+}
+
+#[tokio::test]
+async fn short_publish_default_metadata_save_and_single_upload() {
+    let f = Fixture::new().await;
+    setup_chapter_with_two_shorts(&f, false).await;
+
+    let initial = bounded(get_chapter_shorts_publish_state(&f.pool, &f.ws, &f.chapter))
+        .await
+        .unwrap();
+    assert_eq!(initial.items.len(), 2);
+    let first = &initial.items[0];
+    assert!(first.document.title.contains("#shorts"));
+    assert!(!first.document.upload_thumbnail);
+    assert!(!first.document.notify_subscribers);
+    assert!(first.video.is_some());
+    assert!(initial.items[1].video.is_none());
+
+    let mut doc = first.document.clone();
+    doc.title = "Short Phần 1 Cực Căng #shorts".into();
+    doc.made_for_kids = Some(false);
+    bounded(save_short_publish_document(
+        &f.pool,
+        &f.ws,
+        &f.chapter,
+        "short_01",
+        &doc,
+    ))
+    .await
+    .unwrap();
+
+    let mock = Mock::new(successful_upload("short1", "yt-short-1", "private")).await;
+    let res = bounded(publish_short_with(
+        &f.pool,
+        &f.ws,
+        &f.engine,
+        &f.chapter,
+        "short_01",
+        false,
+        &mock.config(),
+        &credentials(),
+        CHANNEL,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(res.video_id, "yt-short-1");
+    assert_eq!(res.watch_url, "https://www.youtube.com/shorts/yt-short-1");
+    assert!(!res.thumbnail_set);
+    assert!(!is_uploading_short(&f.chapter, "short_01"));
+    mock.assert_done();
+
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM short_uploads WHERE chapter_id = ? AND clip_id = 'short_01' AND status = 'completed'",
+    )
+    .bind(&f.chapter)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, 1);
+
+    let dup_err = bounded(publish_short_with(
+        &f.pool,
+        &f.ws,
+        &f.engine,
+        &f.chapter,
+        "short_01",
+        false,
+        &mock.config(),
+        &credentials(),
+        CHANNEL,
+    ))
+    .await
+    .unwrap_err();
+    assert!(dup_err.to_string().contains("đã được đăng"));
+}
+
+#[tokio::test]
+async fn short_batch_publish_uploads_selected_clips_and_reports_partial_failures() {
+    let f = Fixture::new().await;
+    setup_chapter_with_two_shorts(&f, true).await;
+
+    let initial = bounded(get_chapter_shorts_publish_state(&f.pool, &f.ws, &f.chapter))
+        .await
+        .unwrap();
+    let drafts: Vec<ShortPublishDraftInput> = initial
+        .items
+        .iter()
+        .map(|item| {
+            let mut d = item.document.clone();
+            d.made_for_kids = Some(false);
+            ShortPublishDraftInput {
+                clip_id: item.clip_id.clone(),
+                document: d,
+            }
+        })
+        .collect();
+    bounded(save_chapter_shorts_publish_documents(
+        &f.pool,
+        &f.ws,
+        &f.chapter,
+        &drafts,
+    ))
+    .await
+    .unwrap();
+
+    let mut steps = successful_upload("b1", "yt-batch-1", "private");
+    steps.extend(successful_upload("b2", "yt-batch-2", "private"));
+    let mock = Mock::new(steps).await;
+    let batch_res = bounded(publish_shorts_batch_with(
+        &f.pool,
+        &f.ws,
+        &f.engine,
+        &f.chapter,
+        &["short_01".into(), "short_02".into()],
+        false,
+        &mock.config(),
+        &credentials(),
+        CHANNEL,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(batch_res.succeeded, 2);
+    assert_eq!(batch_res.failed, 0);
+    assert_eq!(batch_res.items[0].result.as_ref().unwrap().video_id, "yt-batch-1");
+    assert_eq!(batch_res.items[1].result.as_ref().unwrap().video_id, "yt-batch-2");
+    mock.assert_done();
+
+    // Partial failure: short_02 missing MP4 file on disk while short_01 allows duplicate upload
+    let f2 = Fixture::new().await;
+    setup_chapter_with_two_shorts(&f2, false).await;
+    let initial2 = bounded(get_chapter_shorts_publish_state(&f2.pool, &f2.ws, &f2.chapter))
+        .await
+        .unwrap();
+    let drafts2: Vec<ShortPublishDraftInput> = initial2
+        .items
+        .iter()
+        .map(|item| {
+            let mut d = item.document.clone();
+            d.made_for_kids = Some(false);
+            ShortPublishDraftInput {
+                clip_id: item.clip_id.clone(),
+                document: d,
+            }
+        })
+        .collect();
+    bounded(save_chapter_shorts_publish_documents(
+        &f2.pool,
+        &f2.ws,
+        &f2.chapter,
+        &drafts2,
+    ))
+    .await
+    .unwrap();
+
+    let mock2 = Mock::new(successful_upload("p1", "yt-partial-1", "private")).await;
+    let partial = bounded(publish_shorts_batch_with(
+        &f2.pool,
+        &f2.ws,
+        &f2.engine,
+        &f2.chapter,
+        &["short_01".into(), "short_02".into()],
+        false,
+        &mock2.config(),
+        &credentials(),
+        CHANNEL,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(partial.succeeded, 1);
+    assert_eq!(partial.failed, 1);
+    assert!(partial.items[0].ok);
+    assert!(!partial.items[1].ok);
+    assert!(partial.items[1].error.as_deref().unwrap().contains("Chưa có file MP4"));
+    mock2.assert_done();
 }

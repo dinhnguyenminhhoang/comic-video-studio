@@ -5,7 +5,9 @@ use crate::ai::pipeline::{
 };
 use crate::compilation::{self, Compilation, Readiness};
 use crate::db::{self, SqlitePool};
-use crate::gdrive::{get_google_drive_status, upload_chapter_render_to_drive};
+use crate::gdrive::{
+    get_google_drive_status, upload_chapter_render_to_drive, upload_chapter_shorts_to_drive,
+};
 use crate::image_ops::{
     detect_page_text_ocr, inpaint_page_clean, page_artifact_paths, resolve_worker_python,
     split_page_panels,
@@ -521,7 +523,7 @@ pub async fn reset_chapter_for_fresh_rebuild(
 
     let mut warnings = Vec::new();
     let chapter_dir = ws.chapter_dir(&series.slug, &db::slugify(&chapter.number));
-    for sub in ["clean", "masks", "ai", "audio", "render/parts", "render/thumbnails"] {
+    for sub in ["clean", "masks", "ai", "audio", "render/parts", "render/thumbnails", "render/shorts"] {
         let dir = chapter_dir.join(sub);
         if dir.exists()
             && let Err(error) = std::fs::remove_dir_all(&dir)
@@ -657,19 +659,50 @@ async fn produce_chapter(
         .execute(pool)
         .await?;
 
+    if project.shorts.auto_generate {
+        progress
+            .step("shorts", "Phân tích và xuất Video Short")
+            .await?;
+        if let Err(error) =
+            crate::shorts::auto_generate_chapter_shorts(pool, ws, engine, chapter_id).await
+        {
+            progress
+                .warn(format!(
+                    "Video chính đã render nhưng tạo Video Short lỗi: {error}"
+                ))
+                .await?;
+        }
+    }
+
     if project.automation.upload_drive {
         let drive = get_google_drive_status(pool, ws).await?;
-        if drive.enabled && drive.auto_upload_1080p && drive.configured {
-            progress.step("upload", "Đẩy lên Google Drive").await?;
-            if let Err(error) =
-                upload_chapter_render_to_drive(pool, ws, engine, chapter_id, false, Some(&video))
-                    .await
-            {
+        if drive.enabled && drive.configured {
+            if drive.auto_upload_1080p {
+                progress.step("upload", "Đẩy lên Google Drive").await?;
+                if let Err(error) =
+                    upload_chapter_render_to_drive(pool, ws, engine, chapter_id, false, Some(&video))
+                        .await
+                {
+                    progress
+                        .warn(format!(
+                            "Video đã render nhưng đẩy Google Drive lỗi: {error}"
+                        ))
+                        .await?;
+                }
+            }
+            if project.shorts.auto_generate && drive.auto_upload_shorts {
                 progress
-                    .warn(format!(
-                        "Video đã render nhưng đẩy Google Drive lỗi: {error}"
-                    ))
+                    .step("upload", "Đẩy Video Short lên Google Drive")
                     .await?;
+                if let Err(error) =
+                    upload_chapter_shorts_to_drive(pool, ws, engine, chapter_id, None, None).await
+                {
+                    progress
+                        .warn(format!(
+                            "Video Short đã render nhưng đẩy Google Drive lỗi: {error}"
+                        ))
+                        .await?;
+                }
             }
         }
     }

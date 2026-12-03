@@ -3,14 +3,17 @@ import {
   CheckCircle2,
   CloudUpload,
   Globe,
+  HardDrive,
   KeyRound,
   Loader2,
   Plus,
+  RefreshCw,
   Save,
   ShieldCheck,
   Trash2,
   XCircle,
 } from "lucide-react";
+import { confirmDialog } from "../lib/dialog";
 import {
   isTauriRuntime,
   providerConfigKey,
@@ -19,6 +22,7 @@ import {
   type CustomProviderConfig,
   type GoogleDriveCheckResult,
   type GoogleDriveStatus,
+  type LocalCleanupPreview,
   type ProviderCheckResult,
   type ProviderId,
 } from "../lib/tauriApi";
@@ -127,6 +131,11 @@ export function SettingsView() {
   const [driveClientId, setDriveClientId] = useState("");
   const [driveClientSecret, setDriveClientSecret] = useState("");
   const [driveRefreshToken, setDriveRefreshToken] = useState("");
+  const [cleanupPreview, setCleanupPreview] =
+    useState<LocalCleanupPreview | null>(null);
+  const [includeRenderCache, setIncludeRenderCache] = useState(true);
+  const [scanningCleanup, setScanningCleanup] = useState(false);
+  const [cleaningAllLocal, setCleaningAllLocal] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const providerBusy = savingSettings || Object.values(checking).some(Boolean) || Object.values(savingKeys).some(Boolean);
@@ -148,8 +157,9 @@ export function SettingsView() {
       tauriApi.getSettings(),
       tauriApi.listApiKeyStatuses(),
       tauriApi.getGoogleDriveStatus(),
+      tauriApi.previewUploadedLocalCleanup({ includeRenderCache: true }).catch(() => null),
     ])
-      .then(([loadedSettings, statuses, gdrive]) => {
+      .then(([loadedSettings, statuses, gdrive, preview]) => {
         const merged: AppSettings = {
           ...loadedSettings,
           provider_base_urls: {
@@ -162,13 +172,22 @@ export function SettingsView() {
               loadedSettings.google_drive?.folder_id || gdrive.folder_id || "",
             auto_upload_1080p:
               loadedSettings.google_drive?.auto_upload_1080p ?? true,
+            auto_upload_shorts:
+              loadedSettings.google_drive?.auto_upload_shorts ??
+              gdrive.auto_upload_shorts ??
+              true,
             upload_srt: loadedSettings.google_drive?.upload_srt ?? true,
+            delete_local_after_upload:
+              loadedSettings.google_drive?.delete_local_after_upload ??
+              gdrive.delete_local_after_upload ??
+              false,
           },
         };
         setSettings(merged);
         setDraftSettings(merged);
         setKeyStatuses(statuses);
         setDriveStatus(gdrive);
+        if (preview) setCleanupPreview(preview);
       })
       .catch((err) => setNotice(`Không tải được cài đặt: ${String(err)}`));
   }, [setKeyStatuses, setSettings]);
@@ -285,6 +304,83 @@ export function SettingsView() {
       setNotice(`Lỗi kiểm tra key: ${String(err)}`);
     } finally {
       setChecking((prev) => ({ ...prev, [key]: false }));
+    }
+  };
+
+  const patchDrive = (
+    patch: Partial<NonNullable<AppSettings["google_drive"]>>
+  ) => {
+    setDraftSettings((prev) => ({
+      ...prev,
+      google_drive: {
+        enabled: prev.google_drive?.enabled ?? true,
+        folder_id: prev.google_drive?.folder_id ?? "",
+        auto_upload_1080p: prev.google_drive?.auto_upload_1080p ?? true,
+        auto_upload_shorts: prev.google_drive?.auto_upload_shorts ?? true,
+        upload_srt: prev.google_drive?.upload_srt ?? true,
+        delete_local_after_upload:
+          prev.google_drive?.delete_local_after_upload ?? false,
+        ...patch,
+      },
+    }));
+  };
+
+  const handleScanLocalCleanup = async (withCache = includeRenderCache) => {
+    if (!isTauriRuntime()) return;
+    setScanningCleanup(true);
+    try {
+      const preview = await tauriApi.previewUploadedLocalCleanup({
+        includeRenderCache: withCache,
+      });
+      setCleanupPreview(preview);
+    } catch (err) {
+      setNotice(`Lỗi quét dung lượng local: ${String(err)}`);
+    } finally {
+      setScanningCleanup(false);
+    }
+  };
+
+  const handleCleanupAllLocal = async () => {
+    if (!isTauriRuntime()) return;
+    setCleaningAllLocal(true);
+    try {
+      const preview = await tauriApi.previewUploadedLocalCleanup({
+        includeRenderCache,
+      });
+      setCleanupPreview(preview);
+      const totalFiles =
+        preview.video_files + preview.short_files + preview.srt_files;
+      const totalMb = (preview.total_bytes / (1024 * 1024)).toFixed(1);
+      if (preview.total_bytes === 0 && totalFiles === 0) {
+        setNotice("Không có file local hay thư mục cache nào cần dọn.");
+        return;
+      }
+      const ok = await confirmDialog({
+        title: "Dọn dẹp toàn bộ file local đã đẩy lên Drive",
+        message: `Xóa ${totalFiles} file video/SRT đã xác nhận có trên Google Drive${
+          includeRenderCache ? " và cache render" : ""
+        } (~${totalMb} MB)? Video đã sửa sau khi upload hoặc đang chờ ghép tổng hợp sẽ được giữ lại an toàn.`,
+        confirmLabel: "Xóa để giải phóng dung lượng",
+        danger: true,
+      });
+      if (!ok) return;
+      const res = await tauriApi.cleanupUploadedLocalFiles({
+        includeRenderCache,
+      });
+      const freedMb = (res.freed_bytes / (1024 * 1024)).toFixed(1);
+      const deletedFiles =
+        res.deleted_videos + res.deleted_shorts + res.deleted_srts;
+      setNotice(
+        `Đã xóa ${deletedFiles} file local & ${res.deleted_cache_dirs} thư mục cache (giải phóng ${freedMb} MB).`
+      );
+      const refreshed = await tauriApi
+        .previewUploadedLocalCleanup({ includeRenderCache })
+        .catch(() => null);
+      if (refreshed) setCleanupPreview(refreshed);
+    } catch (err) {
+      setNotice(`Lỗi dọn dẹp local: ${String(err)}`);
+    } finally {
+      setCleaningAllLocal(false);
     }
   };
 
@@ -687,41 +783,26 @@ export function SettingsView() {
 
         <div className="mt-4 grid gap-3 md:grid-cols-2">
           <label className="block text-xs">
-            <span className="text-zinc-400">Google Drive Folder ID</span>
+            <span className="text-zinc-400">Google Drive Folder ID (thư mục gốc)</span>
             <input
               value={draftSettings.google_drive?.folder_id ?? ""}
-              onChange={(e) =>
-                setDraftSettings((prev) => ({
-                  ...prev,
-                  google_drive: {
-                    enabled: prev.google_drive?.enabled ?? true,
-                    auto_upload_1080p: prev.google_drive?.auto_upload_1080p ?? true,
-                    upload_srt: prev.google_drive?.upload_srt ?? true,
-                    folder_id: e.target.value,
-                  },
-                }))
-              }
+              onChange={(e) => patchDrive({ folder_id: e.target.value })}
               placeholder="1yfIV_0A5AIkePVgFiyAj3f6r3xF-ybVI"
               className="mt-1 w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100"
             />
+            <span className="mt-1 block text-[11px] text-zinc-500">
+              Tự chia thư mục:{" "}
+              <code className="text-zinc-300">video/&lt;Bộ truyện&gt;/Chương &lt;số&gt;/</code> và{" "}
+              <code className="text-zinc-300">shorts/&lt;Bộ truyện&gt;/Chương &lt;số&gt;/</code>
+            </span>
           </label>
 
-          <div className="flex flex-wrap items-center gap-4 pt-4 text-xs text-zinc-300">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-4 text-xs text-zinc-300">
             <label className="flex items-center gap-2">
               <input
                 type="checkbox"
                 checked={draftSettings.google_drive?.enabled ?? true}
-                onChange={(e) =>
-                  setDraftSettings((prev) => ({
-                    ...prev,
-                    google_drive: {
-                      folder_id: prev.google_drive?.folder_id ?? "",
-                      auto_upload_1080p: prev.google_drive?.auto_upload_1080p ?? true,
-                      upload_srt: prev.google_drive?.upload_srt ?? true,
-                      enabled: e.target.checked,
-                    },
-                  }))
-                }
+                onChange={(e) => patchDrive({ enabled: e.target.checked })}
                 className="h-4 w-4 accent-emerald-500"
               />
               Bật Google Drive
@@ -731,15 +812,7 @@ export function SettingsView() {
                 type="checkbox"
                 checked={draftSettings.google_drive?.auto_upload_1080p ?? true}
                 onChange={(e) =>
-                  setDraftSettings((prev) => ({
-                    ...prev,
-                    google_drive: {
-                      enabled: prev.google_drive?.enabled ?? true,
-                      folder_id: prev.google_drive?.folder_id ?? "",
-                      upload_srt: prev.google_drive?.upload_srt ?? true,
-                      auto_upload_1080p: e.target.checked,
-                    },
-                  }))
+                  patchDrive({ auto_upload_1080p: e.target.checked })
                 }
                 className="h-4 w-4 accent-emerald-500"
               />
@@ -748,21 +821,35 @@ export function SettingsView() {
             <label className="flex items-center gap-2">
               <input
                 type="checkbox"
-                checked={draftSettings.google_drive?.upload_srt ?? true}
+                checked={draftSettings.google_drive?.auto_upload_shorts ?? true}
                 onChange={(e) =>
-                  setDraftSettings((prev) => ({
-                    ...prev,
-                    google_drive: {
-                      enabled: prev.google_drive?.enabled ?? true,
-                      folder_id: prev.google_drive?.folder_id ?? "",
-                      auto_upload_1080p: prev.google_drive?.auto_upload_1080p ?? true,
-                      upload_srt: e.target.checked,
-                    },
-                  }))
+                  patchDrive({ auto_upload_shorts: e.target.checked })
                 }
                 className="h-4 w-4 accent-emerald-500"
               />
+              Tự đẩy Video Short lên Drive
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={draftSettings.google_drive?.upload_srt ?? true}
+                onChange={(e) => patchDrive({ upload_srt: e.target.checked })}
+                className="h-4 w-4 accent-emerald-500"
+              />
               Đẩy kèm .srt
+            </label>
+            <label className="flex items-center gap-2 text-amber-200">
+              <input
+                type="checkbox"
+                checked={
+                  draftSettings.google_drive?.delete_local_after_upload ?? false
+                }
+                onChange={(e) =>
+                  patchDrive({ delete_local_after_upload: e.target.checked })
+                }
+                className="h-4 w-4 accent-amber-500"
+              />
+              Tự xóa file local sau khi đẩy lên Drive
             </label>
           </div>
         </div>
@@ -844,6 +931,95 @@ export function SettingsView() {
             </div>
           </div>
         )}
+
+        <div className="mt-4 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold text-zinc-200">
+              <HardDrive className="h-4 w-4 text-amber-400" />
+              Dọn dẹp file local đã lên Google Drive
+            </div>
+            <label className="flex items-center gap-2 text-zinc-300">
+              <input
+                type="checkbox"
+                checked={includeRenderCache}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setIncludeRenderCache(checked);
+                  handleScanLocalCleanup(checked);
+                }}
+                className="h-3.5 w-3.5 accent-amber-500"
+              />
+              Bao gồm cache render tạm (segments, clips)
+            </label>
+          </div>
+
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-zinc-400">
+              {cleanupPreview ? (
+                <>
+                  Sẵn sàng xóa:{" "}
+                  <strong className="text-zinc-100">
+                    {cleanupPreview.video_files} video,{" "}
+                    {cleanupPreview.short_files} short,{" "}
+                    {cleanupPreview.srt_files} srt
+                  </strong>{" "}
+                  (
+                  {(cleanupPreview.total_bytes / (1024 * 1024)).toFixed(1)} MB)
+                  {cleanupPreview.cache_bytes > 0 && (
+                    <>
+                      {" "}
+                      · cache render:{" "}
+                      <strong className="text-zinc-100">
+                        {(cleanupPreview.cache_bytes / (1024 * 1024)).toFixed(1)} MB
+                      </strong>
+                    </>
+                  )}
+                  {cleanupPreview.skipped_busy_or_changed > 0 && (
+                    <span className="ml-2 text-amber-300">
+                      · Giữ an toàn: {cleanupPreview.skipped_busy_or_changed} mục
+                      (đang sửa / đang dùng / chờ ghép tổng hợp)
+                    </span>
+                  )}
+                </>
+              ) : (
+                "Bấm Quét dung lượng để kiểm tra các file đã đồng bộ lên Drive."
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={scanningCleanup || cleaningAllLocal}
+                onClick={() => handleScanLocalCleanup()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
+              >
+                {scanningCleanup ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                Quét dung lượng
+              </button>
+              <button
+                type="button"
+                disabled={
+                  cleaningAllLocal ||
+                  scanningCleanup ||
+                  (cleanupPreview?.total_bytes ?? 0) === 0
+                }
+                onClick={handleCleanupAllLocal}
+                className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+              >
+                {cleaningAllLocal ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                Dọn dẹp toàn bộ file đã lên Drive
+              </button>
+            </div>
+          </div>
+        </div>
       </section>
 
       <YoutubeSettings />

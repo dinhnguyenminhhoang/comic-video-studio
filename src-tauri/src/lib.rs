@@ -27,9 +27,13 @@ use pipeline_core::db::{
     upsert_character_with_profile as db_upsert_character,
 };
 use pipeline_core::gdrive::{
-    clear_google_drive_secrets, get_google_drive_status as core_get_gdrive_status,
-    save_google_drive_secrets, test_google_drive_connection as core_test_gdrive,
+    cleanup_uploaded_local_files as core_cleanup_drive_files, clear_google_drive_secrets,
+    get_google_drive_status as core_get_gdrive_status,
+    list_chapter_drive_uploads as core_list_chapter_drive_uploads,
+    preview_uploaded_local_cleanup as core_preview_drive_cleanup, save_google_drive_secrets,
+    test_google_drive_connection as core_test_gdrive,
     upload_chapter_render_to_drive as core_upload_chapter_to_drive,
+    upload_chapter_shorts_to_drive as core_upload_chapter_shorts_to_drive,
 };
 use pipeline_core::image_ops::{
     detect_page_text_ocr, get_page_clean_info, inpaint_page_clean, save_user_mask_png,
@@ -38,12 +42,21 @@ use pipeline_core::image_ops::{
 use pipeline_core::importer::import_chapter;
 use pipeline_core::job::{JobEngine, ResourceLimits};
 use pipeline_core::models::{
-    AppSettings, AudioMode, Chapter, ChapterCostSummary, ChapterMetadataSuggestion,
-    CharacterProfile, CharacterRecord, FfmpegCapabilities, FilterPanelsResult,
-    GoogleDriveCheckResult, GoogleDriveStatus, GoogleDriveUploadResult, ImportChapterResult,
-    JobProgressEvent, JobRecord, Page, PageCleanInfo, PanelRecord, PipelineStep, ProjectSettings,
-    ProviderCheckResult, ProviderId, ReadingDirection, RenderResult, ScenePanelSummary,
-    ScriptSegmentRecord, Series, TextRegionRecord, TimelineDocument, TtsConfig,
+    AppSettings, AudioMode, BatchShortsDriveUploadResult, Chapter, ChapterCostSummary,
+    ChapterMetadataSuggestion, CharacterProfile, CharacterRecord, DriveUploadRecord,
+    FfmpegCapabilities, FilterPanelsResult, GoogleDriveCheckResult, GoogleDriveStatus,
+    GoogleDriveUploadResult, ImportChapterResult, JobProgressEvent, JobRecord, LocalCleanupPreview,
+    LocalCleanupResult, Page, PageCleanInfo, PanelRecord, PipelineStep, ProjectSettings,
+    ProviderCheckResult, ProviderId, ReadingDirection, RenderResult, RenderShortsResult,
+    ScenePanelSummary, ScriptSegmentRecord, Series, ShortsPlanDocument, ShortsSettings,
+    TextRegionRecord, TimelineDocument, TtsConfig,
+};
+use pipeline_core::shorts::{
+    delete_short_clip_video as core_delete_short_clip_video,
+    load_chapter_shorts_plan as core_load_shorts_plan,
+    plan_chapter_shorts as core_plan_shorts,
+    render_chapter_shorts as core_render_shorts,
+    save_chapter_shorts_plan as core_save_shorts_plan,
 };
 use pipeline_core::library;
 use pipeline_core::models::{
@@ -68,8 +81,10 @@ use pipeline_core::tts::{
 use pipeline_core::web_import::import_chapter_from_url as core_import_chapter_from_url;
 use pipeline_core::workspace::sha256_hex;
 use pipeline_core::youtube::auth::YoutubeStatus;
-use pipeline_core::youtube::upload::YoutubeUploadResult;
-use pipeline_core::youtube::{PublishDocument, PublishState};
+use pipeline_core::youtube::upload::{BatchShortPublishResult, YoutubeUploadResult};
+use pipeline_core::youtube::{
+    ChapterShortsPublishState, PublishDocument, PublishState, ShortPublishDraftInput,
+};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1303,6 +1318,88 @@ async fn render_chapter_video(
     .map_err(|e| e.to_string())
 }
 
+// --- Video Shorts ---
+
+#[tauri::command]
+async fn get_chapter_shorts_plan(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<Option<ShortsPlanDocument>, String> {
+    let ctx = state.get_or_init().await?;
+    core_load_shorts_plan(&ctx.pool, &ctx.workspace, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn plan_chapter_shorts(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    settings: Option<ShortsSettings>,
+    force_ai: bool,
+) -> Result<ShortsPlanDocument, String> {
+    let ctx = state.get_or_init().await?;
+    let _operation = ctx
+        .job_engine
+        .try_begin_chapter_operation(&chapter_id, "phân tích Video Short")
+        .map_err(|e| e.to_string())?;
+    core_plan_shorts(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &chapter_id,
+        settings,
+        force_ai,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_chapter_shorts_plan(
+    state: State<'_, AppState>,
+    plan: ShortsPlanDocument,
+) -> Result<ShortsPlanDocument, String> {
+    let ctx = state.get_or_init().await?;
+    core_save_shorts_plan(&ctx.pool, &ctx.workspace, &plan)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn render_chapter_shorts(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    clip_ids: Option<Vec<String>>,
+) -> Result<RenderShortsResult, String> {
+    let ctx = state.get_or_init().await?;
+    let _operation = ctx
+        .job_engine
+        .try_begin_chapter_operation(&chapter_id, "xuất Video Short")
+        .map_err(|e| e.to_string())?;
+    core_render_shorts(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &chapter_id,
+        clip_ids,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_short_clip_video(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    clip_id: String,
+) -> Result<ShortsPlanDocument, String> {
+    let ctx = state.get_or_init().await?;
+    core_delete_short_clip_video(&ctx.pool, &ctx.workspace, &chapter_id, &clip_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // --- Google Drive Storage ---
 
 #[tauri::command]
@@ -1366,6 +1463,73 @@ async fn upload_chapter_to_google_drive(
         &chapter_id,
         preview_540p,
         file_path.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn upload_chapter_shorts_to_drive(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    clip_ids: Option<Vec<String>>,
+    delete_local_override: Option<bool>,
+) -> Result<BatchShortsDriveUploadResult, String> {
+    let ctx = state.get_or_init().await?;
+    core_upload_chapter_shorts_to_drive(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &chapter_id,
+        clip_ids,
+        delete_local_override,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_chapter_drive_uploads(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<Vec<DriveUploadRecord>, String> {
+    let ctx = state.get_or_init().await?;
+    core_list_chapter_drive_uploads(&ctx.pool, &chapter_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preview_uploaded_local_cleanup(
+    state: State<'_, AppState>,
+    chapter_id: Option<String>,
+    include_render_cache: Option<bool>,
+) -> Result<LocalCleanupPreview, String> {
+    let ctx = state.get_or_init().await?;
+    core_preview_drive_cleanup(
+        &ctx.pool,
+        &ctx.workspace,
+        chapter_id.as_deref(),
+        include_render_cache.unwrap_or(true),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cleanup_uploaded_local_files(
+    state: State<'_, AppState>,
+    chapter_id: Option<String>,
+    include_render_cache: Option<bool>,
+    kind_filter: Option<String>,
+) -> Result<LocalCleanupResult, String> {
+    let ctx = state.get_or_init().await?;
+    core_cleanup_drive_files(
+        &ctx.pool,
+        &ctx.workspace,
+        chapter_id.as_deref(),
+        include_render_cache.unwrap_or(true),
+        kind_filter.as_deref(),
     )
     .await
     .map_err(|e| e.to_string())
@@ -1553,6 +1717,97 @@ async fn set_compilation_youtube_thumbnail(
         &ctx.workspace,
         &compilation_id,
         &video_id,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn get_chapter_shorts_youtube_publish_state(
+    state: State<'_, AppState>,
+    chapter_id: String,
+) -> Result<ChapterShortsPublishState, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::get_chapter_shorts_publish_state(
+        &ctx.pool,
+        &ctx.workspace,
+        &chapter_id,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn save_short_youtube_publish_document(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    clip_id: String,
+    document: PublishDocument,
+) -> Result<(), String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::save_short_publish_document(
+        &ctx.pool,
+        &ctx.workspace,
+        &chapter_id,
+        &clip_id,
+        &document,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn save_chapter_shorts_youtube_publish_documents(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    drafts: Vec<ShortPublishDraftInput>,
+) -> Result<(), String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::save_chapter_shorts_publish_documents(
+        &ctx.pool,
+        &ctx.workspace,
+        &chapter_id,
+        &drafts,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn publish_short_to_youtube(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    clip_id: String,
+    allow_duplicate: bool,
+) -> Result<YoutubeUploadResult, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::upload::publish_short(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &chapter_id,
+        &clip_id,
+        allow_duplicate,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn publish_chapter_shorts_to_youtube(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    clip_ids: Vec<String>,
+    allow_duplicate: bool,
+) -> Result<BatchShortPublishResult, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::upload::publish_shorts_batch(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &chapter_id,
+        &clip_ids,
+        allow_duplicate,
     )
     .await
     .map_err(|e| format!("{e:#}"))
@@ -1940,11 +2195,20 @@ pub fn run() {
             get_chapter_coverage,
             generate_chapter_srt,
             render_chapter_video,
+            get_chapter_shorts_plan,
+            plan_chapter_shorts,
+            save_chapter_shorts_plan,
+            render_chapter_shorts,
+            delete_short_clip_video,
             get_google_drive_status,
             save_google_drive_credentials,
             clear_google_drive_credentials,
             test_google_drive_connection,
             upload_chapter_to_google_drive,
+            upload_chapter_shorts_to_drive,
+            list_chapter_drive_uploads,
+            preview_uploaded_local_cleanup,
+            cleanup_uploaded_local_files,
             get_youtube_status,
             save_youtube_client,
             connect_youtube,
@@ -1958,6 +2222,11 @@ pub fn run() {
             save_compilation_youtube_publish_document,
             publish_compilation_to_youtube,
             set_compilation_youtube_thumbnail,
+            get_chapter_shorts_youtube_publish_state,
+            save_short_youtube_publish_document,
+            save_chapter_shorts_youtube_publish_documents,
+            publish_short_to_youtube,
+            publish_chapter_shorts_to_youtube,
             list_jobs,
             cancel_job,
             retry_job,

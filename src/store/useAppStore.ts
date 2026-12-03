@@ -24,6 +24,7 @@ export type WorkspaceTab =
   | "translate"
   | "script"
   | "timeline"
+  | "shorts"
   | "publish"
   | "automation"
   | "jobs"
@@ -40,7 +41,7 @@ interface AppState {
   chapters: Chapter[];
   selectedChapterId: string | null;
   selectedCompilationId: string | null;
-  publishMode: "chapter" | "compilation";
+  publishMode: "chapter" | "compilation" | "shorts";
   pages: PageItem[];
   jobs: JobRecord[];
   autoRuns: AutoRun[];
@@ -61,7 +62,7 @@ interface AppState {
   setChapters: (chapters: Chapter[]) => void;
   setSelectedChapterId: (id: string | null) => void;
   setSelectedCompilationId: (id: string | null) => void;
-  setPublishMode: (mode: "chapter" | "compilation") => void;
+  setPublishMode: (mode: "chapter" | "compilation" | "shorts") => void;
   setPages: (pages: PageItem[]) => void;
   setJobs: (jobs: JobRecord[]) => void;
 }

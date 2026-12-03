@@ -425,6 +425,158 @@ impl VideoCard {
             .trim()
             .to_string()
     }
+
+    pub fn expanded_short_text(
+        &self,
+        series_name: &str,
+        chapter_number: &str,
+        part: usize,
+        total: usize,
+        hook: &str,
+    ) -> String {
+        self.text
+            .replace("{series}", series_name.trim())
+            .replace("{chapter}", chapter_number.trim())
+            .replace("{part}", &part.to_string())
+            .replace("{total}", &total.to_string())
+            .replace("{hook}", hook.trim())
+            .trim()
+            .to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortAspect {
+    #[default]
+    Vertical9x16,
+    Horizontal16x9,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortCutMode {
+    #[default]
+    Sequential,
+    Highlights,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_short_target_sec() -> u32 {
+    55
+}
+
+fn default_short_min_sec() -> u32 {
+    30
+}
+
+fn default_short_max_sec() -> u32 {
+    60
+}
+
+fn default_short_max_highlights() -> u32 {
+    3
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ShortsSettings {
+    pub auto_generate: bool,
+    pub aspect: ShortAspect,
+    pub mode: ShortCutMode,
+    #[serde(default = "default_short_target_sec")]
+    pub target_duration_sec: u32,
+    #[serde(default = "default_short_min_sec")]
+    pub min_duration_sec: u32,
+    #[serde(default = "default_short_max_sec")]
+    pub max_duration_sec: u32,
+    #[serde(default = "default_short_max_highlights")]
+    pub max_highlights: u32,
+    #[serde(default = "default_true")]
+    pub use_ai_cuts: bool,
+    #[serde(default = "default_true")]
+    pub show_hook_banner: bool,
+    #[serde(default = "default_true")]
+    pub show_part_badge: bool,
+    #[serde(default = "default_true")]
+    pub burn_subtitles: bool,
+    #[serde(default = "default_true")]
+    pub use_main_bgm: bool,
+    #[serde(default = "default_true")]
+    pub use_main_logo: bool,
+    pub intro: VideoCard,
+    pub outro: VideoCard,
+}
+
+impl Default for ShortsSettings {
+    fn default() -> Self {
+        Self {
+            auto_generate: false,
+            aspect: ShortAspect::Vertical9x16,
+            mode: ShortCutMode::Sequential,
+            target_duration_sec: default_short_target_sec(),
+            min_duration_sec: default_short_min_sec(),
+            max_duration_sec: default_short_max_sec(),
+            max_highlights: default_short_max_highlights(),
+            use_ai_cuts: true,
+            show_hook_banner: true,
+            show_part_badge: true,
+            burn_subtitles: true,
+            use_main_bgm: true,
+            use_main_logo: true,
+            intro: VideoCard::default(),
+            outro: VideoCard::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ShortClipSpec {
+    pub id: String,
+    pub index: usize,
+    pub enabled: bool,
+    pub hook_title: String,
+    pub caption: String,
+    pub cut_reason: String,
+    pub start_segment_idx: usize,
+    pub end_segment_idx: usize,
+    pub body_duration_ms: u64,
+    #[serde(default)]
+    pub intro_override: Option<VideoCard>,
+    #[serde(default)]
+    pub outro_override: Option<VideoCard>,
+    #[serde(default)]
+    pub output_abs_path: Option<String>,
+    #[serde(default)]
+    pub srt_abs_path: Option<String>,
+    #[serde(default)]
+    pub rendered_duration_ms: Option<u64>,
+    #[serde(default)]
+    pub rendered_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShortsPlanDocument {
+    pub chapter_id: String,
+    pub source_timeline_hash: String,
+    pub planner_source: String,
+    #[serde(default)]
+    pub planner_note: Option<String>,
+    pub settings: ShortsSettings,
+    pub clips: Vec<ShortClipSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderShortsResult {
+    pub chapter_id: String,
+    pub shorts_dir: String,
+    pub rendered_count: usize,
+    pub reused_count: usize,
+    pub encoder_used: String,
+    pub clips: Vec<ShortClipSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -444,6 +596,8 @@ pub struct ProjectSettings {
     pub language: LanguageStyle,
     pub intro: VideoCard,
     pub outro: VideoCard,
+    #[serde(default)]
+    pub shorts: ShortsSettings,
 }
 
 impl Default for ProjectSettings {
@@ -463,6 +617,7 @@ impl Default for ProjectSettings {
             language: LanguageStyle::default(),
             intro: VideoCard::default(),
             outro: VideoCard::default(),
+            shorts: ShortsSettings::default(),
         }
     }
 }
@@ -985,11 +1140,16 @@ impl Default for BudgetConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GoogleDriveSettings {
     pub enabled: bool,
     pub folder_id: String,
     pub auto_upload_1080p: bool,
     pub upload_srt: bool,
+    #[serde(default = "default_true")]
+    pub auto_upload_shorts: bool,
+    #[serde(default)]
+    pub delete_local_after_upload: bool,
 }
 
 impl Default for GoogleDriveSettings {
@@ -999,6 +1159,8 @@ impl Default for GoogleDriveSettings {
             folder_id: String::new(),
             auto_upload_1080p: true,
             upload_srt: true,
+            auto_upload_shorts: true,
+            delete_local_after_upload: false,
         }
     }
 }
@@ -1011,6 +1173,10 @@ pub struct GoogleDriveStatus {
     pub folder_id: String,
     pub auto_upload_1080p: bool,
     pub upload_srt: bool,
+    #[serde(default = "default_true")]
+    pub auto_upload_shorts: bool,
+    #[serde(default)]
+    pub delete_local_after_upload: bool,
     pub client_id_last4: Option<String>,
     pub refresh_token_last4: Option<String>,
 }
@@ -1032,6 +1198,76 @@ pub struct GoogleDriveUploadResult {
     pub web_view_link: String,
     pub srt_file_id: Option<String>,
     pub srt_web_view_link: Option<String>,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub folder_url: Option<String>,
+    #[serde(default)]
+    pub local_deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriveUploadRecord {
+    pub id: String,
+    pub chapter_id: String,
+    pub kind: String,
+    pub clip_id: String,
+    pub local_path: String,
+    pub file_size: u64,
+    pub drive_file_id: String,
+    pub drive_folder_id: String,
+    pub web_view_link: String,
+    pub srt_file_id: Option<String>,
+    pub srt_web_view_link: Option<String>,
+    pub remote_name: String,
+    pub local_exists: bool,
+    pub local_matches_uploaded: bool,
+    pub local_deleted_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShortDriveUploadItemResult {
+    pub clip_id: String,
+    pub index: usize,
+    pub file_name: String,
+    pub ok: bool,
+    pub result: Option<GoogleDriveUploadResult>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchShortsDriveUploadResult {
+    pub chapter_id: String,
+    pub folder_id: String,
+    pub folder_url: String,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub deleted_local_count: usize,
+    pub freed_bytes: u64,
+    pub items: Vec<ShortDriveUploadItemResult>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalCleanupPreview {
+    pub video_files: usize,
+    pub short_files: usize,
+    pub srt_files: usize,
+    pub video_bytes: u64,
+    pub short_bytes: u64,
+    pub cache_bytes: u64,
+    pub total_bytes: u64,
+    pub skipped_busy_or_changed: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalCleanupResult {
+    pub deleted_videos: usize,
+    pub deleted_shorts: usize,
+    pub deleted_srts: usize,
+    pub deleted_cache_dirs: usize,
+    pub freed_bytes: u64,
+    pub skipped: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

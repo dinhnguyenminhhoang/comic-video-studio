@@ -1,17 +1,19 @@
 import { useEffect, useState } from "react";
 import { isTauriRuntime, tauriApi, type AudioMode, type Series } from "../lib/tauriApi";
-import { buttonClass, defaultProjectSettings, defaultVideoCard, inputClass } from "../lib/projectSettings";
+import { defaultProjectSettings, defaultShortsSettings, defaultVideoCard, inputClass, buttonClass } from "../lib/projectSettings";
 import { useAppStore } from "../store/useAppStore";
 import { CharactersEditor } from "./CharactersEditor";
 import { TtsSettingsFields } from "./TtsSettingsFields";
 import { AutomationSettingsFields } from "./AutomationSettingsFields";
 import { LanguageStyleFields } from "./LanguageStyleFields";
+import { ShortsSettingsFields } from "./ShortsSettingsFields";
 import { TriggerSettings } from "./TriggerSettings";
 import { VideoCardFields } from "./VideoCardFields";
 
 const tabs = [{ id: "context", label: "Ngữ cảnh" }, { id: "characters", label: "Nhân vật" },
   { id: "style", label: "Phong cách AI" }, { id: "voice", label: "Giọng đọc" },
-  { id: "intro_outro", label: "Mở đầu & Kết thúc" }, { id: "automation", label: "Tự động" }] as const;
+  { id: "intro_outro", label: "Mở đầu & Kết thúc" }, { id: "shorts", label: "Video Short" },
+  { id: "automation", label: "Tự động" }] as const;
 
 export function ProjectSettingsView() {
   const { seriesList, selectedSeriesId, setSeriesList, setActiveTab } = useAppStore();
@@ -28,6 +30,12 @@ export function ProjectSettingsView() {
         ...current.project_settings,
         intro: { ...defaultVideoCard(), ...current.project_settings?.intro },
         outro: { ...defaultVideoCard(), ...current.project_settings?.outro },
+        shorts: {
+          ...defaultShortsSettings(),
+          ...current.project_settings?.shorts,
+          intro: { ...defaultVideoCard(), ...current.project_settings?.shorts?.intro },
+          outro: { ...defaultVideoCard(), ...current.project_settings?.shorts?.outro },
+        },
       },
     } : null);
   }, [current]);
@@ -119,6 +127,13 @@ export function ProjectSettingsView() {
               onChange={outro => updateSettings({ outro })}
             />
           </>}
+          {tab === "shorts" && (
+            <ShortsSettingsFields
+              showAutoGenerate
+              value={settings.shorts ?? defaultShortsSettings()}
+              onChange={(shorts) => updateSettings({ shorts })}
+            />
+          )}
           {tab === "automation" && <AutomationSettingsFields value={settings.automation} onChange={automation => updateSettings({ automation })} />}
           {tab === "voice" && <>
             <TtsSettingsFields value={settings.tts} onChange={tts => updateSettings({ tts })} />

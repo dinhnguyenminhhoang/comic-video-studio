@@ -10,6 +10,63 @@ export interface VideoCard {
   image_path: string | null;
   pause_ms: number;
 }
+export type ShortAspect = "vertical9x16" | "horizontal16x9";
+export type ShortCutMode = "sequential" | "highlights";
+
+export interface ShortsSettings {
+  auto_generate: boolean;
+  aspect: ShortAspect;
+  mode: ShortCutMode;
+  target_duration_sec: number;
+  min_duration_sec: number;
+  max_duration_sec: number;
+  max_highlights: number;
+  use_ai_cuts: boolean;
+  show_hook_banner: boolean;
+  show_part_badge: boolean;
+  burn_subtitles: boolean;
+  use_main_bgm: boolean;
+  use_main_logo: boolean;
+  intro: VideoCard;
+  outro: VideoCard;
+}
+
+export interface ShortClipSpec {
+  id: string;
+  index: number;
+  enabled: boolean;
+  hook_title: string;
+  caption: string;
+  cut_reason: string;
+  start_segment_idx: number;
+  end_segment_idx: number;
+  body_duration_ms: number;
+  intro_override?: VideoCard | null;
+  outro_override?: VideoCard | null;
+  output_abs_path?: string | null;
+  srt_abs_path?: string | null;
+  rendered_duration_ms?: number | null;
+  rendered_at?: string | null;
+}
+
+export interface ShortsPlanDocument {
+  chapter_id: string;
+  source_timeline_hash: string;
+  planner_source: string;
+  planner_note?: string | null;
+  settings: ShortsSettings;
+  clips: ShortClipSpec[];
+}
+
+export interface RenderShortsResult {
+  chapter_id: string;
+  shorts_dir: string;
+  rendered_count: number;
+  reused_count: number;
+  encoder_used: string;
+  clips: ShortClipSpec[];
+}
+
 export interface ProjectSettings {
   genre: string;
   setting: string;
@@ -25,6 +82,7 @@ export interface ProjectSettings {
   language: LanguageStyle;
   intro?: VideoCard;
   outro?: VideoCard;
+  shorts?: ShortsSettings;
 }
 export type Region = "standard" | "northern" | "central" | "southern" | "mekong";
 export interface LanguageStyle {
@@ -182,7 +240,9 @@ export interface GoogleDriveSettings {
   enabled: boolean;
   folder_id: string;
   auto_upload_1080p: boolean;
+  auto_upload_shorts?: boolean;
   upload_srt: boolean;
+  delete_local_after_upload?: boolean;
 }
 
 export interface GoogleDriveStatus {
@@ -191,7 +251,9 @@ export interface GoogleDriveStatus {
   source: string;
   folder_id: string;
   auto_upload_1080p: boolean;
+  auto_upload_shorts?: boolean;
   upload_srt: boolean;
+  delete_local_after_upload?: boolean;
   client_id_last4: string | null;
   refresh_token_last4: string | null;
 }
@@ -211,6 +273,68 @@ export interface GoogleDriveUploadResult {
   web_view_link: string;
   srt_file_id: string | null;
   srt_web_view_link: string | null;
+  folder_id?: string | null;
+  folder_url?: string | null;
+  local_deleted?: boolean;
+}
+
+export interface DriveUploadRecord {
+  id: string;
+  chapter_id: string;
+  kind: string;
+  clip_id: string;
+  local_path: string;
+  file_size: number;
+  drive_file_id: string;
+  drive_folder_id: string;
+  web_view_link: string;
+  srt_file_id: string | null;
+  srt_web_view_link: string | null;
+  remote_name: string;
+  local_exists: boolean;
+  local_matches_uploaded: boolean;
+  local_deleted_at: string | null;
+  created_at: string;
+}
+
+export interface ShortDriveUploadItemResult {
+  clip_id: string;
+  index: number;
+  file_name: string;
+  ok: boolean;
+  result: GoogleDriveUploadResult | null;
+  error: string | null;
+}
+
+export interface BatchShortsDriveUploadResult {
+  chapter_id: string;
+  folder_id: string;
+  folder_url: string;
+  succeeded: number;
+  failed: number;
+  deleted_local_count: number;
+  freed_bytes: number;
+  items: ShortDriveUploadItemResult[];
+}
+
+export interface LocalCleanupPreview {
+  video_files: number;
+  short_files: number;
+  srt_files: number;
+  video_bytes: number;
+  short_bytes: number;
+  cache_bytes: number;
+  total_bytes: number;
+  skipped_busy_or_changed: number;
+}
+
+export interface LocalCleanupResult {
+  deleted_videos: number;
+  deleted_shorts: number;
+  deleted_srts: number;
+  deleted_cache_dirs: number;
+  freed_bytes: number;
+  skipped: string[];
 }
 
 export interface CustomProviderConfig {
@@ -587,6 +711,44 @@ export interface YoutubeUploadResult {
   resumed: boolean;
 }
 
+export interface ShortPublishItem {
+  clip_id: string;
+  index: number;
+  hook_title: string;
+  start_segment_idx: number;
+  end_segment_idx: number;
+  duration_ms: number;
+  document: PublishDocument;
+  video: { abs_path: string; size_bytes: number } | null;
+  uploads: YoutubeUploadRecord[];
+  uploading: boolean;
+}
+
+export interface ChapterShortsPublishState {
+  chapter_id: string;
+  items: ShortPublishItem[];
+}
+
+export interface ShortPublishDraftInput {
+  clip_id: string;
+  document: PublishDocument;
+}
+
+export interface BatchShortPublishItemResult {
+  clip_id: string;
+  index: number;
+  title: string;
+  ok: boolean;
+  result: YoutubeUploadResult | null;
+  error: string | null;
+}
+
+export interface BatchShortPublishResult {
+  succeeded: number;
+  failed: number;
+  items: BatchShortPublishItemResult[];
+}
+
 export interface ThumbnailEditor {
   title: string;
   badge: string;
@@ -875,6 +1037,24 @@ export const tauriApi = {
     invoke<string>("generate_chapter_srt", { chapterId }),
   renderChapterVideo: (chapterId: string, preview540p: boolean) =>
     invoke<RenderResult>("render_chapter_video", { chapterId, preview540p }),
+  getChapterShortsPlan: (chapterId: string) =>
+    invoke<ShortsPlanDocument | null>("get_chapter_shorts_plan", { chapterId }),
+  planChapterShorts: (
+    chapterId: string,
+    settings: ShortsSettings | null = null,
+    forceAi = false
+  ) =>
+    invoke<ShortsPlanDocument>("plan_chapter_shorts", {
+      chapterId,
+      settings,
+      forceAi,
+    }),
+  saveChapterShortsPlan: (plan: ShortsPlanDocument) =>
+    invoke<ShortsPlanDocument>("save_chapter_shorts_plan", { plan }),
+  renderChapterShorts: (chapterId: string, clipIds: string[] | null = null) =>
+    invoke<RenderShortsResult>("render_chapter_shorts", { chapterId, clipIds }),
+  deleteShortClipVideo: (chapterId: string, clipId: string) =>
+    invoke<ShortsPlanDocument>("delete_short_clip_video", { chapterId, clipId }),
   getGoogleDriveStatus: () =>
     invoke<GoogleDriveStatus>("get_google_drive_status"),
   saveGoogleDriveCredentials: (params: {
@@ -891,6 +1071,22 @@ export const tauriApi = {
     preview540p: boolean;
     filePath?: string | null;
   }) => invoke<GoogleDriveUploadResult>("upload_chapter_to_google_drive", params),
+  uploadChapterShortsToDrive: (params: {
+    chapterId: string;
+    clipIds?: string[] | null;
+    deleteLocalOverride?: boolean | null;
+  }) => invoke<BatchShortsDriveUploadResult>("upload_chapter_shorts_to_drive", params),
+  listChapterDriveUploads: (chapterId: string) =>
+    invoke<DriveUploadRecord[]>("list_chapter_drive_uploads", { chapterId }),
+  previewUploadedLocalCleanup: (params?: {
+    chapterId?: string | null;
+    includeRenderCache?: boolean;
+  }) => invoke<LocalCleanupPreview>("preview_uploaded_local_cleanup", params ?? {}),
+  cleanupUploadedLocalFiles: (params?: {
+    chapterId?: string | null;
+    includeRenderCache?: boolean;
+    kindFilter?: string | null;
+  }) => invoke<LocalCleanupResult>("cleanup_uploaded_local_files", params ?? {}),
   getSeriesTrigger: (seriesId: string) =>
     invoke<SeriesTrigger | null>("get_series_trigger", { seriesId }),
   saveSeriesTrigger: (config: SeriesTriggerConfig, grouping: SeriesGrouping) =>
@@ -946,6 +1142,35 @@ export const tauriApi = {
     invoke<YoutubeUploadResult>("publish_compilation_to_youtube", { compilationId, allowDuplicate }),
   setCompilationYoutubeThumbnail: (compilationId: string, videoId: string) =>
     invoke<void>("set_compilation_youtube_thumbnail", { compilationId, videoId }),
+  getChapterShortsYoutubePublishState: (chapterId: string) =>
+    invoke<ChapterShortsPublishState>("get_chapter_shorts_youtube_publish_state", { chapterId }),
+  saveShortYoutubePublishDocument: (
+    chapterId: string,
+    clipId: string,
+    document: PublishDocument
+  ) =>
+    invoke<void>("save_short_youtube_publish_document", { chapterId, clipId, document }),
+  saveChapterShortsYoutubePublishDocuments: (
+    chapterId: string,
+    drafts: ShortPublishDraftInput[]
+  ) =>
+    invoke<void>("save_chapter_shorts_youtube_publish_documents", { chapterId, drafts }),
+  publishShortToYoutube: (chapterId: string, clipId: string, allowDuplicate: boolean) =>
+    invoke<YoutubeUploadResult>("publish_short_to_youtube", {
+      chapterId,
+      clipId,
+      allowDuplicate,
+    }),
+  publishChapterShortsToYoutube: (
+    chapterId: string,
+    clipIds: string[],
+    allowDuplicate: boolean
+  ) =>
+    invoke<BatchShortPublishResult>("publish_chapter_shorts_to_youtube", {
+      chapterId,
+      clipIds,
+      allowDuplicate,
+    }),
   cancelJob: (jobId: string) => invoke<boolean>("cancel_job", { jobId }),
   retryJob: (jobId: string) => invoke<boolean>("retry_job", { jobId }),
   subscribeJobs: async (onMessage: (evt: JobProgressEvent) => void) => {

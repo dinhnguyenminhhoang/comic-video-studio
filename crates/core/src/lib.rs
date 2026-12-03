@@ -15,6 +15,7 @@ pub mod project;
 pub mod render;
 pub mod secrets;
 pub mod settings;
+pub mod shorts;
 pub mod story;
 pub mod story_memory;
 pub mod thumbnails;

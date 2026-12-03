@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ExternalLink, Layers, Loader2, Save, Sparkles, Upload } from "lucide-react";
+import { ExternalLink, Layers, Loader2, Save, Scissors, Sparkles, Upload } from "lucide-react";
 import { confirmDialog } from "../lib/dialog";
 import { buttonClass, inputClass, secondaryButtonClass } from "../lib/projectSettings";
 import {
@@ -17,6 +17,7 @@ import {
 } from "../lib/tauriApi";
 import { useAppStore, type JobUpdate } from "../store/useAppStore";
 import { CoverageNotice } from "./CoverageNotice";
+import { ShortsPublishPanel } from "./ShortsPublishPanel";
 import { ThumbnailPanel } from "./ThumbnailPanel";
 
 const CATEGORIES = [
@@ -142,6 +143,18 @@ export function PublishView() {
             <Layers className="h-3.5 w-3.5" />
             Tập gộp ({seriesCompilations.length})
           </button>
+          <button
+            type="button"
+            onClick={() => setPublishMode("shorts")}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors ${
+              publishMode === "shorts"
+                ? "bg-indigo-600 text-white"
+                : "text-zinc-400 hover:text-zinc-100"
+            }`}
+          >
+            <Scissors className="h-3.5 w-3.5" />
+            Video Short
+          </button>
         </div>
 
         {publishMode === "compilation" && (
@@ -173,7 +186,15 @@ export function PublishView() {
         )}
       </div>
 
-      {publishMode === "compilation" ? (
+      {publishMode === "shorts" ? (
+        !chapterId ? (
+          <div className={`${panelClass} text-xs text-zinc-400`}>
+            Hãy chọn một chương ở <strong>Bước 1</strong> trước khi đăng Video Short lên YouTube.
+          </div>
+        ) : (
+          <ShortsPublishPanel key={`shorts:${chapterId}`} chapterId={chapterId} />
+        )
+      ) : publishMode === "compilation" ? (
         activeCompilation ? (
           <TargetPublish
             key={`compilation:${activeCompilation.id}`}

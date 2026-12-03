@@ -5,13 +5,15 @@ pub mod auth;
 pub mod upload;
 
 use crate::db::{SqlitePool, get_chapter_by_id, get_series_by_id};
-use crate::models::ChapterMetadataSuggestion;
+use crate::models::{ChapterMetadataSuggestion, ShortClipSpec};
 use crate::secrets::redact_secrets;
+use crate::shorts::{chapter_shorts_dir, load_chapter_shorts_plan};
 use crate::timeline::chapter_render_dir;
 use crate::workspace::{Workspace, write_atomic};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 const PUBLISH_FILE: &str = "publish.json";
@@ -103,6 +105,33 @@ pub struct PublishState {
     pub uploads: Vec<YoutubeUploadRecord>,
     /// An upload of this chapter is running right now.
     pub uploading: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShortPublishItem {
+    pub clip_id: String,
+    pub index: usize,
+    pub hook_title: String,
+    pub start_segment_idx: usize,
+    pub end_segment_idx: usize,
+    pub duration_ms: u64,
+    pub document: PublishDocument,
+    pub video: Option<PublishVideo>,
+    /// Newest first.
+    pub uploads: Vec<YoutubeUploadRecord>,
+    pub uploading: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChapterShortsPublishState {
+    pub chapter_id: String,
+    pub items: Vec<ShortPublishItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShortPublishDraftInput {
+    pub clip_id: String,
+    pub document: PublishDocument,
 }
 
 /// Length as YouTube counts it: separators count, and a tag with a space is quoted.
@@ -423,6 +452,233 @@ pub async fn get_compilation_publish_state(
             .map(|_| thumbnail_path.display().to_string()),
         uploads: rows.iter().map(map_upload_row).collect(),
         uploading: upload::is_uploading_compilation(compilation_id),
+    })
+}
+
+fn short_publish_file_name(clip_id: &str) -> String {
+    let safe: String = clip_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe = safe.trim_matches('_');
+    let stem = if safe.is_empty() { "short" } else { safe };
+    format!("publish_{stem}.json")
+}
+
+pub(crate) fn short_owner_key(chapter_id: &str, clip_id: &str) -> String {
+    format!("{chapter_id}:{clip_id}")
+}
+
+fn extract_hashtags(text: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    for word in text.split_whitespace() {
+        if let Some(raw) = word.strip_prefix('#') {
+            let clean: String = raw
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '_')
+                .to_string();
+            if !clean.is_empty() && !tags.iter().any(|t: &String| t.eq_ignore_ascii_case(&clean)) {
+                tags.push(clean);
+            }
+        }
+    }
+    tags
+}
+
+async fn default_short_document(
+    pool: &SqlitePool,
+    chapter_id: &str,
+    clip: &ShortClipSpec,
+    total_clips: usize,
+) -> Result<PublishDocument> {
+    let chapter = get_chapter_by_id(pool, chapter_id)
+        .await?
+        .context("Không tìm thấy chương.")?;
+    let series = get_series_by_id(pool, &chapter.series_id)
+        .await?
+        .context("Không tìm thấy bộ truyện.")?;
+
+    let hook = clip.hook_title.trim();
+    let base_title = if hook.is_empty() {
+        format!("{} - Chương {} Phần {}", series.name, chapter.number, clip.index)
+    } else if total_clips > 1 {
+        format!("{hook} | {} C{} P{}", series.name, chapter.number, clip.index)
+    } else {
+        format!("{hook} | {} C{}", series.name, chapter.number)
+    };
+    let raw_title = if base_title.to_lowercase().contains("#shorts") {
+        base_title
+    } else if base_title.chars().count() + 8 <= MAX_TITLE_CHARS {
+        format!("{base_title} #shorts")
+    } else if !hook.is_empty() && hook.chars().count() + 8 <= MAX_TITLE_CHARS {
+        format!("{hook} #shorts")
+    } else {
+        base_title
+    };
+
+    let footer = format!("{} — Chương {} (Phần {}/{})", series.name, chapter.number, clip.index, total_clips.max(1));
+    let raw_description = if clip.caption.trim().is_empty() {
+        footer
+    } else {
+        format!("{}\n\n{footer}", clip.caption.trim())
+    };
+
+    let mut raw_tags = extract_hashtags(&clip.caption);
+    for t in [
+        "shorts".to_string(),
+        "truyentranh".to_string(),
+        "reviewtruyen".to_string(),
+        series.name.clone(),
+    ] {
+        if !raw_tags.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+            raw_tags.push(t);
+        }
+    }
+
+    let fitted = fit_metadata(ChapterMetadataSuggestion {
+        title: raw_title,
+        description: raw_description,
+        tags: raw_tags,
+    });
+    Ok(PublishDocument {
+        title: fitted.title,
+        description: fitted.description,
+        tags: fitted.tags,
+        category_id: "24".into(),
+        privacy: Privacy::Private,
+        publish_at: None,
+        made_for_kids: None,
+        contains_synthetic_media: true,
+        notify_subscribers: false,
+        upload_thumbnail: false,
+    })
+}
+
+pub async fn load_short_publish_document(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+    clip_id: &str,
+) -> Result<PublishDocument> {
+    let shorts_dir = chapter_shorts_dir(pool, ws, chapter_id).await?;
+    let path = shorts_dir.join(short_publish_file_name(clip_id));
+    if let Some(doc) = read_publish_file(&path)? {
+        return Ok(doc);
+    }
+    let plan = load_chapter_shorts_plan(pool, ws, chapter_id)
+        .await?
+        .context("Chương chưa có phương án Video Short.")?;
+    let total = plan.clips.len();
+    let clip = plan
+        .clips
+        .iter()
+        .find(|c| c.id == clip_id)
+        .with_context(|| format!("Không tìm thấy Video Short: {clip_id}"))?;
+    default_short_document(pool, chapter_id, clip, total).await
+}
+
+pub async fn save_short_publish_document(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+    clip_id: &str,
+    document: &PublishDocument,
+) -> Result<()> {
+    validate_draft(document)?;
+    let shorts_dir = chapter_shorts_dir(pool, ws, chapter_id).await?;
+    std::fs::create_dir_all(&shorts_dir)?;
+    let path = shorts_dir.join(short_publish_file_name(clip_id));
+    write_atomic(&path, &serde_json::to_vec_pretty(document)?)
+}
+
+pub async fn save_chapter_shorts_publish_documents(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+    drafts: &[ShortPublishDraftInput],
+) -> Result<()> {
+    for d in drafts {
+        validate_draft(&d.document)?;
+    }
+    let shorts_dir = chapter_shorts_dir(pool, ws, chapter_id).await?;
+    std::fs::create_dir_all(&shorts_dir)?;
+    for d in drafts {
+        let path = shorts_dir.join(short_publish_file_name(&d.clip_id));
+        write_atomic(&path, &serde_json::to_vec_pretty(&d.document)?)?;
+    }
+    Ok(())
+}
+
+pub async fn get_chapter_shorts_publish_state(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+) -> Result<ChapterShortsPublishState> {
+    let Some(plan) = load_chapter_shorts_plan(pool, ws, chapter_id).await? else {
+        return Ok(ChapterShortsPublishState {
+            chapter_id: chapter_id.to_string(),
+            items: Vec::new(),
+        });
+    };
+    let rows = sqlx::query(
+        "SELECT clip_id, video_id, status, title, privacy, bytes_sent, total_bytes, thumbnail_set, updated_at FROM short_uploads WHERE chapter_id = ? ORDER BY rowid DESC",
+    )
+    .bind(chapter_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut uploads_by_clip: HashMap<String, Vec<YoutubeUploadRecord>> = HashMap::new();
+    for row in &rows {
+        let cid: String = row.get("clip_id");
+        uploads_by_clip
+            .entry(cid)
+            .or_default()
+            .push(map_upload_row(row));
+    }
+
+    let shorts_dir = chapter_shorts_dir(pool, ws, chapter_id).await?;
+    let total = plan.clips.len();
+    let mut items = Vec::with_capacity(total);
+    for clip in &plan.clips {
+        let draft_path = shorts_dir.join(short_publish_file_name(&clip.id));
+        let document = match read_publish_file(&draft_path)? {
+            Some(doc) => doc,
+            None => default_short_document(pool, chapter_id, clip, total).await?,
+        };
+        let video = clip
+            .output_abs_path
+            .as_deref()
+            .map(PathBuf::from)
+            .and_then(|p| {
+                non_empty_file(&p).map(|size_bytes| PublishVideo {
+                    abs_path: p.display().to_string(),
+                    size_bytes,
+                })
+            });
+        let duration_ms = clip.rendered_duration_ms.unwrap_or(clip.body_duration_ms);
+        let uploads = uploads_by_clip.remove(&clip.id).unwrap_or_default();
+        items.push(ShortPublishItem {
+            clip_id: clip.id.clone(),
+            index: clip.index,
+            hook_title: clip.hook_title.clone(),
+            start_segment_idx: clip.start_segment_idx,
+            end_segment_idx: clip.end_segment_idx,
+            duration_ms,
+            document,
+            video,
+            uploads,
+            uploading: upload::is_uploading_short(chapter_id, &clip.id),
+        });
+    }
+
+    Ok(ChapterShortsPublishState {
+        chapter_id: chapter_id.to_string(),
+        items,
     })
 }
 

@@ -11,6 +11,7 @@ import {
   Languages,
   LayoutGrid,
   Library,
+  Scissors,
   ScrollText,
   Settings,
   SlidersHorizontal,
@@ -26,6 +27,7 @@ import { ConfirmHost } from "./components/Modal";
 import { PanelsView } from "./components/PanelsView";
 import { ScriptView } from "./components/ScriptView";
 import { SettingsView } from "./components/SettingsView";
+import { ShortsView } from "./components/ShortsView";
 import { TimelineView } from "./components/TimelineView";
 import { TranslateView } from "./components/TranslateView";
 import { ProjectSettingsView } from "./components/ProjectSettingsView";
@@ -59,6 +61,7 @@ const STEPS: NavItem[] = [
   { id: "translate", label: "Hiểu ảnh & Dịch", step: "5–6", icon: Languages, help: "Cho AI đọc ảnh và dịch, sau đó sửa câu hoặc người nói nếu sai." },
   { id: "script", label: "Kịch bản & Giọng", step: "7–8", icon: ScrollText, help: "Tạo kịch bản, kiểm tra từng đoạn rồi tạo giọng đọc." },
   { id: "timeline", label: "Xuất video", step: "9", icon: Film, help: "Đồng bộ timeline, xem trước 540p rồi xuất bản 1080p." },
+  { id: "shorts", label: "Video Short", step: "9b", icon: Scissors, help: "Cắt video chính thành từng phân đoạn Short dọc 9:16 hoặc ngang 16:9 với mở đầu, kết thúc và hook riêng." },
   { id: "publish", label: "Đăng YouTube", step: "10", icon: Upload, help: "Kiểm tra tiêu đề, mô tả, chế độ hiển thị rồi đăng video 1080p lên kênh." },
 ];
 
@@ -161,6 +164,7 @@ export default function App() {
     if (activeTab === "translate") return <TranslateView />;
     if (activeTab === "script") return <ScriptView />;
     if (activeTab === "timeline") return <TimelineView />;
+    if (activeTab === "shorts") return <ShortsView />;
     if (activeTab === "publish") return <PublishView />;
     if (activeTab === "settings") return <SettingsView />;
     if (activeTab === "jobs") return <JobsView />;

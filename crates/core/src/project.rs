@@ -59,6 +59,33 @@ pub fn validate_video_card(label: &str, card: &VideoCard) -> Result<()> {
     Ok(())
 }
 
+pub fn validate_shorts_settings(settings: &ShortsSettings) -> Result<()> {
+    ensure!(
+        (10..=120).contains(&settings.min_duration_sec),
+        "Video Short: thời lượng tối thiểu phải từ 10 đến 120 giây."
+    );
+    ensure!(
+        (15..=180).contains(&settings.max_duration_sec),
+        "Video Short: thời lượng tối đa phải từ 15 đến 180 giây."
+    );
+    ensure!(
+        settings.min_duration_sec <= settings.max_duration_sec,
+        "Video Short: thời lượng tối thiểu không được lớn hơn tối đa."
+    );
+    ensure!(
+        (settings.min_duration_sec..=settings.max_duration_sec)
+            .contains(&settings.target_duration_sec),
+        "Video Short: thời lượng mục tiêu phải nằm trong khoảng tối thiểu – tối đa."
+    );
+    ensure!(
+        (1..=10).contains(&settings.max_highlights),
+        "Video Short: số đoạn highlight tối đa phải từ 1 đến 10."
+    );
+    validate_video_card("Mở đầu Video Short", &settings.intro)?;
+    validate_video_card("Kết thúc Video Short", &settings.outro)?;
+    Ok(())
+}
+
 pub async fn save_project(
     pool: &SqlitePool,
     series_id: &str,
@@ -81,6 +108,7 @@ pub async fn save_project(
     validate_automation(&settings.automation)?;
     validate_video_card("Mở đầu video", &settings.intro)?;
     validate_video_card("Kết thúc video", &settings.outro)?;
+    validate_shorts_settings(&settings.shorts)?;
     crate::language::validate(&settings.language)?;
     let previous = db::get_series_by_id(pool, series_id)
         .await?

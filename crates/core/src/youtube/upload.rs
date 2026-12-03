@@ -5,7 +5,8 @@ use super::auth::{
 };
 use super::{
     PublishDocument, THUMBNAIL_FILE, VIDEO_FILE, api_error_message,
-    load_compilation_publish_document, load_publish_document, validate_for_upload,
+    load_compilation_publish_document, load_publish_document, load_short_publish_document,
+    short_owner_key, validate_for_upload,
 };
 use crate::db::SqlitePool;
 use crate::job::{JobEngine, JobError, ResourceKind, is_transient_error};
@@ -45,10 +46,31 @@ pub struct YoutubeUploadResult {
     pub resumed: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchShortPublishItemResult {
+    pub clip_id: String,
+    pub index: usize,
+    pub title: String,
+    pub ok: bool,
+    pub result: Option<YoutubeUploadResult>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchShortPublishResult {
+    pub succeeded: usize,
+    pub failed: usize,
+    pub items: Vec<BatchShortPublishItemResult>,
+}
+
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
 fn compilation_active_key(compilation_id: &str) -> String {
     format!("compilation:{compilation_id}")
+}
+
+fn short_active_key(chapter_id: &str, clip_id: &str) -> String {
+    format!("short:{chapter_id}:{clip_id}")
 }
 
 pub fn is_uploading(chapter_id: &str) -> bool {
@@ -60,6 +82,13 @@ pub fn is_uploading_compilation(compilation_id: &str) -> bool {
         .lock()
         .unwrap()
         .contains(&compilation_active_key(compilation_id))
+}
+
+pub fn is_uploading_short(chapter_id: &str, clip_id: &str) -> bool {
+    ACTIVE
+        .lock()
+        .unwrap()
+        .contains(&short_active_key(chapter_id, clip_id))
 }
 
 /// One upload per target at a time, released even when the future is dropped.
@@ -320,6 +349,11 @@ enum UploadTarget<'a> {
         compilation_id: &'a str,
         job_chapter_id: &'a str,
     },
+    Short {
+        short_key: &'a str,
+        chapter_id: &'a str,
+        clip_id: &'a str,
+    },
 }
 
 impl<'a> UploadTarget<'a> {
@@ -327,6 +361,7 @@ impl<'a> UploadTarget<'a> {
         match self {
             Self::Chapter { .. } => "uploads",
             Self::Compilation { .. } => "compilation_uploads",
+            Self::Short { .. } => "short_uploads",
         }
     }
 
@@ -334,6 +369,7 @@ impl<'a> UploadTarget<'a> {
         match self {
             Self::Chapter { .. } => "chapter_id",
             Self::Compilation { .. } => "compilation_id",
+            Self::Short { .. } => "short_key",
         }
     }
 
@@ -341,6 +377,7 @@ impl<'a> UploadTarget<'a> {
         match self {
             Self::Chapter { chapter_id } => chapter_id,
             Self::Compilation { compilation_id, .. } => compilation_id,
+            Self::Short { short_key, .. } => short_key,
         }
     }
 
@@ -348,6 +385,7 @@ impl<'a> UploadTarget<'a> {
         match self {
             Self::Chapter { chapter_id } => chapter_id,
             Self::Compilation { job_chapter_id, .. } => job_chapter_id,
+            Self::Short { chapter_id, .. } => chapter_id,
         }
     }
 }
@@ -667,22 +705,47 @@ impl Upload<'_> {
 
         let session_uri = api.start_session(&request, notify, size).await?;
         let upload_id = uuid::Uuid::new_v4().to_string();
-        let insert_sql = format!(
-            "INSERT INTO {} (id, {}, session_uri, status, file_fingerprint, request_hash, total_bytes, channel_id, title, updated_at) VALUES (?, ?, ?, 'uploading', ?, ?, ?, ?, ?, datetime('now'))",
-            self.target.table(),
-            self.target.owner_column()
-        );
-        sqlx::query(&insert_sql)
-            .bind(&upload_id)
-            .bind(self.target.owner_id())
-            .bind(&session_uri)
-            .bind(&fingerprint)
-            .bind(&request_hash)
-            .bind(size as i64)
-            .bind(self.channel_id)
-            .bind(&self.document.title)
-            .execute(self.pool)
-            .await?;
+        match self.target {
+            UploadTarget::Short {
+                short_key,
+                chapter_id,
+                clip_id,
+            } => {
+                sqlx::query(
+                    "INSERT INTO short_uploads (id, short_key, chapter_id, clip_id, session_uri, status, file_fingerprint, request_hash, total_bytes, channel_id, title, updated_at) VALUES (?, ?, ?, ?, ?, 'uploading', ?, ?, ?, ?, ?, datetime('now'))",
+                )
+                .bind(&upload_id)
+                .bind(short_key)
+                .bind(chapter_id)
+                .bind(clip_id)
+                .bind(&session_uri)
+                .bind(&fingerprint)
+                .bind(&request_hash)
+                .bind(size as i64)
+                .bind(self.channel_id)
+                .bind(&self.document.title)
+                .execute(self.pool)
+                .await?;
+            }
+            _ => {
+                let insert_sql = format!(
+                    "INSERT INTO {} (id, {}, session_uri, status, file_fingerprint, request_hash, total_bytes, channel_id, title, updated_at) VALUES (?, ?, ?, 'uploading', ?, ?, ?, ?, ?, datetime('now'))",
+                    self.target.table(),
+                    self.target.owner_column()
+                );
+                sqlx::query(&insert_sql)
+                    .bind(&upload_id)
+                    .bind(self.target.owner_id())
+                    .bind(&session_uri)
+                    .bind(&fingerprint)
+                    .bind(&request_hash)
+                    .bind(size as i64)
+                    .bind(self.channel_id)
+                    .bind(&self.document.title)
+                    .execute(self.pool)
+                    .await?;
+            }
+        }
         match self
             .transfer(api, &upload_id, &session_uri, &mut file, size, 0)
             .await?
@@ -737,8 +800,12 @@ impl Upload<'_> {
                 Err(error) => warnings.push(format!("Chưa đặt được thumbnail: {error:#}")),
             }
         }
+        let watch_url = match self.target {
+            UploadTarget::Short { .. } => format!("https://www.youtube.com/shorts/{}", video.id),
+            _ => format!("https://www.youtube.com/watch?v={}", video.id),
+        };
         Ok(YoutubeUploadResult {
-            watch_url: format!("https://www.youtube.com/watch?v={}", video.id),
+            watch_url,
             studio_url: format!("https://studio.youtube.com/video/{}/edit", video.id),
             privacy: video.status.privacy_status,
             video_id: video.id,
@@ -1042,6 +1109,248 @@ pub async fn publish_compilation(
         ws,
         engine,
         compilation_id,
+        allow_duplicate,
+        &ApiConfig::default(),
+        &credentials,
+        &channel.id,
+    )
+    .await;
+    drop_rejected_token(pool, &credentials, result).await
+}
+
+/// Publishes a single rendered Short clip with an explicit account and API location.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_short_with(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    clip_id: &str,
+    allow_duplicate: bool,
+    config: &ApiConfig,
+    credentials: &Credentials,
+    channel_id: &str,
+) -> Result<YoutubeUploadResult> {
+    let _active = ActiveUpload::claim(
+        &short_active_key(chapter_id, clip_id),
+        "Video Short này đang được tải lên YouTube.",
+    )?;
+    let plan = crate::shorts::load_chapter_shorts_plan(pool, ws, chapter_id)
+        .await?
+        .context("Chương chưa có phương án Video Short.")?;
+    let clip = plan
+        .clips
+        .iter()
+        .find(|c| c.id == clip_id)
+        .with_context(|| format!("Không tìm thấy Video Short: {clip_id}"))?;
+    let video_path = clip
+        .output_abs_path
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .context("Chưa có file MP4 của Video Short này. Hãy xuất ở Bước 9b · Video Short trước.")?;
+
+    let render_item_key = format!("short_{:02}", clip.index);
+    let rendering: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE chapter_id = ? AND step = ? AND item_key = ? AND status = 'running'",
+    )
+    .bind(chapter_id)
+    .bind(PipelineStep::TimelineRender.as_str())
+    .bind(&render_item_key)
+    .fetch_one(pool)
+    .await?;
+    ensure!(
+        rendering == 0,
+        "Video Short Phần {} đang được render. Chờ render xong rồi đăng.",
+        clip.index
+    );
+
+    let document = load_short_publish_document(pool, ws, chapter_id, clip_id).await?;
+    validate_for_upload(pool, &document).await?;
+    let thumbnail_path = if document.upload_thumbnail {
+        chapter_render_dir(pool, ws, chapter_id)
+            .await?
+            .join(THUMBNAIL_FILE)
+    } else {
+        PathBuf::new()
+    };
+    let short_key = short_owner_key(chapter_id, clip_id);
+    let item_key = format!("short_upload:{clip_id}");
+
+    execute_upload(
+        pool,
+        engine,
+        UploadTarget::Short {
+            short_key: &short_key,
+            chapter_id,
+            clip_id,
+        },
+        &item_key,
+        video_path,
+        thumbnail_path,
+        document,
+        allow_duplicate,
+        config,
+        credentials,
+        channel_id,
+    )
+    .await
+}
+
+/// Publishes a single rendered Short clip to the connected YouTube channel.
+pub async fn publish_short(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    clip_id: &str,
+    allow_duplicate: bool,
+) -> Result<YoutubeUploadResult> {
+    let (credentials, channel) = saved_connection(pool).await?;
+    let result = publish_short_with(
+        pool,
+        ws,
+        engine,
+        chapter_id,
+        clip_id,
+        allow_duplicate,
+        &ApiConfig::default(),
+        &credentials,
+        &channel.id,
+    )
+    .await;
+    drop_rejected_token(pool, &credentials, result).await
+}
+
+fn is_batch_abort_error(msg: &str) -> bool {
+    msg.contains(SESSION_EXPIRED_MESSAGE)
+        || msg.contains("đạt giới hạn số video")
+        || msg.contains("hết hạn mức YouTube API")
+}
+
+/// Publishes multiple selected Short clips sequentially with an explicit account and API location.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_shorts_batch_with(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    clip_ids: &[String],
+    allow_duplicate: bool,
+    config: &ApiConfig,
+    credentials: &Credentials,
+    channel_id: &str,
+) -> Result<BatchShortPublishResult> {
+    let mut ordered_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for id in clip_ids {
+        if seen.insert(id.clone()) {
+            ordered_ids.push(id.clone());
+        }
+    }
+    ensure!(
+        !ordered_ids.is_empty(),
+        "Hãy chọn ít nhất 1 Video Short để đăng hàng loạt."
+    );
+
+    let plan = crate::shorts::load_chapter_shorts_plan(pool, ws, chapter_id).await?;
+    let mut items = Vec::with_capacity(ordered_ids.len());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut aborted_reason: Option<String> = None;
+
+    for (pos, clip_id) in ordered_ids.iter().enumerate() {
+        let clip_info = plan
+            .as_ref()
+            .and_then(|p| p.clips.iter().find(|c| &c.id == clip_id));
+        let index = clip_info.map(|c| c.index).unwrap_or(pos + 1);
+        let fallback_title = clip_info
+            .map(|c| c.hook_title.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("Phần {index}"));
+        let title = load_short_publish_document(pool, ws, chapter_id, clip_id)
+            .await
+            .map(|d| d.title)
+            .unwrap_or(fallback_title);
+
+        if let Some(ref reason) = aborted_reason {
+            failed += 1;
+            items.push(BatchShortPublishItemResult {
+                clip_id: clip_id.clone(),
+                index,
+                title,
+                ok: false,
+                result: None,
+                error: Some(reason.clone()),
+            });
+            continue;
+        }
+
+        match publish_short_with(
+            pool,
+            ws,
+            engine,
+            chapter_id,
+            clip_id,
+            allow_duplicate,
+            config,
+            credentials,
+            channel_id,
+        )
+        .await
+        {
+            Ok(res) => {
+                succeeded += 1;
+                items.push(BatchShortPublishItemResult {
+                    clip_id: clip_id.clone(),
+                    index,
+                    title,
+                    ok: true,
+                    result: Some(res),
+                    error: None,
+                });
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if is_batch_abort_error(&msg) {
+                    aborted_reason = Some(msg.clone());
+                }
+                failed += 1;
+                items.push(BatchShortPublishItemResult {
+                    clip_id: clip_id.clone(),
+                    index,
+                    title,
+                    ok: false,
+                    result: None,
+                    error: Some(msg),
+                });
+            }
+        }
+    }
+
+    Ok(BatchShortPublishResult {
+        succeeded,
+        failed,
+        items,
+    })
+}
+
+/// Publishes multiple selected Short clips sequentially to the connected YouTube channel.
+pub async fn publish_shorts_batch(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    clip_ids: &[String],
+    allow_duplicate: bool,
+) -> Result<BatchShortPublishResult> {
+    let (credentials, channel) = saved_connection(pool).await?;
+    let result = publish_shorts_batch_with(
+        pool,
+        ws,
+        engine,
+        chapter_id,
+        clip_ids,
         allow_duplicate,
         &ApiConfig::default(),
         &credentials,

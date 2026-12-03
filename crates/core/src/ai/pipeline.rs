@@ -23,7 +23,8 @@ use crate::language::{WritingTask, system_prompt};
 use crate::models::{
     AudioMode, BudgetConfig, ChapterMetadataSuggestion, FilterPanelsResult, FilteredPanelReason,
     JobStatus, NewScriptSegment, PanelBbox, PanelRecord, PipelineStep, ScenePanelSummary,
-    ScriptSegmentRecord, TaskProfile, TextRegionRecord,
+    ScriptSegmentRecord, ShortCutMode, ShortsSettings, TaskProfile, TextRegionRecord,
+    TimelineDocument,
 };
 use crate::settings::load_settings;
 use crate::workspace::{Workspace, sha256_hex, write_atomic};
@@ -2884,6 +2885,179 @@ pub async fn filter_non_story_panels_chapter(
         removed_count: removed.len(),
         removed,
     })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiShortClipProposal {
+    pub start_segment_idx: usize,
+    pub end_segment_idx: usize,
+    pub hook_title: String,
+    pub caption: String,
+    pub cut_reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AiShortsPlanResponse {
+    clips: Vec<AiShortClipProposal>,
+}
+
+/// Plans engaging Short video cuts over `timeline.segments` using the configured LLM profile.
+pub async fn plan_chapter_shorts_ai(
+    pool: &SqlitePool,
+    engine: &JobEngine,
+    chapter_id: &str,
+    timeline: &TimelineDocument,
+    shorts: &ShortsSettings,
+) -> Result<Vec<AiShortClipProposal>> {
+    if timeline.segments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let chapter = get_chapter_by_id(pool, chapter_id)
+        .await?
+        .ok_or_else(|| anyhow!("Chapter not found: {chapter_id}"))?;
+    let series = get_series_by_id(pool, &chapter.series_id)
+        .await?
+        .ok_or_else(|| anyhow!("Series not found: {}", chapter.series_id))?;
+
+    let app_settings = load_settings(pool).await?;
+    engine
+        .check_api_budget(chapter_id, &app_settings.budgets)
+        .await?;
+    let profile = require_profile(&app_settings.task_profiles, "script")
+        .or_else(|_| require_profile(&app_settings.task_profiles, "metadata"))?;
+    let provider = HttpLlmProvider::from_profile(&app_settings, &profile)?;
+
+    let mut transcript = String::new();
+    let per_seg_limit = if timeline.segments.len() > 140 { 110 } else { 220 };
+    for (i, seg) in timeline.segments.iter().enumerate() {
+        let secs = (seg.duration_ms + seg.pause_ms) as f64 / 1000.0;
+        let snippet: String = seg.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let short_txt: String = if snippet.chars().count() > per_seg_limit {
+            format!("{}…", snippet.chars().take(per_seg_limit).collect::<String>())
+        } else {
+            snippet
+        };
+        let line = format!("[{i}] ({secs:.1}s) {short_txt}\n");
+        if transcript.chars().count() + line.chars().count() > 23_500 {
+            transcript.push_str(&format!("[{i}] ({secs:.1}s) ...\n"));
+        } else {
+            transcript.push_str(&line);
+        }
+    }
+
+    let mode_str = match shorts.mode {
+        ShortCutMode::Sequential => "sequential",
+        ShortCutMode::Highlights => "highlights",
+    };
+    let last_idx = timeline.segments.len().saturating_sub(1);
+    let user_text = format!(
+        "Series: {}\nChapter: {}\nTotal segments: {} (indices 0..={})\nCut mode: {}\nTarget duration: {}s (min: {}s, max: {}s)\nMax highlights: {}\n\nSegments:\n{}",
+        series.name,
+        chapter.number,
+        timeline.segments.len(),
+        last_idx,
+        mode_str,
+        shorts.target_duration_sec,
+        shorts.min_duration_sec,
+        shorts.max_duration_sec,
+        shorts.max_highlights,
+        transcript
+    );
+
+    let prompt = load_prompt("shorts_plan");
+    let input_hash = sha256_hex(user_text.as_bytes());
+    let job_id = engine
+        .enqueue_job(
+            chapter_id,
+            PipelineStep::TimelineRender,
+            "shorts_plan_ai",
+            &input_hash,
+        )
+        .await?;
+
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "clips": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "start_segment_idx": { "type": "integer" },
+                        "end_segment_idx": { "type": "integer" },
+                        "hook_title": { "type": "string" },
+                        "caption": { "type": "string" },
+                        "cut_reason": { "type": "string" }
+                    },
+                    "required": ["start_segment_idx", "end_segment_idx", "hook_title", "caption", "cut_reason"]
+                }
+            }
+        },
+        "required": ["clips"]
+    });
+
+    let req = UnifiedRequest {
+        model: profile.model.clone(),
+        system: prompt.text.clone(),
+        messages: vec![ChatMessage {
+            role: "user".into(),
+            parts: vec![ContentPart {
+                text: Some(user_text),
+                image_path: None,
+            }],
+        }],
+        json_schema: Some(schema),
+        temperature: Some(profile.temperature.max(0.3)),
+        max_tokens: Some(4096),
+    };
+
+    let pool_clone = pool.clone();
+    let model_name = profile.model.clone();
+    let prompt_ver = prompt.version.clone();
+    let jid = job_id.clone();
+
+    let out_str = engine
+        .execute_job(
+            &job_id,
+            chapter_id,
+            PipelineStep::TimelineRender,
+            "shorts_plan_ai",
+            ResourceKind::Api,
+            move |_token| {
+                let provider = provider.clone();
+                let req = req.clone();
+                let pool = pool_clone.clone();
+                let model_name = model_name.clone();
+                let prompt_ver = prompt_ver.clone();
+                let jid = jid.clone();
+                async move {
+                    let t0 = Instant::now();
+                    let (parsed, resp) =
+                        generate_validated_json::<AiShortsPlanResponse>(&provider, req)
+                            .await
+                            .map_err(classify_llm_error)?;
+                    let cost = estimate_cost_usd(profile.provider, &model_name, &resp.usage);
+                    let _ = record_api_call(
+                        &pool,
+                        Some(&jid),
+                        profile.provider,
+                        &model_name,
+                        &prompt_ver,
+                        resp.usage.input_tokens,
+                        resp.usage.output_tokens,
+                        cost,
+                        t0.elapsed().as_millis() as u64,
+                    )
+                    .await;
+                    serde_json::to_string(&parsed).map_err(|e| JobError::Permanent(e.to_string()))
+                }
+            },
+        )
+        .await
+        .map_err(|e| anyhow!("AI lập kế hoạch Video Short thất bại: {e}"))?;
+
+    let parsed: AiShortsPlanResponse = serde_json::from_str(&out_str)?;
+    Ok(parsed.clips)
 }
 
 #[cfg(test)]

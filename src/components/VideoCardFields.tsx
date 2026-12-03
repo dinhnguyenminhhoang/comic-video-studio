@@ -10,6 +10,7 @@ interface VideoCardFieldsProps {
   value: VideoCard;
   onChange: (next: VideoCard) => void;
   compact?: boolean;
+  extraPlaceholders?: string[];
 }
 
 export function VideoCardFields({
@@ -19,6 +20,7 @@ export function VideoCardFields({
   value,
   onChange,
   compact = false,
+  extraPlaceholders = [],
 }: VideoCardFieldsProps) {
   const [imgError, setImgError] = useState(false);
 
@@ -58,8 +60,14 @@ export function VideoCardFields({
         <div className="space-y-2.5 border-t border-zinc-800/80 pt-2.5">
           <label className="block space-y-1">
             <span className="text-[11px] text-zinc-400">
-              Lời thoại đọc (hỗ trợ <code className="text-indigo-300">{"{series}"}</code> và{" "}
-              <code className="text-indigo-300">{"{chapter}"}</code>; để trống nếu chỉ hiện ảnh)
+              Lời thoại đọc (hỗ trợ <code className="text-indigo-300">{"{series}"}</code>,{" "}
+              <code className="text-indigo-300">{"{chapter}"}</code>
+              {extraPlaceholders.map((p) => (
+                <span key={p}>
+                  , <code className="text-indigo-300">{p}</code>
+                </span>
+              ))}
+              ; để trống nếu chỉ hiện ảnh)
             </span>
             <textarea
               rows={compact ? 2 : 3}
