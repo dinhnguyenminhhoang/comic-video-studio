@@ -114,6 +114,7 @@ export interface AutoRun {
   status: JobStatus;
   step: string;
   detail: string;
+  fresh_rebuild?: boolean;
   error: string | null;
   warnings: string[];
   video_path: string | null;
@@ -835,11 +836,19 @@ export const tauriApi = {
     invoke<ChapterCostSummary>("get_chapter_cost", { chapterId }),
   generateChapterMetadata: (chapterId: string) =>
     invoke<ChapterMetadataSuggestion>("generate_chapter_metadata", { chapterId }),
+  generateCompilationMetadata: (compilationId: string) =>
+    invoke<ChapterMetadataSuggestion>("generate_compilation_metadata", { compilationId }),
   getChapterThumbnails: (chapterId: string) => invoke<ThumbnailEditor>("get_chapter_thumbnails", { chapterId }),
   generateChapterThumbnails: (chapterId: string, title: string, badge: string, sourceIds: string[]) =>
     invoke<ThumbnailSet>("generate_chapter_thumbnails", { chapterId, title, badge, sourceIds }),
   selectChapterThumbnail: (chapterId: string, variantId: string) =>
     invoke<ThumbnailSet>("select_chapter_thumbnail", { chapterId, variantId }),
+  getCompilationThumbnails: (compilationId: string) =>
+    invoke<ThumbnailEditor>("get_compilation_thumbnails", { compilationId }),
+  generateCompilationThumbnails: (compilationId: string, title: string, badge: string, sourceIds: string[]) =>
+    invoke<ThumbnailSet>("generate_compilation_thumbnails", { compilationId, title, badge, sourceIds }),
+  selectCompilationThumbnail: (compilationId: string, variantId: string) =>
+    invoke<ThumbnailSet>("select_compilation_thumbnail", { compilationId, variantId }),
   getFfmpegCapabilities: () =>
     invoke<FfmpegCapabilities>("get_ffmpeg_capabilities"),
   resolveWorkspaceFile: (relPath: string) =>
@@ -888,8 +897,8 @@ export const tauriApi = {
     invoke<SeriesTrigger>("save_series_trigger", { config, grouping }),
   checkSeriesTrigger: (seriesId: string) =>
     invoke<TriggerCheckResult>("check_series_trigger", { seriesId }),
-  startAutoRun: (chapterId: string, confirmOverwrite: boolean) =>
-    invoke<AutoRun>("start_auto_run", { chapterId, confirmOverwrite }),
+  startAutoRun: (chapterId: string, confirmOverwrite: boolean, freshRebuild = false) =>
+    invoke<AutoRun>("start_auto_run", { chapterId, confirmOverwrite, freshRebuild }),
   listAutoRuns: () => invoke<AutoRun[]>("list_auto_runs"),
   cancelAutoRun: (runId: string) => invoke<boolean>("cancel_auto_run", { runId }),
   getSeriesOverview: (seriesId: string) =>
@@ -929,6 +938,14 @@ export const tauriApi = {
     invoke<YoutubeUploadResult>("publish_chapter_to_youtube", { chapterId, allowDuplicate }),
   setYoutubeThumbnail: (chapterId: string, videoId: string) =>
     invoke<void>("set_youtube_thumbnail", { chapterId, videoId }),
+  getCompilationYoutubePublishState: (compilationId: string) =>
+    invoke<PublishState>("get_compilation_youtube_publish_state", { compilationId }),
+  saveCompilationYoutubePublishDocument: (compilationId: string, document: PublishDocument) =>
+    invoke<void>("save_compilation_youtube_publish_document", { compilationId, document }),
+  publishCompilationToYoutube: (compilationId: string, allowDuplicate: boolean) =>
+    invoke<YoutubeUploadResult>("publish_compilation_to_youtube", { compilationId, allowDuplicate }),
+  setCompilationYoutubeThumbnail: (compilationId: string, videoId: string) =>
+    invoke<void>("set_compilation_youtube_thumbnail", { compilationId, videoId }),
   cancelJob: (jobId: string) => invoke<boolean>("cancel_job", { jobId }),
   retryJob: (jobId: string) => invoke<boolean>("retry_job", { jobId }),
   subscribeJobs: async (onMessage: (evt: JobProgressEvent) => void) => {

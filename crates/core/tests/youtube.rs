@@ -9,10 +9,12 @@ use pipeline_core::youtube::auth::{
     pkce_challenge, refresh_access_token,
 };
 use pipeline_core::youtube::upload::{
-    YoutubeUploadResult, is_uploading, publish_chapter_with, set_video_thumbnail_with,
+    YoutubeUploadResult, is_uploading, is_uploading_compilation, publish_chapter_with,
+    publish_compilation_with, set_compilation_thumbnail_with, set_video_thumbnail_with,
 };
 use pipeline_core::youtube::{
-    Privacy, PublishDocument, fit_metadata, get_publish_state, load_publish_document,
+    Privacy, PublishDocument, fit_metadata, get_compilation_publish_state, get_publish_state,
+    load_compilation_publish_document, load_publish_document, save_compilation_publish_document,
     save_publish_document, tags_length,
 };
 use serde_json::{Value, json};
@@ -927,4 +929,169 @@ async fn rerendered_file_with_different_content_but_same_size_uploads_normally()
     let chunks = seen.iter().filter(|r| r.path() == "/session/rerender").flat_map(|r| r.body.clone()).collect::<Vec<_>>();
     assert_eq!(chunks, b"0123456789");
     assert_completed(&f, "rerender-video", "private").await;
+}
+
+#[tokio::test]
+async fn compilation_publish_default_document_save_upload_and_thumbnail() {
+    let f = Fixture::new().await;
+    let ch10 = upsert_chapter(&f.pool, &f.series, "10", "").await.unwrap();
+    let ch12 = upsert_chapter(&f.pool, &f.series, "12", "").await.unwrap();
+    sqlx::query("UPDATE chapters SET summary = ? WHERE id = ?")
+        .bind("Trận chiến mở màn.")
+        .bind(&ch10.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE chapters SET summary = ? WHERE id = ?")
+        .bind("Lật ngược thế cờ.")
+        .bind(&ch12.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    let comp_id = uuid::Uuid::new_v4().to_string();
+    let chapter_ids_json = serde_json::to_string(&vec![&ch10.id, &ch12.id]).unwrap();
+    sqlx::query(
+        "INSERT INTO compilations (id, series_id, source, chapter_ids_json, from_number, to_number, status) VALUES (?, ?, 'quick', ?, '10', '12', 'succeeded')",
+    )
+    .bind(&comp_id)
+    .bind(&f.series)
+    .bind(&chapter_ids_json)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let item = pipeline_core::compilation::get_compilation(&f.pool, &comp_id)
+        .await
+        .unwrap();
+    let comp_video = pipeline_core::compilation::compilation_video_path(&f.pool, &f.ws, &item)
+        .await
+        .unwrap();
+    std::fs::create_dir_all(comp_video.parent().unwrap()).unwrap();
+    std::fs::write(&comp_video, VIDEO).unwrap();
+    sqlx::query("UPDATE compilations SET video_path = ? WHERE id = ?")
+        .bind(comp_video.display().to_string())
+        .bind(&comp_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let comp_thumb = comp_video.parent().unwrap().join("thumbnail.jpg");
+    std::fs::write(&comp_thumb, JPEG).unwrap();
+
+    let defaults = bounded(load_compilation_publish_document(&f.pool, &f.ws, &comp_id))
+        .await
+        .unwrap();
+    assert_eq!(defaults.title, "Truyện thử nghiệm - Chương 10–12");
+    assert!(defaults.description.contains("Chương 10: Trận chiến mở màn."));
+    assert!(defaults.description.contains("Chương 12: Lật ngược thế cờ."));
+
+    let initial_state = bounded(get_compilation_publish_state(&f.pool, &f.ws, &comp_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        initial_state.video.as_ref().unwrap().abs_path,
+        comp_video.display().to_string()
+    );
+    assert_eq!(
+        initial_state.thumbnail_abs_path.as_deref(),
+        comp_thumb.to_str()
+    );
+
+    let doc = PublishDocument {
+        title: "Tập gộp Chương 10–12".into(),
+        description: "Mô tả tập gộp".into(),
+        tags: vec!["gộp".into()],
+        made_for_kids: Some(false),
+        upload_thumbnail: true,
+        ..PublishDocument::default()
+    };
+    bounded(save_compilation_publish_document(&f.pool, &f.ws, &comp_id, &doc))
+        .await
+        .unwrap();
+
+    let mut steps = successful_upload("comp1", "comp-video-1", "private");
+    steps.push(Step::new("POST", "/upload/thumbnails/set", 200, json!({})));
+    let mock = Mock::new(steps).await;
+    let res = bounded(publish_compilation_with(
+        &f.pool,
+        &f.ws,
+        &f.engine,
+        &comp_id,
+        false,
+        &mock.config(),
+        &credentials(),
+        CHANNEL,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(res.video_id, "comp-video-1");
+    assert!(res.thumbnail_set);
+    assert!(!is_uploading_compilation(&comp_id));
+    mock.assert_done();
+
+    let chapter_uploads: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM uploads")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(chapter_uploads, 0);
+
+    let dup_err = bounded(publish_compilation_with(
+        &f.pool,
+        &f.ws,
+        &f.engine,
+        &comp_id,
+        false,
+        &mock.config(),
+        &credentials(),
+        CHANNEL,
+    ))
+    .await
+    .unwrap_err();
+    assert!(dup_err.to_string().contains("đã được đăng"));
+
+    mock.push(vec![
+        Step::token(),
+        Step::new("POST", "/upload/thumbnails/set", 200, json!({})),
+    ]);
+    bounded(set_compilation_thumbnail_with(
+        &f.pool,
+        &f.ws,
+        &comp_id,
+        "comp-video-1",
+        &mock.config(),
+        &credentials(),
+    ))
+    .await
+    .unwrap();
+    mock.assert_done();
+
+    let bad_thumb = bounded(set_compilation_thumbnail_with(
+        &f.pool,
+        &f.ws,
+        &comp_id,
+        "non-existent-video",
+        &mock.config(),
+        &credentials(),
+    ))
+    .await
+    .unwrap_err();
+    assert!(bad_thumb.to_string().contains("lịch sử đăng của tập gộp"));
+
+    sqlx::query("UPDATE compilations SET status = 'merging' WHERE id = ?")
+        .bind(&comp_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let merging_err = bounded(publish_compilation_with(
+        &f.pool,
+        &f.ws,
+        &f.engine,
+        &comp_id,
+        true,
+        &mock.config(),
+        &credentials(),
+        CHANNEL,
+    ))
+    .await
+    .unwrap_err();
+    assert!(merging_err.to_string().contains("đang ghép video"));
 }

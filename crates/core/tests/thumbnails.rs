@@ -3,8 +3,8 @@ use pipeline_core::db::{SqlitePool, connect_and_migrate, create_series, upsert_c
 use pipeline_core::job::{JobEngine, ResourceLimits};
 use pipeline_core::models::ReadingDirection;
 use pipeline_core::thumbnails::{
-    ensure_chapter_thumbnails, generate_chapter_thumbnails, get_chapter_thumbnails,
-    select_chapter_thumbnail,
+    ensure_chapter_thumbnails, generate_chapter_thumbnails, generate_compilation_thumbnails,
+    get_chapter_thumbnails, get_compilation_thumbnails, select_chapter_thumbnail,
 };
 use std::time::Duration;
 
@@ -210,5 +210,125 @@ async fn real_worker_exports_valid_variants_and_preserves_the_selected_thumbnail
             .iter()
             .all(|variant| std::path::Path::new(&variant.abs_path).is_file())
     );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn compilation_thumbnails_aggregate_kept_sources_across_chapters_with_range_badge() {
+    let fixture = Fixture::new().await;
+    let series_id: String = sqlx::query_scalar("SELECT series_id FROM chapters WHERE id = ?")
+        .bind(&fixture.chapter)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    let ch10 = upsert_chapter(&fixture.pool, &series_id, "10", "")
+        .await
+        .unwrap();
+    let ch12 = upsert_chapter(&fixture.pool, &series_id, "12", "")
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO pages (id, chapter_id, idx, file, hash, width, height) VALUES ('page10', ?, 0, 'source.png', 'h10', 360, 600)",
+    )
+    .bind(&ch10.id)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO panels (id, page_id, idx, bbox_json) VALUES ('p10-kept', 'page10', 0, '{\"x\":0,\"y\":0,\"w\":360,\"h\":300}')",
+    )
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO panels (id, page_id, idx, bbox_json) VALUES ('p10-excluded', 'page10', 1, '{\"x\":0,\"y\":300,\"w\":360,\"h\":300}')",
+    )
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO visual_decisions (visual_id, chapter_id, page_id, panel_id, excluded, manual, reason) VALUES ('p10-excluded', ?, 'page10', 'p10-excluded', 1, 1, 'Không dùng')",
+    )
+    .bind(&ch10.id)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO pages (id, chapter_id, idx, file, hash, width, height) VALUES ('page12', ?, 0, 'source.png', 'h12', 360, 600)",
+    )
+    .bind(&ch12.id)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO panels (id, page_id, idx, bbox_json) VALUES ('p12-kept', 'page12', 0, '{\"x\":0,\"y\":0,\"w\":360,\"h\":300}')",
+    )
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    let comp_id = uuid::Uuid::new_v4().to_string();
+    let chapter_ids_json = serde_json::to_string(&vec![&ch10.id, &ch12.id]).unwrap();
+    sqlx::query(
+        "INSERT INTO compilations (id, series_id, source, chapter_ids_json, from_number, to_number, status) VALUES (?, ?, 'quick', ?, '10', '12', 'succeeded')",
+    )
+    .bind(&comp_id)
+    .bind(&series_id)
+    .bind(&chapter_ids_json)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    let editor = get_compilation_thumbnails(&fixture.pool, &fixture.ws, &comp_id)
+        .await
+        .unwrap();
+    assert_eq!(editor.title, "Truyện thử nghiệm");
+    assert_eq!(editor.badge, "CHƯƠNG 10–12");
+    assert_eq!(editor.sources.len(), 2);
+    assert_eq!(editor.sources[0].id, "p10-kept");
+    assert!(editor.sources[0].label.starts_with("Ch.10 · "));
+    assert_eq!(editor.sources[1].id, "p12-kept");
+    assert!(editor.sources[1].label.starts_with("Ch.12 · "));
+    assert!(editor.generated.is_none());
+
+    for ids in [
+        vec!["p10-excluded".to_string()],
+        vec!["kept".to_string()],
+        vec!["p10-kept".to_string(), "p10-kept".to_string()],
+    ] {
+        assert!(
+            generate_compilation_thumbnails(
+                &fixture.pool,
+                &fixture.ws,
+                &fixture.engine,
+                &comp_id,
+                "Tiêu đề",
+                "CHƯƠNG 10–12",
+                &ids
+            )
+            .await
+            .is_err()
+        );
+    }
+    assert!(
+        generate_compilation_thumbnails(
+            &fixture.pool,
+            &fixture.ws,
+            &fixture.engine,
+            &comp_id,
+            "",
+            "CHƯƠNG 10–12",
+            &[]
+        )
+        .await
+        .is_err()
+    );
+    let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 0);
     fixture.close().await;
 }

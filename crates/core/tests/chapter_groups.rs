@@ -8,8 +8,9 @@ use pipeline_core::compilation::{self, Compilation, SeriesGrouping};
 use pipeline_core::db::*;
 use pipeline_core::job::{JobEngine, ResourceLimits};
 use pipeline_core::models::*;
+use pipeline_core::render::{RENDER_META_FILENAME, RenderMeta};
 use pipeline_core::trigger::{delete_trigger, due_series, get_trigger, save_trigger};
-use pipeline_core::video_merge::{MergePart, merge_srt, merge_videos, time_markers};
+use pipeline_core::video_merge::{MergePart, merge_srt, merge_videos, slice_srt, time_markers};
 use pipeline_core::workspace::sha256_hex;
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -1655,6 +1656,43 @@ fn subtitle_offsets_include_missing_subtitle_parts_and_markers_cross_an_hour() {
     assert_eq!(time_markers(&[]), "");
 }
 
+#[test]
+fn slice_srt_drops_intro_outro_and_clamps_straddling_cues() {
+    let raw = concat!(
+        "1\r\n00:00:00,000 --> 00:00:01,500\r\nIntro line\r\n\r\n",
+        "2\r\n00:00:01,500 --> 00:00:03,200\r\nBody one\r\n\r\n",
+        "3\r\n00:00:03,200 --> 00:00:04,500\r\nBody straddle\r\n\r\n",
+        "4\r\n00:00:04,000 --> 00:00:06,000\r\nOutro line\r\n\r\n"
+    );
+
+    // Drop intro only (keep >= 1500ms)
+    let no_intro = slice_srt(raw, 1500, None);
+    assert_eq!(
+        srt_times(&no_intro),
+        [(1, 0, 1700), (2, 1700, 3000), (3, 2500, 4500)]
+    );
+    assert!(!no_intro.contains("Intro line"));
+    assert!(no_intro.contains("Outro line"));
+
+    // Drop outro only (keep < 4000ms, clamping cue 3 at 4000ms)
+    let no_outro = slice_srt(raw, 0, Some(4000));
+    assert_eq!(
+        srt_times(&no_outro),
+        [(1, 0, 1500), (2, 1500, 3200), (3, 3200, 4000)]
+    );
+    assert!(!no_outro.contains("Outro line"));
+
+    // Middle-only [1500ms, 4000ms)
+    let body_only = slice_srt(raw, 1500, Some(4000));
+    assert_eq!(srt_times(&body_only), [(1, 0, 1700), (2, 1700, 2500)]);
+    assert!(body_only.contains("Body one"));
+    assert!(body_only.contains("Body straddle"));
+
+    // All cues outside window -> empty
+    assert_eq!(slice_srt(raw, 6000, None), "");
+    assert_eq!(slice_srt(raw, 2000, Some(2000)), "");
+}
+
 integration_test!(
     merge_identical_formats_preserves_order_duration_subtitles_and_cleans_temps,
     |env| {
@@ -1685,14 +1723,8 @@ integration_test!(
             Duration::from_secs(25),
             merge_videos(
                 &[
-                    MergePart {
-                        label: "Red".into(),
-                        video: red,
-                    },
-                    MergePart {
-                        label: "Blue".into(),
-                        video: blue,
-                    },
+                    MergePart::full("Red", red),
+                    MergePart::full("Blue", blue),
                 ],
                 &output,
             ),
@@ -1754,14 +1786,8 @@ integration_test!(
             Duration::from_secs(25),
             merge_videos(
                 &[
-                    MergePart {
-                        label: "one".into(),
-                        video: first,
-                    },
-                    MergePart {
-                        label: "two".into(),
-                        video: second,
-                    },
+                    MergePart::full("one", first),
+                    MergePart::full("two", second),
                 ],
                 &output,
             ),
@@ -1804,14 +1830,8 @@ integration_test!(
             Duration::from_secs(25),
             merge_videos(
                 &[
-                    MergePart {
-                        label: "audible".into(),
-                        video: audible,
-                    },
-                    MergePart {
-                        label: "silent".into(),
-                        video: silent,
-                    },
+                    MergePart::full("audible", audible),
+                    MergePart::full("silent", silent),
                 ],
                 &output,
             ),
@@ -1940,5 +1960,305 @@ integration_test!(
                 .unwrap()
                 .contains(&env.series.id)
         );
+    }
+);
+
+integration_test!(
+    merge_source_files_lossless_omits_middle_intro_and_outro_and_slices_subtitles,
+    |env| {
+        let _slot = MEDIA_SLOTS.acquire().await.unwrap();
+        let media = Media::new();
+        let ch1_dir = env.ws.root().join("ch1/render");
+        let ch2_dir = env.ws.root().join("ch2/render");
+
+        let ch1_intro = ch1_dir.join("parts/intro.mp4");
+        let ch1_body = ch1_dir.join("parts/body.mp4");
+        let ch1_outro = ch1_dir.join("parts/outro.mp4");
+        let ch2_intro = ch2_dir.join("parts/intro.mp4");
+        let ch2_body = ch2_dir.join("parts/body.mp4");
+        let ch2_outro = ch2_dir.join("parts/outro.mp4");
+
+        media.clip(&ch1_intro, "yellow", "160x96", 24, 1.0, true).await;
+        media.clip(&ch1_body, "red", "160x96", 24, 1.0, true).await;
+        media.clip(&ch1_outro, "green", "160x96", 24, 1.0, true).await;
+        media.clip(&ch2_intro, "yellow", "160x96", 24, 1.0, true).await;
+        media.clip(&ch2_body, "blue", "160x96", 24, 1.0, true).await;
+        media.clip(&ch2_outro, "green", "160x96", 24, 1.0, true).await;
+
+        let ch1_video = ch1_dir.join("final_1080p.mp4");
+        let ch2_video = ch2_dir.join("final_1080p.mp4");
+        media.clip(&ch1_video, "black", "160x96", 24, 3.0, true).await;
+        media.clip(&ch2_video, "black", "160x96", 24, 3.0, true).await;
+
+        std::fs::write(
+            ch1_dir.join("subs.srt"),
+            concat!(
+                "1\n00:00:00,100 --> 00:00:00,900\nCh1 intro\n\n",
+                "2\n00:00:01,100 --> 00:00:01,900\nCh1 body\n\n",
+                "3\n00:00:02,100 --> 00:00:02,900\nCh1 outro\n\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ch2_dir.join("subs.srt"),
+            concat!(
+                "1\n00:00:00,100 --> 00:00:00,900\nCh2 intro\n\n",
+                "2\n00:00:01,100 --> 00:00:01,900\nCh2 body\n\n",
+                "3\n00:00:02,100 --> 00:00:02,900\nCh2 outro\n\n"
+            ),
+        )
+        .unwrap();
+
+        let output = env.ws.root().join("merged_lossless/joined.mp4");
+        timeout(
+            Duration::from_secs(25),
+            merge_videos(
+                &[
+                    MergePart {
+                        label: "Chương 1".into(),
+                        video: ch1_video,
+                        source_files: Some(vec![ch1_intro, ch1_body]),
+                        trim_start_ms: 0,
+                        trim_end_ms: 0,
+                        srt_start_ms: 0,
+                        srt_end_ms: Some(2000),
+                        expected_untrimmed_ms: None,
+                    },
+                    MergePart {
+                        label: "Chương 2".into(),
+                        video: ch2_video,
+                        source_files: Some(vec![ch2_body, ch2_outro]),
+                        trim_start_ms: 0,
+                        trim_end_ms: 0,
+                        srt_start_ms: 1000,
+                        srt_end_ms: None,
+                        expected_untrimmed_ms: None,
+                    },
+                ],
+                &output,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let joined = media.probe(&output).await;
+        assert!(
+            (duration(&joined) - 4.0).abs() < 0.25,
+            "expected ~4.0s joined video without middle intro/outro, got {}",
+            duration(&joined)
+        );
+        media.decode(&output).await;
+        let p0 = media.pixel(&output, 0.5).await; // yellow intro
+        let p1 = media.pixel(&output, 1.5).await; // red ch1 body
+        let p2 = media.pixel(&output, 2.5).await; // blue ch2 body
+        let p3 = media.pixel(&output, 3.5).await; // green outro
+        assert!(p0[0] > 180 && p0[1] > 180 && p0[2] < 70, "expected yellow intro: {p0:?}");
+        assert!(p1[0] > 180 && p1[1] < 70 && p1[2] < 70, "expected red ch1 body: {p1:?}");
+        assert!(p2[2] > 180 && p2[0] < 70 && p2[1] < 70, "expected blue ch2 body: {p2:?}");
+        assert!(p3[1] > 100 && p3[0] < 70 && p3[2] < 70, "expected green outro: {p3:?}");
+
+        let srt = std::fs::read_to_string(output.with_extension("srt")).unwrap();
+        assert!(srt.contains("Ch1 intro"));
+        assert!(srt.contains("Ch1 body"));
+        assert!(!srt.contains("Ch1 outro"), "unexpected Ch1 outro in srt:\n{srt}");
+        assert!(!srt.contains("Ch2 intro"), "unexpected Ch2 intro in srt:\n{srt}");
+        assert!(srt.contains("Ch2 body"));
+        assert!(srt.contains("Ch2 outro"));
+        let times = srt_times(&srt);
+        assert_eq!(times.len(), 4);
+        assert_eq!(times[0], (1, 100, 900));
+        assert_eq!(times[1], (2, 1100, 1900));
+        assert!(times[2].1 >= 1950 && times[2].1 <= 2250, "rebased ch2 body cue: {times:?}");
+
+        let chapters_txt = std::fs::read_to_string(output.parent().unwrap().join("chapters.txt")).unwrap();
+        assert_eq!(chapters_txt, "00:00 Chương 1\n00:02 Chương 2\n");
+        no_merge_temps(output.parent().unwrap());
+    }
+);
+
+integration_test!(
+    merge_trimmed_parts_omits_middle_intro_and_outro_across_three_chapters,
+    |env| {
+        let _slot = MEDIA_SLOTS.acquire().await.unwrap();
+        let media = Media::new();
+
+        // Build 3 chapters by concatenating [yellow intro 1s, body 1s, green outro 1s] each.
+        let mut chapter_videos = Vec::new();
+        for (idx, body_color) in ["red", "blue", "white"].iter().enumerate() {
+            let dir = env.ws.root().join(format!("trim_ch{}", idx + 1));
+            let intro = dir.join("intro.mp4");
+            let body = dir.join("body.mp4");
+            let outro = dir.join("outro.mp4");
+            media.clip(&intro, "yellow", "160x96", 24, 1.0, true).await;
+            media.clip(&body, body_color, "160x96", 24, 1.0, true).await;
+            media.clip(&outro, "green", "160x96", 24, 1.0, true).await;
+            let full = dir.join("final_1080p.mp4");
+            merge_videos(
+                &[
+                    MergePart::full("intro", intro),
+                    MergePart::full("body", body),
+                    MergePart::full("outro", outro),
+                ],
+                &full,
+            )
+            .await
+            .unwrap();
+            std::fs::write(
+                dir.join("subs.srt"),
+                format!(
+                    "1\n00:00:00,100 --> 00:00:00,900\nC{} intro\n\n2\n00:00:01,100 --> 00:00:01,900\nC{} body\n\n3\n00:00:02,100 --> 00:00:02,900\nC{} outro\n\n",
+                    idx + 1,
+                    idx + 1,
+                    idx + 1
+                ),
+            )
+            .unwrap();
+            chapter_videos.push(full);
+        }
+
+        let output = env.ws.root().join("merged_trimmed/joined.mp4");
+        timeout(
+            Duration::from_secs(25),
+            merge_videos(
+                &[
+                    MergePart {
+                        label: "Chương 1".into(),
+                        video: chapter_videos[0].clone(),
+                        source_files: None,
+                        trim_start_ms: 0,
+                        trim_end_ms: 1000,
+                        srt_start_ms: 0,
+                        srt_end_ms: Some(2000),
+                        expected_untrimmed_ms: None,
+                    },
+                    MergePart {
+                        label: "Chương 2".into(),
+                        video: chapter_videos[1].clone(),
+                        source_files: None,
+                        trim_start_ms: 1000,
+                        trim_end_ms: 1000,
+                        srt_start_ms: 1000,
+                        srt_end_ms: Some(2000),
+                        expected_untrimmed_ms: None,
+                    },
+                    MergePart {
+                        label: "Chương 3".into(),
+                        video: chapter_videos[2].clone(),
+                        source_files: None,
+                        trim_start_ms: 1000,
+                        trim_end_ms: 0,
+                        srt_start_ms: 1000,
+                        srt_end_ms: None,
+                        expected_untrimmed_ms: None,
+                    },
+                ],
+                &output,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let joined = media.probe(&output).await;
+        // Ch1: 2s (intro+red), Ch2: 1s (blue), Ch3: 2s (white+outro) => 5s
+        assert!(
+            (duration(&joined) - 5.0).abs() < 0.3,
+            "expected ~5.0s trimmed 3-chapter video, got {}",
+            duration(&joined)
+        );
+        media.decode(&output).await;
+        let p0 = media.pixel(&output, 0.5).await; // yellow intro
+        let p1 = media.pixel(&output, 1.5).await; // red ch1
+        let p2 = media.pixel(&output, 2.5).await; // blue ch2
+        let p3 = media.pixel(&output, 3.5).await; // white ch3
+        let p4 = media.pixel(&output, 4.5).await; // green outro
+        assert!(p0[0] > 180 && p0[1] > 180 && p0[2] < 70, "yellow intro: {p0:?}");
+        assert!(p1[0] > 180 && p1[1] < 70 && p1[2] < 70, "red ch1: {p1:?}");
+        assert!(p2[2] > 180 && p2[0] < 70 && p2[1] < 70, "blue ch2: {p2:?}");
+        assert!(p3[0] > 180 && p3[1] > 180 && p3[2] > 180, "white ch3: {p3:?}");
+        assert!(p4[1] > 100 && p4[0] < 70 && p4[2] < 70, "green outro: {p4:?}");
+
+        let srt = std::fs::read_to_string(output.with_extension("srt")).unwrap();
+        assert!(srt.contains("C1 intro") && srt.contains("C1 body") && !srt.contains("C1 outro"));
+        assert!(!srt.contains("C2 intro") && srt.contains("C2 body") && !srt.contains("C2 outro"));
+        assert!(!srt.contains("C3 intro") && srt.contains("C3 body") && srt.contains("C3 outro"));
+
+        let chapters_txt = std::fs::read_to_string(output.parent().unwrap().join("chapters.txt")).unwrap();
+        assert_eq!(chapters_txt, "00:00 Chương 1\n00:02 Chương 2\n00:03 Chương 3\n");
+        no_merge_temps(output.parent().unwrap());
+    }
+);
+
+integration_test!(
+    compilation_with_render_meta_strips_middle_intro_and_outro_without_modifying_chapters,
+    |env| {
+        let _slot = MEDIA_SLOTS.acquire().await.unwrap();
+        let media = Media::new();
+        let one = env.imported("1").await;
+        let two = env.imported("2").await;
+
+        for (chapter, body_color) in [(&one, "red"), (&two, "blue")] {
+            let final_video = env.video(chapter);
+            let render_dir = final_video.parent().unwrap();
+            let intro = render_dir.join("parts/intro_abc.mp4");
+            let body = render_dir.join("parts/batch_0001_0001_def.mp4");
+            let outro = render_dir.join("parts/outro_ghi.mp4");
+            media.clip(&intro, "yellow", "160x96", 24, 1.0, true).await;
+            media.clip(&body, body_color, "160x96", 24, 1.0, true).await;
+            media.clip(&outro, "green", "160x96", 24, 1.0, true).await;
+            merge_videos(
+                &[
+                    MergePart::full("intro", intro.clone()),
+                    MergePart::full("body", body.clone()),
+                    MergePart::full("outro", outro.clone()),
+                ],
+                &final_video,
+            )
+            .await
+            .unwrap();
+            let meta = RenderMeta {
+                intro_ms: 1000,
+                body_ms: 1000,
+                outro_ms: 1000,
+                total_ms: 3000,
+                intro_video_ms: None,
+                outro_video_ms: None,
+                intro_part: Some("parts/intro_abc.mp4".into()),
+                body_parts: vec!["parts/batch_0001_0001_def.mp4".into()],
+                outro_part: Some("parts/outro_ghi.mp4".into()),
+                has_bgm: false,
+            };
+            std::fs::write(
+                render_dir.join(RENDER_META_FILENAME),
+                serde_json::to_vec_pretty(&meta).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let group = env.group(1.0, 2.0).await;
+        let auto = env.auto();
+        assert!(auto.run_next().await.unwrap());
+        let succeeded = env.get(&group.id).await;
+        assert_eq!(succeeded.status, "succeeded", "merge error: {:?}", succeeded.error);
+
+        let output = PathBuf::from(succeeded.video_path.unwrap());
+        let joined = media.probe(&output).await;
+        assert!(
+            (duration(&joined) - 4.0).abs() < 0.25,
+            "expected ~4.0s compiled video (2s + 2s), got {}",
+            duration(&joined)
+        );
+        media.decode(&output).await;
+        let p_mid_1 = media.pixel(&output, 1.5).await; // red ch1 body
+        let p_mid_2 = media.pixel(&output, 2.5).await; // blue ch2 body
+        let p_end = media.pixel(&output, 3.5).await; // green ch2 outro
+        assert!(p_mid_1[0] > 180 && p_mid_1[1] < 70 && p_mid_1[2] < 70, "expected red ch1 body: {p_mid_1:?}");
+        assert!(p_mid_2[2] > 180 && p_mid_2[0] < 70 && p_mid_2[1] < 70, "expected blue ch2 body: {p_mid_2:?}");
+        assert!(p_end[1] > 100 && p_end[0] < 70 && p_end[2] < 70, "expected green ch2 outro: {p_end:?}");
+
+        // Standalone chapter videos remain full 3s (intro + body + outro).
+        assert!((duration(&media.probe(&env.video(&one)).await) - 3.0).abs() < 0.2);
+        assert!((duration(&media.probe(&env.video(&two)).await) - 3.0).abs() < 0.2);
     }
 );

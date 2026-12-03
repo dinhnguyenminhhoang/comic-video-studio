@@ -316,7 +316,7 @@ export function ImportView() {
           <div className="mt-3 rounded-lg border border-indigo-500/30 bg-indigo-500/5 p-3">
             <QuickProduceButton key={selectedChapter.id} chapter={selectedChapter} />
             <p className="mt-2 text-xs text-zinc-500">
-              Chạy mọi bước còn thiếu đến video 1080p theo cài đặt đã lưu của bộ truyện, không dừng ở các điểm duyệt.
+              “Tạo toàn bộ video” chỉ chạy các bước còn thiếu (giữ dữ liệu cũ để tiết kiệm thời gian). “Tạo mới từ đầu” xóa dữ liệu đã xử lý của chương và dựng lại mới hoàn toàn.
             </p>
           </div>
         )}

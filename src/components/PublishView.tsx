@@ -1,12 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ExternalLink, Loader2, Save, Sparkles, Upload } from "lucide-react";
+import { ExternalLink, Layers, Loader2, Save, Sparkles, Upload } from "lucide-react";
 import { confirmDialog } from "../lib/dialog";
 import { buttonClass, inputClass, secondaryButtonClass } from "../lib/projectSettings";
 import {
   isTauriRuntime,
   tauriApi,
   toAssetUrl,
+  type Compilation,
   type PublishDocument,
   type PublishState,
   type YoutubePrivacy,
@@ -16,6 +17,7 @@ import {
 } from "../lib/tauriApi";
 import { useAppStore, type JobUpdate } from "../store/useAppStore";
 import { CoverageNotice } from "./CoverageNotice";
+import { ThumbnailPanel } from "./ThumbnailPanel";
 
 const CATEGORIES = [
   { id: "24", label: "Giải trí" },
@@ -61,22 +63,155 @@ function toLocalInput(iso: string | null): string {
   return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
 
-export function PublishView() {
-  const chapterId = useAppStore((s) => s.selectedChapterId);
-  if (!chapterId) {
-    return (
-      <div className={`${panelClass} text-xs text-zinc-400`}>
-        Hãy chọn một chương ở <strong>Bước 1</strong> trước khi đăng YouTube.
-      </div>
-    );
-  }
-  // Keyed so that nothing typed for one chapter can be published for another.
-  return <ChapterPublish key={chapterId} chapterId={chapterId} />;
+const COMPILATION_STATUS: Record<Compilation["status"], string> = {
+  waiting: "Chờ đủ video",
+  merging: "Đang ghép",
+  succeeded: "Đã gộp",
+  blocked: "Đang dừng",
+  cancelled: "Đã hủy",
+};
+
+function compilationRangeLabel(c: Compilation): string {
+  return c.from_number === c.to_number
+    ? `Chương ${c.from_number}`
+    : `Chương ${c.from_number}–${c.to_number}`;
 }
 
-function ChapterPublish({ chapterId }: { chapterId: string }) {
+type PublishTarget =
+  | { kind: "chapter"; id: string }
+  | { kind: "compilation"; id: string; label: string };
+
+export function PublishView() {
+  const chapterId = useAppStore((s) => s.selectedChapterId);
+  const selectedSeriesId = useAppStore((s) => s.selectedSeriesId);
+  const selectedCompilationId = useAppStore((s) => s.selectedCompilationId);
+  const setSelectedCompilationId = useAppStore((s) => s.setSelectedCompilationId);
+  const publishMode = useAppStore((s) => s.publishMode);
+  const setPublishMode = useAppStore((s) => s.setPublishMode);
+  const setActiveTab = useAppStore((s) => s.setActiveTab);
+  const [compilations, setCompilations] = useState<Compilation[]>([]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    tauriApi
+      .listCompilations()
+      .then((list) => {
+        if (active) setCompilations(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [selectedSeriesId, publishMode]);
+
+  const seriesCompilations = selectedSeriesId
+    ? compilations.filter((c) => c.series_id === selectedSeriesId)
+    : compilations;
+
+  const activeCompilation =
+    seriesCompilations.find((c) => c.id === selectedCompilationId) ??
+    seriesCompilations.find((c) => c.status === "succeeded") ??
+    seriesCompilations[0] ??
+    null;
+
+  return (
+    <div className="space-y-4">
+      <div className={`${panelClass} flex flex-wrap items-center justify-between gap-3 text-xs`}>
+        <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-1">
+          <button
+            type="button"
+            onClick={() => setPublishMode("chapter")}
+            className={`rounded-md px-3 py-1.5 font-medium transition-colors ${
+              publishMode === "chapter"
+                ? "bg-indigo-600 text-white"
+                : "text-zinc-400 hover:text-zinc-100"
+            }`}
+          >
+            Chương lẻ
+          </button>
+          <button
+            type="button"
+            onClick={() => setPublishMode("compilation")}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors ${
+              publishMode === "compilation"
+                ? "bg-indigo-600 text-white"
+                : "text-zinc-400 hover:text-zinc-100"
+            }`}
+          >
+            <Layers className="h-3.5 w-3.5" />
+            Tập gộp ({seriesCompilations.length})
+          </button>
+        </div>
+
+        {publishMode === "compilation" && (
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Chọn tập gộp"
+              value={activeCompilation?.id ?? ""}
+              onChange={(e) => setSelectedCompilationId(e.target.value || null)}
+              disabled={seriesCompilations.length === 0}
+              className="max-w-xs rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 disabled:opacity-50"
+            >
+              {seriesCompilations.length === 0 && (
+                <option value="">Chưa có tập gộp nào</option>
+              )}
+              {seriesCompilations.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {compilationRangeLabel(c)} · {COMPILATION_STATUS[c.status]}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className={secondaryButtonClass}
+              onClick={() => setActiveTab("automation")}
+            >
+              Quản lý tập gộp
+            </button>
+          </div>
+        )}
+      </div>
+
+      {publishMode === "compilation" ? (
+        activeCompilation ? (
+          <TargetPublish
+            key={`compilation:${activeCompilation.id}`}
+            target={{
+              kind: "compilation",
+              id: activeCompilation.id,
+              label: compilationRangeLabel(activeCompilation),
+            }}
+          />
+        ) : (
+          <div className={`${panelClass} space-y-2 text-xs text-zinc-400`}>
+            <p>Bộ truyện này chưa có tập gộp nào. Hãy vào mục Tự động để gộp các chương thành một video trước khi làm banner và đăng YouTube.</p>
+            <button
+              type="button"
+              className={secondaryButtonClass}
+              onClick={() => setActiveTab("automation")}
+            >
+              Mở Tiến trình tự động · Gộp chương
+            </button>
+          </div>
+        )
+      ) : !chapterId ? (
+        <div className={`${panelClass} text-xs text-zinc-400`}>
+          Hãy chọn một chương ở <strong>Bước 1</strong> (hoặc chuyển sang tab <strong>Tập gộp</strong> ở trên) trước khi đăng YouTube.
+        </div>
+      ) : (
+        // Keyed so that nothing typed for one chapter can be published for another.
+        <TargetPublish key={`chapter:${chapterId}`} target={{ kind: "chapter", id: chapterId }} />
+      )}
+    </div>
+  );
+}
+
+function TargetPublish({ target }: { target: PublishTarget }) {
+  const isCompilation = target.kind === "compilation";
   const setActiveTab = useAppStore((s) => s.setActiveTab);
   const lastJobUpdate = useAppStore((s) => s.lastJobUpdate);
+  const thumbnailSectionRef = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<PublishState | null>(null);
   const [account, setAccount] = useState<YoutubeStatus | null>(null);
   const [form, setForm] = useState<PublishDocument | null>(null);
@@ -91,7 +226,9 @@ function ChapterPublish({ chapterId }: { chapterId: string }) {
 
   /** Reloads files and history; the form is only filled the first time. */
   const reload = useCallback(async () => {
-    const next = await tauriApi.getYoutubePublishState(chapterId);
+    const next = isCompilation
+      ? await tauriApi.getCompilationYoutubePublishState(target.id)
+      : await tauriApi.getYoutubePublishState(target.id);
     setState(next);
     setLoadedAt(Date.now());
     setForm((current) => {
@@ -99,7 +236,7 @@ function ChapterPublish({ chapterId }: { chapterId: string }) {
       setTagsText(next.document.tags.join(", "));
       return next.document;
     });
-  }, [chapterId]);
+  }, [isCompilation, target.id]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -108,10 +245,13 @@ function ChapterPublish({ chapterId }: { chapterId: string }) {
   }, [reload]);
 
   useEffect(() => {
-    if (lastJobUpdate?.chapterId === chapterId && lastJobUpdate.itemKey === "youtube_upload") {
+    const matches = isCompilation
+      ? lastJobUpdate?.itemKey === `compilation_upload:${target.id}`
+      : lastJobUpdate?.chapterId === target.id && lastJobUpdate.itemKey === "youtube_upload";
+    if (matches && lastJobUpdate) {
       setProgress(lastJobUpdate);
     }
-  }, [lastJobUpdate, chapterId]);
+  }, [lastJobUpdate, isCompilation, target.id]);
 
   // An upload started before leaving this screen is still running: watch it until it ends.
   const uploading = busy === "publish" || !!state?.uploading;
@@ -146,7 +286,7 @@ function ChapterPublish({ chapterId }: { chapterId: string }) {
   const publishProblems = [
     ...draftProblems,
     !account?.connected && "Chưa kết nối kênh YouTube.",
-    !state.video && "Chưa có video 1080p.",
+    !state.video && (isCompilation ? "Chưa có video tập gộp (hãy ghép ở Tiến trình tự động)." : "Chưa có video 1080p."),
     !draft.title.trim() && "Chưa nhập tiêu đề.",
     draft.made_for_kids === null && "Chưa chọn đối tượng người xem.",
     !!draft.publish_at && new Date(draft.publish_at).getTime() <= Date.now() && "Giờ hẹn đăng phải ở tương lai.",
@@ -155,7 +295,11 @@ function ChapterPublish({ chapterId }: { chapterId: string }) {
   const locked = busy !== null || uploading;
 
   const save = async () => {
-    await tauriApi.saveYoutubePublishDocument(chapterId, draft);
+    if (isCompilation) {
+      await tauriApi.saveCompilationYoutubePublishDocument(target.id, draft);
+    } else {
+      await tauriApi.saveYoutubePublishDocument(target.id, draft);
+    }
     setForm(draft);
     setTagsText(draft.tags.join(", "));
     setDirty(false);
@@ -166,7 +310,7 @@ function ChapterPublish({ chapterId }: { chapterId: string }) {
     setNotice(null);
     try {
       await save();
-      setNotice("Đã lưu render/publish.json.");
+      setNotice(isCompilation ? "Đã lưu publish.json của tập gộp." : "Đã lưu render/publish.json.");
     } catch (error) {
       setNotice(`Lỗi lưu: ${String(error)}`);
     } finally {
@@ -183,7 +327,9 @@ function ChapterPublish({ chapterId }: { chapterId: string }) {
     setBusy("suggest");
     setNotice(null);
     try {
-      const meta = await tauriApi.generateChapterMetadata(chapterId);
+      const meta = isCompilation
+        ? await tauriApi.generateCompilationMetadata(target.id)
+        : await tauriApi.generateChapterMetadata(target.id);
       setForm((current) => current && { ...current, title: meta.title, description: meta.description });
       setTagsText(meta.tags.join(", "));
       setDirty(true);
@@ -197,7 +343,7 @@ function ChapterPublish({ chapterId }: { chapterId: string }) {
   const handlePublish = async () => {
     const when = draft.publish_at ? `\nHẹn công khai lúc: ${new Date(draft.publish_at).toLocaleString("vi-VN")}` : "";
     const ok = await confirmDialog({
-      title: "Đăng video lên YouTube",
+      title: isCompilation ? `Đăng video tập gộp (${target.label}) lên YouTube` : "Đăng video lên YouTube",
       message: `Kênh: ${account?.channel?.title ?? ""}\nTiêu đề: ${draft.title}\nChế độ: ${PRIVACY_LABELS[draft.privacy]}${when}${allowDuplicate ? "\n\nBạn đang cho phép đăng thêm một bản trùng." : ""}`,
       confirmLabel: "Đăng",
     });
@@ -208,7 +354,9 @@ function ChapterPublish({ chapterId }: { chapterId: string }) {
     setProgress(null);
     try {
       await save();
-      const uploaded = await tauriApi.publishChapterToYoutube(chapterId, allowDuplicate);
+      const uploaded = isCompilation
+        ? await tauriApi.publishCompilationToYoutube(target.id, allowDuplicate)
+        : await tauriApi.publishChapterToYoutube(target.id, allowDuplicate);
       setResult(uploaded);
       setAllowDuplicate(false);
     } catch (error) {
@@ -226,7 +374,11 @@ function ChapterPublish({ chapterId }: { chapterId: string }) {
     setBusy("thumbnail");
     setNotice(null);
     try {
-      await tauriApi.setYoutubeThumbnail(chapterId, videoId);
+      if (isCompilation) {
+        await tauriApi.setCompilationYoutubeThumbnail(target.id, videoId);
+      } else {
+        await tauriApi.setYoutubeThumbnail(target.id, videoId);
+      }
       setNotice("Đã đặt thumbnail đang chọn cho video.");
       await reload();
     } catch (error) {
@@ -239,6 +391,9 @@ function ChapterPublish({ chapterId }: { chapterId: string }) {
   const open = (url: string) => openUrl(url).catch((error) => setNotice(String(error)));
   const watchUrl = (id: string) => `https://www.youtube.com/watch?v=${id}`;
   const studioUrl = (id: string) => `https://studio.youtube.com/video/${id}/edit`;
+  const videoFileName = state.video
+    ? state.video.abs_path.split(/[\\/]/).pop() ?? "video.mp4"
+    : "";
 
   return (
     <div className="space-y-4">
@@ -248,7 +403,7 @@ function ChapterPublish({ chapterId }: { chapterId: string }) {
         </div>
       )}
 
-      <CoverageNotice chapterId={chapterId} revision={state.video?.size_bytes} />
+      {!isCompilation && <CoverageNotice chapterId={target.id} revision={state.video?.size_bytes} />}
 
       <div className={`${panelClass} flex flex-wrap items-center justify-between gap-3 text-xs`}>
         {account?.connected ? (
@@ -327,7 +482,12 @@ function ChapterPublish({ chapterId }: { chapterId: string }) {
           {([
             ["contains_synthetic_media", "Khai báo nội dung chỉnh sửa hoặc tổng hợp bằng AI (giọng đọc, hình ảnh)"],
             ["notify_subscribers", "Thông báo cho người đăng ký kênh"],
-            ["upload_thumbnail", "Đặt thumbnail đang chọn ở Bước 9"],
+            [
+              "upload_thumbnail",
+              isCompilation
+                ? "Đặt thumbnail / banner đang chọn của tập gộp"
+                : "Đặt thumbnail đang chọn ở Bước 9",
+            ],
           ] as const).map(([key, label]) => (
             <label key={key} className="flex items-center gap-2 text-zinc-300">
               <input type="checkbox" checked={form[key]} onChange={(e) => change({ [key]: e.target.checked })} className="h-4 w-4 accent-indigo-500" />
@@ -348,17 +508,35 @@ function ChapterPublish({ chapterId }: { chapterId: string }) {
             {state.video ? (
               <>
                 <video controls src={`${toAssetUrl(state.video.abs_path)}?v=${state.video.size_bytes}`} className="aspect-video w-full rounded-lg bg-black" />
-                <p className="font-mono text-[11px] text-zinc-400">final_1080p.mp4 · {(state.video.size_bytes / 1_048_576).toFixed(1)} MB</p>
+                <p className="truncate font-mono text-[11px] text-zinc-400" title={state.video.abs_path}>
+                  {videoFileName} · {(state.video.size_bytes / 1_048_576).toFixed(1)} MB
+                </p>
               </>
             ) : (
-              <p className="text-amber-300">Chưa có video 1080p.</p>
+              <p className="text-amber-300">
+                {isCompilation
+                  ? "Chưa có video tập gộp (hãy ghép ở Tiến trình tự động)."
+                  : "Chưa có video 1080p."}
+              </p>
             )}
             {state.thumbnail_abs_path ? (
               <img src={`${toAssetUrl(state.thumbnail_abs_path)}?v=${loadedAt}`} alt="Thumbnail sẽ dùng" className="aspect-video w-full rounded-lg bg-black object-contain" />
             ) : (
               <p className="text-zinc-500">Chưa có thumbnail.</p>
             )}
-            <button type="button" className={secondaryButtonClass} onClick={() => setActiveTab("timeline")}>Sửa ở Bước 9</button>
+            {isCompilation ? (
+              <button
+                type="button"
+                className={secondaryButtonClass}
+                onClick={() => thumbnailSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
+              >
+                Tạo / sửa banner bên dưới
+              </button>
+            ) : (
+              <button type="button" className={secondaryButtonClass} onClick={() => setActiveTab("timeline")}>
+                Sửa ở Bước 9
+              </button>
+            )}
           </div>
 
           <div className={`${panelClass} space-y-3`}>
@@ -427,6 +605,18 @@ function ChapterPublish({ chapterId }: { chapterId: string }) {
           )}
         </div>
       </div>
+
+      {isCompilation && (
+        <div ref={thumbnailSectionRef}>
+          <ThumbnailPanel
+            key={`comp-thumb:${target.id}`}
+            compilationId={target.id}
+            onUpdated={() => {
+              reload().catch(() => {});
+            }}
+          />
+        </div>
+      )}
     </div>
   );
 }

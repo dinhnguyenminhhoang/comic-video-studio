@@ -4,7 +4,10 @@
 //! reached: production runs only fail in preflight, before any of those.
 use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb, RgbImage};
 use pipeline_core::Workspace;
-use pipeline_core::automation::{Automation, enqueue_run, list_runs, recover_interrupted_runs};
+use pipeline_core::automation::{
+    Automation, enqueue_run, enqueue_run_with_options, list_runs, recover_interrupted_runs,
+    reset_chapter_for_fresh_rebuild,
+};
 use pipeline_core::db::*;
 use pipeline_core::job::{JobEngine, ResourceLimits};
 use pipeline_core::models::*;
@@ -1349,5 +1352,249 @@ async fn f_save_project_persists_valid_automation_settings() {
     assert_eq!(stored.logo_position, LogoPosition::BottomLeft);
     assert_eq!(stored.logo_opacity, 0.5);
     assert!(!stored.upload_drive);
+    env.close().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// G. Fresh rebuild from scratch
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn g_fresh_rebuild_flag_persists_and_upgrades_queued_run() {
+    let env = Env::new().await;
+    let chapter = env.insert_existing_chapter("1").await;
+
+    let normal = enqueue_run(&env.pool, &chapter.id, "quick", false)
+        .await
+        .unwrap();
+    assert!(!normal.fresh_rebuild);
+
+    let upgraded = enqueue_run_with_options(&env.pool, &chapter.id, "quick", false, true)
+        .await
+        .unwrap();
+    assert_eq!(upgraded.id, normal.id);
+    assert!(upgraded.fresh_rebuild);
+    let confirm_overwrite: bool =
+        sqlx::query_scalar("SELECT confirm_overwrite FROM auto_runs WHERE id = ?")
+            .bind(&upgraded.id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(confirm_overwrite);
+    env.close().await;
+}
+
+#[tokio::test]
+async fn g_reset_chapter_for_fresh_rebuild_clears_derived_data_while_preserving_pages_and_earlier_memory()
+ {
+    use pipeline_core::story_memory::{MemoryCharacter, MemoryDocument, get_revision, save_memory};
+
+    let env = Env::new().await;
+    let c1 = env.insert_existing_chapter("1").await;
+    let c2 = env.insert_existing_chapter("2").await;
+
+    let rev = get_revision(&env.pool, &env.series.id).await.unwrap();
+    save_memory(
+        &env.pool,
+        &c1.id,
+        &MemoryDocument {
+            summary: "Tóm tắt chương 1".into(),
+            rolling_summary: "Mạch chương 1".into(),
+            characters: vec![MemoryCharacter {
+                name: "Trác Phàm".into(),
+                personality: "Mưu mô".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        rev,
+    )
+    .await
+    .unwrap();
+
+    let rev = get_revision(&env.pool, &env.series.id).await.unwrap();
+    save_memory(
+        &env.pool,
+        &c2.id,
+        &MemoryDocument {
+            summary: "Tóm tắt chương 2 cũ".into(),
+            rolling_summary: "Mạch chương 2 cũ".into(),
+            ..Default::default()
+        },
+        rev,
+    )
+    .await
+    .unwrap();
+
+    let c2_pages = list_pages(&env.pool, &c2.id, env.ws.root()).await.unwrap();
+    let page_id = &c2_pages[0].id;
+    let page_abs = std::path::PathBuf::from(&c2_pages[0].abs_path);
+    assert!(page_abs.is_file());
+
+    sqlx::query("INSERT INTO panels(id, page_id, idx, bbox_json, locked) VALUES('pan-c2', ?, 0, '{\"x\":0,\"y\":0,\"w\":100,\"h\":100}', 1)")
+        .bind(page_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO text_regions(id, page_id, panel_id, polygon_json, src_text, translation, edited, delivery_edited) VALUES('reg-c2', ?, 'pan-c2', '[]', 'orig', 'bản dịch cũ', 1, 1)")
+        .bind(page_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO visual_decisions(visual_id, chapter_id, page_id, panel_id, excluded, manual, reason) VALUES('pan-c2', ?, ?, 'pan-c2', 1, 1, 'manual')")
+        .bind(&c2.id)
+        .bind(page_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO script_segments(id, chapter_id, idx, text, panel_ids_json, edited, audio_file) VALUES('seg-c2', ?, 0, 'Lời cũ', '[\"pan-c2\"]', 1, 'series/my-series/chapters/2/audio/seg_0001_abcd1234_aabbccddeeff.wav')")
+        .bind(&c2.id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO jobs(id, chapter_id, step, item_key, status, input_hash) VALUES('job-import', ?, 'import', 'import', 'succeeded', 'h0')")
+        .bind(&c2.id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO jobs(id, chapter_id, step, item_key, status, input_hash) VALUES('job-vision', ?, 'vision_scene', 'page_001_1', 'succeeded', 'h1')")
+        .bind(&c2.id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO api_calls(id, job_id, provider, model, tokens_in, tokens_out, est_cost, latency_ms) VALUES('call-1', 'job-vision', 'openai', 'gpt-4o', 10, 5, 0.01, 100)")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    let c2_dir = env.ws.ensure_chapter_dirs(&env.series.slug, &slugify("2")).unwrap();
+    std::fs::write(c2_dir.join("clean").join("0001.png"), b"clean").unwrap();
+    std::fs::write(c2_dir.join("masks").join("0001_auto.png"), b"mask").unwrap();
+    std::fs::write(c2_dir.join("ai").join("scenes.json"), b"[]").unwrap();
+    std::fs::write(
+        c2_dir.join("audio").join("seg_0001_abcd1234_aabbccddeeff.wav"),
+        b"wav",
+    )
+    .unwrap();
+    std::fs::write(c2_dir.join("render").join("timeline.json"), b"{}").unwrap();
+    std::fs::write(c2_dir.join("render").join("final_1080p.mp4"), b"mp4").unwrap();
+
+    let tts_cache = env.ws.cache_dir().join("tts");
+    std::fs::create_dir_all(&tts_cache).unwrap();
+    let c2_cached_wav = tts_cache.join("aabbccddeeff00112233.wav");
+    let c1_cached_wav = tts_cache.join("11223344556677889900.wav");
+    std::fs::write(&c2_cached_wav, b"c2-wav").unwrap();
+    std::fs::write(&c1_cached_wav, b"c1-wav").unwrap();
+
+    let warnings = reset_chapter_for_fresh_rebuild(&env.pool, &env.ws, &c2.id)
+        .await
+        .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // Preserved: Chapter 2 pages, Chapter 1 memory, Chapter 1 TTS cache, API call history, import job
+    assert_eq!(list_pages(&env.pool, &c2.id, env.ws.root()).await.unwrap().len(), 1);
+    assert!(page_abs.is_file());
+    assert!(c1_cached_wav.is_file());
+    let memories = pipeline_core::story_memory::list_memories(&env.pool, &env.series.id)
+        .await
+        .unwrap();
+    assert_eq!(memories.len(), 1);
+    assert_eq!(memories[0].chapter_id, c1.id);
+    assert!(!memories[0].stale);
+    let api_calls: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_calls WHERE id = 'call-1'")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(api_calls, 1);
+    let import_status: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = 'job-import'")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(import_status, "succeeded");
+
+    // Cleared: Chapter 2 derived DB rows, non-import jobs, files, and chapter TTS cache
+    let panels_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM panels WHERE page_id = ?")
+        .bind(page_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let regions_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM text_regions WHERE page_id = ?")
+        .bind(page_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    let decisions_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM visual_decisions WHERE chapter_id = ?")
+        .bind(&c2.id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!((panels_count, regions_count, decisions_count), (0, 0, 0));
+    assert!(list_script_segments(&env.pool, &c2.id).await.unwrap().is_empty());
+    let vision_status: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = 'job-vision'")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(vision_status, "cancelled");
+    assert!(!c2_dir.join("clean").join("0001.png").exists());
+    assert!(!c2_dir.join("masks").join("0001_auto.png").exists());
+    assert!(!c2_dir.join("ai").join("scenes.json").exists());
+    assert!(!c2_dir.join("audio").join("seg_0001_abcd1234_aabbccddeeff.wav").exists());
+    assert!(!c2_dir.join("render").join("timeline.json").exists());
+    assert!(!c2_dir.join("render").join("final_1080p.mp4").exists());
+    assert!(!c2_cached_wav.exists());
+    // Recreated empty working dirs ready for fresh run
+    assert!(c2_dir.join("clean").is_dir());
+    assert!(c2_dir.join("ai").is_dir());
+    assert!(c2_dir.join("audio").is_dir());
+    env.close().await;
+}
+
+#[tokio::test]
+async fn g_fresh_rebuild_preflight_failure_does_not_wipe_existing_chapter_data() {
+    let env = Env::new().await;
+    let chapter = env.insert_existing_chapter("1").await;
+    let page_id = list_pages(&env.pool, &chapter.id, env.ws.root())
+        .await
+        .unwrap()[0]
+        .id
+        .clone();
+    sqlx::query("INSERT INTO panels(id, page_id, idx, bbox_json) VALUES('keep-pan', ?, 0, '{\"x\":0,\"y\":0,\"w\":50,\"h\":50}')")
+        .bind(&page_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO script_segments(id, chapter_id, idx, text) VALUES('keep-seg', ?, 0, 'Giữ nguyên đoạn này')")
+        .bind(&chapter.id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    let auto = Automation::new(env.pool.clone(), env.ws.clone(), env.engine());
+    let run = auto
+        .start_run_with_options(&chapter.id, true, true)
+        .await
+        .unwrap();
+    assert!(run.fresh_rebuild);
+    assert!(auto.run_next().await.unwrap());
+
+    let status: String = sqlx::query_scalar("SELECT status FROM auto_runs WHERE id = ?")
+        .bind(&run.id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "failed");
+
+    let panels_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM panels WHERE id = 'keep-pan'")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(panels_count, 1);
+    assert_eq!(
+        list_script_segments(&env.pool, &chapter.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     env.close().await;
 }

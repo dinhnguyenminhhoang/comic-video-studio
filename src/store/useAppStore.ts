@@ -39,6 +39,8 @@ interface AppState {
   selectedSeriesId: string | null;
   chapters: Chapter[];
   selectedChapterId: string | null;
+  selectedCompilationId: string | null;
+  publishMode: "chapter" | "compilation";
   pages: PageItem[];
   jobs: JobRecord[];
   autoRuns: AutoRun[];
@@ -58,6 +60,8 @@ interface AppState {
   setSelectedSeriesId: (id: string | null) => void;
   setChapters: (chapters: Chapter[]) => void;
   setSelectedChapterId: (id: string | null) => void;
+  setSelectedCompilationId: (id: string | null) => void;
+  setPublishMode: (mode: "chapter" | "compilation") => void;
   setPages: (pages: PageItem[]) => void;
   setJobs: (jobs: JobRecord[]) => void;
 }
@@ -77,6 +81,8 @@ export const useAppStore = create<AppState>((set) => ({
   selectedSeriesId: null,
   chapters: [],
   selectedChapterId: null,
+  selectedCompilationId: null,
+  publishMode: "chapter",
   pages: [],
   jobs: [],
   autoRuns: [],
@@ -96,9 +102,11 @@ export const useAppStore = create<AppState>((set) => ({
       providerModels: { ...state.providerModels, [provider]: models },
     })),
   setSeriesList: (seriesList) => set({ seriesList }),
-  setSelectedSeriesId: (selectedSeriesId) => set(state => state.selectedSeriesId === selectedSeriesId ? {} : { selectedSeriesId, selectedChapterId: null, chapters: [], pages: [] }),
+  setSelectedSeriesId: (selectedSeriesId) => set(state => state.selectedSeriesId === selectedSeriesId ? {} : { selectedSeriesId, selectedChapterId: null, selectedCompilationId: null, chapters: [], pages: [] }),
   setChapters: (chapters) => set({ chapters }),
   setSelectedChapterId: (selectedChapterId) => set({ selectedChapterId }),
+  setSelectedCompilationId: (selectedCompilationId) => set({ selectedCompilationId }),
+  setPublishMode: (publishMode) => set({ publishMode }),
   setPages: (pages) => set({ pages }),
   setJobs: (jobs) => set({ jobs }),
 }));

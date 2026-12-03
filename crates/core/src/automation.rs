@@ -37,7 +37,7 @@ const IDLE_WAIT: Duration = Duration::from_secs(5);
 const SCHEDULER_TICK: Duration = Duration::from_secs(30);
 const INPAINT_TILE: u32 = 1024;
 
-const SELECT_RUNS: &str = "SELECT r.id, r.chapter_id, r.source, r.status, r.step, r.detail, r.error, r.warnings_json, r.video_path, r.created_at, r.started_at, r.finished_at, c.number AS chapter_number, s.id AS series_id, s.name AS series_name FROM auto_runs r JOIN chapters c ON c.id = r.chapter_id JOIN series s ON s.id = c.series_id";
+const SELECT_RUNS: &str = "SELECT r.id, r.chapter_id, r.source, r.status, r.step, r.detail, r.fresh_rebuild, r.error, r.warnings_json, r.video_path, r.created_at, r.started_at, r.finished_at, c.number AS chapter_number, s.id AS series_id, s.name AS series_name FROM auto_runs r JOIN chapters c ON c.id = r.chapter_id JOIN series s ON s.id = c.series_id";
 
 fn run_from_row(row: &SqliteRow) -> AutoRun {
     AutoRun {
@@ -50,6 +50,7 @@ fn run_from_row(row: &SqliteRow) -> AutoRun {
         status: JobStatus::from_db(&row.get::<String, _>("status")),
         step: row.get("step"),
         detail: row.get("detail"),
+        fresh_rebuild: row.get::<i64, _>("fresh_rebuild") != 0,
         error: row.get("error"),
         warnings: serde_json::from_str(&row.get::<String, _>("warnings_json")).unwrap_or_default(),
         video_path: row.get("video_path"),
@@ -76,20 +77,35 @@ pub async fn enqueue_run(
     source: &str,
     confirm_overwrite: bool,
 ) -> Result<AutoRun> {
+    enqueue_run_with_options(pool, chapter_id, source, confirm_overwrite, false).await
+}
+
+/// Same as `enqueue_run`, with optional `fresh_rebuild` to reset derived chapter data before running.
+pub async fn enqueue_run_with_options(
+    pool: &SqlitePool,
+    chapter_id: &str,
+    source: &str,
+    confirm_overwrite: bool,
+    fresh_rebuild: bool,
+) -> Result<AutoRun> {
     db::get_chapter_by_id(pool, chapter_id)
         .await?
         .context("Không tìm thấy chương.")?;
-    insert_run(
+    let confirm_overwrite = confirm_overwrite || fresh_rebuild;
+    insert_run_with_options(
         &mut *pool.acquire().await?,
         chapter_id,
         source,
         confirm_overwrite,
+        fresh_rebuild,
     )
     .await?;
-    if confirm_overwrite {
+    if confirm_overwrite || fresh_rebuild {
         sqlx::query(
-            "UPDATE auto_runs SET confirm_overwrite = 1 WHERE chapter_id = ? AND status = 'queued'",
+            "UPDATE auto_runs SET confirm_overwrite = MAX(confirm_overwrite, ?), fresh_rebuild = MAX(fresh_rebuild, ?) WHERE chapter_id = ? AND status = 'queued'",
         )
+        .bind(confirm_overwrite)
+        .bind(fresh_rebuild)
         .bind(chapter_id)
         .execute(pool)
         .await?;
@@ -111,11 +127,22 @@ pub(crate) async fn insert_run(
     source: &str,
     confirm_overwrite: bool,
 ) -> Result<()> {
-    sqlx::query("INSERT OR IGNORE INTO auto_runs (id, chapter_id, source, confirm_overwrite) VALUES (?, ?, ?, ?)")
+    insert_run_with_options(conn, chapter_id, source, confirm_overwrite, false).await
+}
+
+pub(crate) async fn insert_run_with_options(
+    conn: &mut SqliteConnection,
+    chapter_id: &str,
+    source: &str,
+    confirm_overwrite: bool,
+    fresh_rebuild: bool,
+) -> Result<()> {
+    sqlx::query("INSERT OR IGNORE INTO auto_runs (id, chapter_id, source, confirm_overwrite, fresh_rebuild) VALUES (?, ?, ?, ?, ?)")
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(chapter_id)
         .bind(source)
         .bind(confirm_overwrite)
+        .bind(fresh_rebuild)
         .execute(conn)
         .await?;
     Ok(())
@@ -233,12 +260,13 @@ async fn preflight(pool: &SqlitePool, chapter: &Chapter, series: &Series) -> Res
 }
 
 /// Steps 2–4. Pages that already have panels, text or a cleaned image are left as they are,
-/// so manual corrections survive and a resumed run does not repeat work.
+/// so manual corrections survive and a resumed run does not repeat work unless `fresh_rebuild` is set.
 async fn prepare_pages(
     ws: &Workspace,
     engine: &JobEngine,
     chapter: &Chapter,
     series: &Series,
+    fresh_rebuild: bool,
     progress: &Progress<'_>,
 ) -> Result<()> {
     let pool = progress.pool;
@@ -246,18 +274,20 @@ async fn prepare_pages(
     let pages = db::list_pages(pool, &chapter.id, ws.root()).await?;
     let total = pages.len();
     // Changing panels or text after AI Vision would invalidate results that were already paid for.
-    let analysed = step_was_done(pool, &chapter.id, PipelineStep::VisionScene, None).await?
-        || !db::list_script_segments(pool, &chapter.id)
-            .await?
-            .is_empty();
+    let analysed = !fresh_rebuild
+        && (step_was_done(pool, &chapter.id, PipelineStep::VisionScene, None).await?
+            || !db::list_script_segments(pool, &chapter.id)
+                .await?
+                .is_empty());
 
     if automation.split_panels && !analysed {
         use futures_util::stream::{self, StreamExt};
         let mut to_split = Vec::new();
         for (n, page) in pages.iter().enumerate() {
-            if db::list_panels(pool, &page.id).await?.is_empty()
-                && !step_was_done(pool, &chapter.id, PipelineStep::PanelSplit, Some(&page.id))
-                    .await?
+            if fresh_rebuild
+                || (db::list_panels(pool, &page.id).await?.is_empty()
+                    && !step_was_done(pool, &chapter.id, PipelineStep::PanelSplit, Some(&page.id))
+                        .await?)
             {
                 to_split.push((n, page.id.clone()));
             }
@@ -290,14 +320,15 @@ async fn prepare_pages(
             progress
                 .step("ocr", format!("Trang {}/{total}", n + 1))
                 .await?;
-            if db::list_text_regions(pool, &page.id).await?.is_empty()
-                && !step_was_done(
-                    pool,
-                    &chapter.id,
-                    PipelineStep::TextDetectOcr,
-                    Some(&page.id),
-                )
-                .await?
+            if fresh_rebuild
+                || (db::list_text_regions(pool, &page.id).await?.is_empty()
+                    && !step_was_done(
+                        pool,
+                        &chapter.id,
+                        PipelineStep::TextDetectOcr,
+                        Some(&page.id),
+                    )
+                    .await?)
             {
                 detect_page_text_ocr(pool, ws, engine, &page.id, lang).await?;
             }
@@ -308,7 +339,7 @@ async fn prepare_pages(
             .step("inpaint", format!("Trang {}/{total}", n + 1))
             .await?;
         let paths = page_artifact_paths(ws, page);
-        if !paths.clean_path.exists()
+        if (fresh_rebuild || !paths.clean_path.exists())
             && (paths.auto_mask_path.exists() || paths.user_mask_path.exists())
         {
             inpaint_page_clean(pool, ws, engine, &page.id, false, INPAINT_TILE).await?;
@@ -355,15 +386,17 @@ async fn narration_is_complete(
 }
 
 /// Keeps a timeline that still matches the script and audio (it may hold manual edits);
-/// otherwise builds one and applies the saved render settings.
+/// otherwise (or when `fresh_rebuild` is set) builds a new one and applies the saved render settings.
 async fn prepare_timeline(
     ws: &Workspace,
     chapter_id: &str,
     automation: &AutomationSettings,
+    fresh_rebuild: bool,
     progress: &mut Progress<'_>,
 ) -> Result<()> {
     let pool = progress.pool;
-    if let Ok(Some(existing)) = load_chapter_timeline(pool, ws, chapter_id).await
+    if !fresh_rebuild
+        && let Ok(Some(existing)) = load_chapter_timeline(pool, ws, chapter_id).await
         && validate_timeline_sources(pool, ws, &existing).await.is_ok()
     {
         return progress
@@ -425,27 +458,157 @@ async fn prepare_timeline(
     Ok(())
 }
 
+/// Clears all derived chapter artifacts (panels, OCR, masks/clean images, Vision/translation,
+/// this chapter's story memory, script, TTS audio, timeline, thumbnails and old renders) so a
+/// fresh rebuild starts cleanly from the original imported pages. Earlier chapters' memories,
+/// series character profiles, glossary, and API call history are preserved.
+pub async fn reset_chapter_for_fresh_rebuild(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+) -> Result<Vec<String>> {
+    let (chapter, series) = load_chapter_and_series(pool, chapter_id).await?;
+    let old_audio_files: Vec<String> = sqlx::query_scalar(
+        "SELECT audio_file FROM script_segments WHERE chapter_id = ? AND audio_file IS NOT NULL",
+    )
+    .bind(chapter_id)
+    .fetch_all(pool)
+    .await?;
+    let tts_prefixes: Vec<String> = old_audio_files
+        .iter()
+        .filter_map(|path| {
+            let stem = Path::new(path).file_stem()?.to_str()?;
+            let key12 = stem.rsplit('_').next()?;
+            (key12.len() == 12 && key12.chars().all(|c| c.is_ascii_hexdigit()))
+                .then(|| key12.to_string())
+        })
+        .collect();
+
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query("DELETE FROM script_segments WHERE chapter_id = ?")
+        .bind(chapter_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM visual_decisions WHERE chapter_id = ?")
+        .bind(chapter_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM text_regions WHERE page_id IN (SELECT id FROM pages WHERE chapter_id = ?)")
+        .bind(chapter_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM panels WHERE page_id IN (SELECT id FROM pages WHERE chapter_id = ?)")
+        .bind(chapter_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM story_memories WHERE chapter_id = ?")
+        .bind(chapter_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE jobs SET status = 'cancelled', error = 'Đặt lại để tạo mới toàn bộ video từ đầu.' WHERE chapter_id = ? AND status IN ('succeeded', 'stale') AND step <> 'import'",
+    )
+    .bind(chapter_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE chapters SET summary = '', story_revision = story_revision + 1, script_story_revision = 0, updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(chapter_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let mut warnings = Vec::new();
+    let chapter_dir = ws.chapter_dir(&series.slug, &db::slugify(&chapter.number));
+    for sub in ["clean", "masks", "ai", "audio", "render/parts", "render/thumbnails"] {
+        let dir = chapter_dir.join(sub);
+        if dir.exists()
+            && let Err(error) = std::fs::remove_dir_all(&dir)
+        {
+            warnings.push(format!(
+                "Không xóa được hết dữ liệu cũ ở {}: {error}",
+                dir.display()
+            ));
+        }
+    }
+    let timeline_path = chapter_dir.join("render").join("timeline.json");
+    if timeline_path.exists() {
+        std::fs::remove_file(&timeline_path).with_context(|| {
+            format!(
+                "Không xóa được timeline cũ ở {}",
+                timeline_path.display()
+            )
+        })?;
+    }
+    for file in ["final_1080p.mp4", "preview_540p.mp4", "thumbnail.jpg", "publish.json"] {
+        let path = chapter_dir.join("render").join(file);
+        if path.exists()
+            && let Err(error) = std::fs::remove_file(&path)
+        {
+            warnings.push(format!(
+                "Không xóa được file cũ {} (sẽ ghi đè khi dựng lại): {error}",
+                path.display()
+            ));
+        }
+    }
+    ws.ensure_chapter_dirs(&series.slug, &db::slugify(&chapter.number))?;
+
+    let tts_cache_dir = ws.cache_dir().join("tts");
+    if tts_cache_dir.exists()
+        && !tts_prefixes.is_empty()
+        && let Ok(entries) = std::fs::read_dir(&tts_cache_dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && tts_prefixes.iter().any(|p| stem.starts_with(p))
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    Ok(warnings)
+}
+
 /// Runs every remaining step of a chapter and returns the 1080p video path.
 async fn produce_chapter(
     ws: &Workspace,
     engine: &JobEngine,
     chapter_id: &str,
     confirm_overwrite: bool,
+    fresh_rebuild: bool,
+    previous_step: &str,
     progress: &mut Progress<'_>,
 ) -> Result<String> {
     let pool = progress.pool;
     progress.step("preflight", "Kiểm tra cấu hình").await?;
-    let (chapter, series) = load_chapter_and_series(pool, chapter_id).await?;
+    let (mut chapter, series) = load_chapter_and_series(pool, chapter_id).await?;
     preflight(pool, &chapter, &series).await?;
     let project = &series.project_settings;
 
-    prepare_pages(ws, engine, &chapter, &series, progress).await?;
+    let needs_reset = fresh_rebuild && matches!(previous_step, "" | "preflight" | "reset");
+    if needs_reset {
+        progress.step("reset", "Xóa dữ liệu cũ của chương").await?;
+        for warning in reset_chapter_for_fresh_rebuild(pool, ws, chapter_id).await? {
+            progress.warn(warning).await?;
+        }
+        chapter = load_chapter_and_series(pool, chapter_id).await?.0;
+    }
+    let run_mode = if needs_reset {
+        RunMode::All
+    } else {
+        RunMode::MissingOnly
+    };
+
+    prepare_pages(ws, engine, &chapter, &series, needs_reset, progress).await?;
 
     progress.step("vision", "AI hiểu ảnh và dịch theo từng lô").await?;
-    run_vision_translate_chapter(pool, ws, engine, chapter_id, RunMode::MissingOnly).await?;
+    run_vision_translate_chapter(pool, ws, engine, chapter_id, run_mode).await?;
 
     progress.step("script", "Viết kịch bản và tạo giọng song song").await?;
-    if narration_is_complete(pool, ws, chapter_id).await? {
+    if !needs_reset && narration_is_complete(pool, ws, chapter_id).await? {
         progress.warn("Giữ kịch bản đã có.").await?;
     } else {
         crate::flow::generate_script_with_speech(
@@ -456,8 +619,8 @@ async fn produce_chapter(
             chapter
                 .target_minutes
                 .unwrap_or(project.automation.target_minutes),
-            RunMode::MissingOnly,
-            confirm_overwrite,
+            run_mode,
+            confirm_overwrite || needs_reset,
             &project.tts,
         )
         .await?;
@@ -479,7 +642,7 @@ async fn produce_chapter(
     }
 
     progress.step("timeline", "Dựng timeline").await?;
-    prepare_timeline(ws, chapter_id, &project.automation, progress).await?;
+    prepare_timeline(ws, chapter_id, &project.automation, needs_reset, progress).await?;
 
     progress.step("render", "Render video 1080p").await?;
     let rendered = render_chapter_video(pool, ws, engine, chapter_id, false).await?;
@@ -550,6 +713,8 @@ struct ClaimedProduction {
     run_id: String,
     chapter_id: String,
     confirm_overwrite: bool,
+    fresh_rebuild: bool,
+    previous_step: String,
     token: CancellationToken,
     _operation: ChapterOperationGuard,
     _active: ActiveProduction,
@@ -572,7 +737,25 @@ impl Automation {
 
     /// Queues a chapter requested by the user.
     pub async fn start_run(&self, chapter_id: &str, confirm_overwrite: bool) -> Result<AutoRun> {
-        let run = enqueue_run(&self.pool, chapter_id, SOURCE_QUICK, confirm_overwrite).await?;
+        self.start_run_with_options(chapter_id, confirm_overwrite, false)
+            .await
+    }
+
+    /// Queues a chapter requested by the user, optionally forcing a fresh rebuild from scratch.
+    pub async fn start_run_with_options(
+        &self,
+        chapter_id: &str,
+        confirm_overwrite: bool,
+        fresh_rebuild: bool,
+    ) -> Result<AutoRun> {
+        let run = enqueue_run_with_options(
+            &self.pool,
+            chapter_id,
+            SOURCE_QUICK,
+            confirm_overwrite,
+            fresh_rebuild,
+        )
+        .await?;
         self.wake.notify_one();
         Ok(run)
     }
@@ -614,8 +797,8 @@ impl Automation {
         let _dispatch = self.dispatch_lock.lock().await;
         // Only the head of each series can start. A busy/manual chapter must not hold up
         // unrelated series, nor let later chapters of its own series overtake it.
-        let candidates: Vec<(String, String, bool, String)> = sqlx::query_as(
-            "SELECT r.id, r.chapter_id, r.confirm_overwrite, c.series_id
+        let candidates: Vec<(String, String, bool, bool, String, String)> = sqlx::query_as(
+            "SELECT r.id, r.chapter_id, r.confirm_overwrite, r.fresh_rebuild, r.step, c.series_id
              FROM auto_runs r JOIN chapters c ON c.id = r.chapter_id
              WHERE r.status = 'queued'
                AND NOT EXISTS (
@@ -630,7 +813,7 @@ impl Automation {
         )
         .fetch_all(&self.pool)
         .await?;
-        for (run_id, chapter_id, confirm_overwrite, series_id) in candidates {
+        for (run_id, chapter_id, confirm_overwrite, fresh_rebuild, previous_step, series_id) in candidates {
             let Ok(operation) = self
                 .engine
                 .try_begin_chapter_operation(&chapter_id, "tạo video tự động")
@@ -666,6 +849,8 @@ impl Automation {
                     run_id,
                     chapter_id,
                     confirm_overwrite,
+                    fresh_rebuild,
+                    previous_step,
                     token,
                     _operation: operation,
                     _active: active,
@@ -799,6 +984,8 @@ impl Automation {
                 &self.engine,
                 chapter_id,
                 run.confirm_overwrite,
+                run.fresh_rebuild,
+                &run.previous_step,
                 &mut progress,
             );
             tokio::pin!(work);

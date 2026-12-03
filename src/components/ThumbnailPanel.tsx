@@ -4,7 +4,16 @@ import { Check, FolderOpen, ImagePlus, Loader2, WandSparkles } from "lucide-reac
 import { isTauriRuntime, tauriApi, toAssetUrl, type ThumbnailEditor, type ThumbnailSet } from "../lib/tauriApi";
 import { ImagePreview } from "./ImagePreview";
 
-export function ThumbnailPanel({ chapterId, refreshToken }: { chapterId: string; refreshToken: number }) {
+export interface ThumbnailPanelProps {
+  chapterId?: string;
+  compilationId?: string;
+  refreshToken?: number;
+  onUpdated?: (set: ThumbnailSet) => void;
+}
+
+export function ThumbnailPanel({ chapterId, compilationId, refreshToken = 0, onUpdated }: ThumbnailPanelProps) {
+  const isCompilation = !!compilationId;
+  const targetId = compilationId ?? chapterId ?? "";
   const [editor, setEditor] = useState<ThumbnailEditor | null>(null);
   const [generated, setGenerated] = useState<ThumbnailSet | null>(null);
   const [title, setTitle] = useState("");
@@ -20,9 +29,12 @@ export function ThumbnailPanel({ chapterId, refreshToken }: { chapterId: string;
 
   useEffect(() => {
     let active = true;
-    if (!isTauriRuntime()) { setLoading(false); return; }
+    if (!isTauriRuntime() || !targetId) { setLoading(false); return; }
     setLoading(true);
-    tauriApi.getChapterThumbnails(chapterId).then((data) => {
+    const req = isCompilation
+      ? tauriApi.getCompilationThumbnails(targetId)
+      : tauriApi.getChapterThumbnails(targetId);
+    req.then((data) => {
       if (!active) return;
       setEditor(data);
       setGenerated(data.generated);
@@ -35,30 +47,41 @@ export function ThumbnailPanel({ chapterId, refreshToken }: { chapterId: string;
     }).catch((error) => { if (active) setNotice(`Không tải được thumbnail: ${String(error)}`); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [chapterId, refreshToken]);
+  }, [isCompilation, targetId, refreshToken]);
 
   const handleGenerate = async () => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime() || !targetId) return;
     setBusy(true);
     setNotice(null);
     try {
-      const result = await tauriApi.generateChapterThumbnails(chapterId, title, badge, sourceIds);
+      const result = isCompilation
+        ? await tauriApi.generateCompilationThumbnails(targetId, title, badge, sourceIds)
+        : await tauriApi.generateChapterThumbnails(targetId, title, badge, sourceIds);
       setGenerated(result);
       setTitle(result.title);
       setBadge(result.badge);
       setSourceIds(result.source_ids);
       setNotice("Đã tạo 3 phương án. Chọn ảnh chính để dùng khi đăng video; các phương án còn lại có thể dùng thử A/B.");
+      onUpdated?.(result);
     } catch (error) {
       setNotice(`Chưa tạo được thumbnail: ${String(error)}`);
     } finally { setBusy(false); }
   };
 
   const handleSelect = async (id: string) => {
+    if (!targetId) return;
     setBusy(true);
     try {
-      const result = await tauriApi.selectChapterThumbnail(chapterId, id);
+      const result = isCompilation
+        ? await tauriApi.selectCompilationThumbnail(targetId, id)
+        : await tauriApi.selectChapterThumbnail(targetId, id);
       setGenerated(result);
-      setNotice("Đã lưu ảnh chính thành render/thumbnail.jpg.");
+      setNotice(
+        isCompilation
+          ? "Đã lưu ảnh chính thành thumbnail.jpg của tập gộp."
+          : "Đã lưu ảnh chính thành render/thumbnail.jpg."
+      );
+      onUpdated?.(result);
     } catch (error) { setNotice(`Không chọn được ảnh: ${String(error)}`); }
     finally { setBusy(false); }
   };
@@ -66,13 +89,20 @@ export function ThumbnailPanel({ chapterId, refreshToken }: { chapterId: string;
   return <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
     <div className="flex flex-wrap items-start justify-between gap-3">
       <div>
-        <h3 className="flex items-center gap-2 text-sm font-semibold text-white"><ImagePlus className="h-4 w-4 text-indigo-400" />Thumbnail YouTube</h3>
-        <p className="mt-1 max-w-3xl text-xs text-zinc-400">Ghép ảnh từ truyện, chữ tiếng Việt viền đậm, 3 bố cục để chọn. App tự tạo khi xuất video 1080p và giữ ảnh bạn đã chọn.</p>
+        <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
+          <ImagePlus className="h-4 w-4 text-indigo-400" />
+          {isCompilation ? "Thumbnail / Banner tập gộp YouTube" : "Thumbnail YouTube"}
+        </h3>
+        <p className="mt-1 max-w-3xl text-xs text-zinc-400">
+          {isCompilation
+            ? "Ghép ảnh từ các chương trong tập gộp, chữ tiếng Việt viền đậm, 3 bố cục để chọn."
+            : "Ghép ảnh từ truyện, chữ tiếng Việt viền đậm, 3 bố cục để chọn. App tự tạo khi xuất video 1080p và giữ ảnh bạn đã chọn."}
+        </p>
       </div>
       <span className="rounded-md border border-emerald-500/20 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-300">3840×2160 · 16:9 · JPG · &lt;2 MB</span>
     </div>
     {notice && <p role="status" className="mt-3 rounded-lg border border-indigo-500/20 bg-indigo-500/10 p-3 text-xs text-indigo-200">{notice}</p>}
-    {loading ? <p className="mt-4 flex items-center gap-2 text-xs text-zinc-400"><Loader2 className="h-4 w-4 animate-spin" />Đang tải ảnh của chương…</p> : <>
+    {loading ? <p className="mt-4 flex items-center gap-2 text-xs text-zinc-400"><Loader2 className="h-4 w-4 animate-spin" />{isCompilation ? "Đang tải ảnh của tập gộp…" : "Đang tải ảnh của chương…"}</p> : <>
       <fieldset disabled={busy || !editor} className="mt-4 grid gap-3 disabled:opacity-60 md:grid-cols-3">
         <label className="text-xs text-zinc-400 md:col-span-2">Tiêu đề trên ảnh
           <input aria-label="Tiêu đề thumbnail" maxLength={120} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Tên truyện hoặc câu tiêu đề ngắn, đúng nội dung video" className="mt-1.5 w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none" />
@@ -86,7 +116,7 @@ export function ThumbnailPanel({ chapterId, refreshToken }: { chapterId: string;
         <button type="button" onClick={() => setShowSources(!showSources)} disabled={busy || !editor?.sources.length} className="rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-40">{showSources ? "Ẩn ảnh nguồn" : "Chọn ảnh truyện"}</button>
         <span className="text-xs text-zinc-500">{sourceIds.length ? `Đã chọn ${sourceIds.length}/3 khung · Khung 1 là ảnh chính` : "Tự chọn khung theo độ rõ, màu sắc và bố cục"}</span>
       </div>
-      {editor && editor.sources.length === 0 && <p className="mt-3 text-xs text-amber-300">Chương chưa có ảnh phù hợp. Nhập ảnh truyện và giữ lại ít nhất một trang hoặc khung trước khi tạo thumbnail.</p>}
+      {editor && editor.sources.length === 0 && <p className="mt-3 text-xs text-amber-300">{isCompilation ? "Tập gộp chưa có ảnh phù hợp. Hãy đảm bảo các chương trong tập đã có ảnh truyện." : "Chương chưa có ảnh phù hợp. Nhập ảnh truyện và giữ lại ít nhất một trang hoặc khung trước khi tạo thumbnail."}</p>}
       {showSources && editor && <div className="mt-4 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400"><span>Chọn tối đa 3 khung; ảnh được crop từ phần truyện đã giữ lại.</span><button type="button" disabled={busy} onClick={() => setSourceIds([])} className="text-indigo-300 hover:text-indigo-200 disabled:opacity-40">Để app tự chọn</button></div>
         <div className="grid grid-cols-3 gap-2 lg:grid-cols-6">{editor.sources.slice(0, visibleCount).map((source) => {

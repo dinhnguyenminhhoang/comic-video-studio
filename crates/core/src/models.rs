@@ -646,6 +646,8 @@ pub struct AutoRun {
     pub status: JobStatus,
     pub step: String,
     pub detail: String,
+    #[serde(default)]
+    pub fresh_rebuild: bool,
     pub error: Option<String>,
     pub warnings: Vec<String>,
     pub video_path: Option<String>,

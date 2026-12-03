@@ -534,6 +534,19 @@ async fn renders_intro_and_outro_cards_with_cached_parts_and_shifted_srt() {
     pipeline_core::timeline::validate_timeline_sources(&fixture.pool, &fixture.ws, &fixture.timeline)
         .await
         .unwrap();
+
+    let render_dir = PathBuf::from(&third.output_abs_path).parent().unwrap().to_path_buf();
+    let meta = pipeline_core::render::load_render_meta(&render_dir)
+        .expect("render_meta.json should exist after final render");
+    assert_eq!(meta.intro_ms, 1200);
+    assert_eq!(meta.body_ms, 1000);
+    assert_eq!(meta.outro_ms, 1200);
+    assert_eq!(meta.total_ms, 3400);
+    assert!(meta.intro_part.is_some());
+    assert!(!meta.body_parts.is_empty());
+    assert!(meta.outro_part.is_some());
+    assert!(!meta.has_bgm);
+
     fixture.close().await;
 }
 

@@ -4,8 +4,8 @@ use super::auth::{
     refresh_access_token, saved_connection,
 };
 use super::{
-    PublishDocument, THUMBNAIL_FILE, VIDEO_FILE, api_error_message, load_publish_document,
-    validate_for_upload,
+    PublishDocument, THUMBNAIL_FILE, VIDEO_FILE, api_error_message,
+    load_compilation_publish_document, load_publish_document, validate_for_upload,
 };
 use crate::db::SqlitePool;
 use crate::job::{JobEngine, JobError, ResourceKind, is_transient_error};
@@ -47,20 +47,31 @@ pub struct YoutubeUploadResult {
 
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
+fn compilation_active_key(compilation_id: &str) -> String {
+    format!("compilation:{compilation_id}")
+}
+
 pub fn is_uploading(chapter_id: &str) -> bool {
     ACTIVE.lock().unwrap().contains(chapter_id)
 }
 
-/// One upload per chapter at a time, released even when the future is dropped.
+pub fn is_uploading_compilation(compilation_id: &str) -> bool {
+    ACTIVE
+        .lock()
+        .unwrap()
+        .contains(&compilation_active_key(compilation_id))
+}
+
+/// One upload per target at a time, released even when the future is dropped.
 struct ActiveUpload(String);
 
 impl ActiveUpload {
-    fn claim(chapter_id: &str) -> Result<Self> {
+    fn claim(key: &str, busy_message: &str) -> Result<Self> {
         ensure!(
-            ACTIVE.lock().unwrap().insert(chapter_id.to_string()),
-            "Chương này đang được tải lên YouTube."
+            ACTIVE.lock().unwrap().insert(key.to_string()),
+            "{busy_message}"
         );
-        Ok(Self(chapter_id.to_string()))
+        Ok(Self(key.to_string()))
     }
 }
 
@@ -300,13 +311,56 @@ async fn read_session_step(
     }
 }
 
+#[derive(Clone, Copy)]
+enum UploadTarget<'a> {
+    Chapter {
+        chapter_id: &'a str,
+    },
+    Compilation {
+        compilation_id: &'a str,
+        job_chapter_id: &'a str,
+    },
+}
+
+impl<'a> UploadTarget<'a> {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Chapter { .. } => "uploads",
+            Self::Compilation { .. } => "compilation_uploads",
+        }
+    }
+
+    fn owner_column(self) -> &'static str {
+        match self {
+            Self::Chapter { .. } => "chapter_id",
+            Self::Compilation { .. } => "compilation_id",
+        }
+    }
+
+    fn owner_id(self) -> &'a str {
+        match self {
+            Self::Chapter { chapter_id } => chapter_id,
+            Self::Compilation { compilation_id, .. } => compilation_id,
+        }
+    }
+
+    fn job_chapter_id(self) -> &'a str {
+        match self {
+            Self::Chapter { chapter_id } => chapter_id,
+            Self::Compilation { job_chapter_id, .. } => job_chapter_id,
+        }
+    }
+}
+
 struct Upload<'a> {
     pool: &'a SqlitePool,
     engine: &'a JobEngine,
-    chapter_id: &'a str,
+    target: UploadTarget<'a>,
+    item_key: &'a str,
     channel_id: &'a str,
     job_id: &'a str,
-    render_dir: PathBuf,
+    video_path: PathBuf,
+    thumbnail_path: PathBuf,
     document: PublishDocument,
     allow_duplicate: bool,
 }
@@ -329,9 +383,9 @@ impl Upload<'_> {
     fn progress(&self, pct: u8, message: String) {
         self.engine.emit_progress(
             self.job_id,
-            self.chapter_id,
+            self.target.job_chapter_id(),
             PipelineStep::PublishYoutube.as_str(),
-            ITEM_KEY,
+            self.item_key,
             JobStatus::Running,
             pct,
             Some(message),
@@ -340,7 +394,11 @@ impl Upload<'_> {
     }
 
     async fn set_state(&self, upload_id: &str, status: &str, bytes_sent: u64) -> Result<()> {
-        sqlx::query("UPDATE uploads SET status = ?, bytes_sent = ?, updated_at = datetime('now') WHERE id = ?")
+        let sql = format!(
+            "UPDATE {} SET status = ?, bytes_sent = ?, updated_at = datetime('now') WHERE id = ?",
+            self.target.table()
+        );
+        sqlx::query(&sql)
             .bind(status)
             .bind(bytes_sent as i64)
             .bind(upload_id)
@@ -350,7 +408,11 @@ impl Upload<'_> {
     }
 
     async fn set_status(&self, upload_id: &str, status: &str) -> Result<()> {
-        sqlx::query("UPDATE uploads SET status = ?, updated_at = datetime('now') WHERE id = ?")
+        let sql = format!(
+            "UPDATE {} SET status = ?, updated_at = datetime('now') WHERE id = ?",
+            self.target.table()
+        );
+        sqlx::query(&sql)
             .bind(status)
             .bind(upload_id)
             .execute(self.pool)
@@ -379,23 +441,29 @@ impl Upload<'_> {
     }
 
     async fn published_video(&self, fingerprint: &str) -> Result<Option<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT video_id FROM uploads WHERE chapter_id = ? AND file_fingerprint = ? AND status = 'completed' AND video_id IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-        )
-        .bind(self.chapter_id)
-        .bind(fingerprint)
-        .fetch_optional(self.pool)
-        .await?)
+        let sql = format!(
+            "SELECT video_id FROM {} WHERE {} = ? AND file_fingerprint = ? AND status = 'completed' AND video_id IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+            self.target.table(),
+            self.target.owner_column()
+        );
+        Ok(sqlx::query_scalar(&sql)
+            .bind(self.target.owner_id())
+            .bind(fingerprint)
+            .fetch_optional(self.pool)
+            .await?)
     }
 
     async fn open_upload(&self, fingerprint: &str) -> Result<Option<OpenUpload>> {
-        let row = sqlx::query(
-            "SELECT id, status, session_uri, request_hash, channel_id FROM uploads WHERE chapter_id = ? AND file_fingerprint = ? AND status IN ('uploading', 'finalizing') AND session_uri IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-        )
-        .bind(self.chapter_id)
-        .bind(fingerprint)
-        .fetch_optional(self.pool)
-        .await?;
+        let sql = format!(
+            "SELECT id, status, session_uri, request_hash, channel_id FROM {} WHERE {} = ? AND file_fingerprint = ? AND status IN ('uploading', 'finalizing') AND session_uri IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+            self.target.table(),
+            self.target.owner_column()
+        );
+        let row = sqlx::query(&sql)
+            .bind(self.target.owner_id())
+            .bind(fingerprint)
+            .fetch_optional(self.pool)
+            .await?;
         Ok(row.map(|row| OpenUpload {
             id: row.get("id"),
             status: row.get("status"),
@@ -411,13 +479,16 @@ impl Upload<'_> {
         if self.allow_duplicate {
             return Ok(());
         }
-        let unknown: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM uploads WHERE chapter_id = ? AND file_fingerprint = ? AND status = 'unknown'",
-        )
-        .bind(self.chapter_id)
-        .bind(fingerprint)
-        .fetch_one(self.pool)
-        .await?;
+        let sql = format!(
+            "SELECT COUNT(*) FROM {} WHERE {} = ? AND file_fingerprint = ? AND status = 'unknown'",
+            self.target.table(),
+            self.target.owner_column()
+        );
+        let unknown: i64 = sqlx::query_scalar(&sql)
+            .bind(self.target.owner_id())
+            .bind(fingerprint)
+            .fetch_one(self.pool)
+            .await?;
         ensure!(
             unknown == 0,
             "Lần tải trước đã gửi hết file nhưng không nhận được xác nhận. Kiểm tra YouTube Studio; nếu chưa có video, bật “Đăng thêm bản mới” rồi đăng lại."
@@ -501,7 +572,8 @@ impl Upload<'_> {
 
     /// Records a dead session and explains what the user can safely do next.
     async fn close_dead_session(&self, upload_id: &str, detail: &str) -> Result<String> {
-        let status: String = sqlx::query_scalar("SELECT status FROM uploads WHERE id = ?")
+        let sql = format!("SELECT status FROM {} WHERE id = ?", self.target.table());
+        let status: String = sqlx::query_scalar(&sql)
             .bind(upload_id)
             .fetch_one(self.pool)
             .await?;
@@ -515,7 +587,11 @@ impl Upload<'_> {
     }
 
     async fn complete(&self, upload_id: &str, video: &Video, size: u64) -> Result<()> {
-        sqlx::query("UPDATE uploads SET status = 'completed', video_id = ?, privacy = ?, bytes_sent = ?, session_uri = NULL, updated_at = datetime('now') WHERE id = ?")
+        let sql = format!(
+            "UPDATE {} SET status = 'completed', video_id = ?, privacy = ?, bytes_sent = ?, session_uri = NULL, updated_at = datetime('now') WHERE id = ?",
+            self.target.table()
+        );
+        sqlx::query(&sql)
             .bind(&video.id)
             .bind(&video.status.privacy_status)
             .bind(size as i64)
@@ -529,10 +605,9 @@ impl Upload<'_> {
     /// The flags say whether an earlier upload was continued and whether it carries the
     /// metadata that is saved now.
     async fn send_video(&self, api: &mut Api<'_>) -> Result<(String, Video, bool, bool)> {
-        let path = self.render_dir.join(VIDEO_FILE);
-        let mut file = File::open(&path)
+        let mut file = File::open(&self.video_path)
             .await
-            .with_context(|| format!("Không đọc được video {}", path.display()))?;
+            .with_context(|| format!("Không đọc được video {}", self.video_path.display()))?;
         let size = file.metadata().await?.len();
         ensure!(size > 0, "File video rỗng. Hãy render lại.");
         let fingerprint = self.fingerprint(&mut file, size).await?;
@@ -592,9 +667,14 @@ impl Upload<'_> {
 
         let session_uri = api.start_session(&request, notify, size).await?;
         let upload_id = uuid::Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO uploads (id, chapter_id, session_uri, status, file_fingerprint, request_hash, total_bytes, channel_id, title, updated_at) VALUES (?, ?, ?, 'uploading', ?, ?, ?, ?, ?, datetime('now'))")
+        let insert_sql = format!(
+            "INSERT INTO {} (id, {}, session_uri, status, file_fingerprint, request_hash, total_bytes, channel_id, title, updated_at) VALUES (?, ?, ?, 'uploading', ?, ?, ?, ?, ?, datetime('now'))",
+            self.target.table(),
+            self.target.owner_column()
+        );
+        sqlx::query(&insert_sql)
             .bind(&upload_id)
-            .bind(self.chapter_id)
+            .bind(self.target.owner_id())
             .bind(&session_uri)
             .bind(&fingerprint)
             .bind(&request_hash)
@@ -649,10 +729,10 @@ impl Upload<'_> {
         let mut thumbnail_set = false;
         if self.document.upload_thumbnail {
             self.progress(95, "Đang đặt thumbnail".into());
-            match send_thumbnail(&mut api, &video.id, &self.render_dir.join(THUMBNAIL_FILE)).await {
+            match send_thumbnail(&mut api, &video.id, &self.thumbnail_path).await {
                 Ok(()) => {
                     thumbnail_set = true;
-                    mark_thumbnail(self.pool, &upload_id).await?;
+                    mark_thumbnail_in(self.pool, self.target.table(), &upload_id).await?;
                 }
                 Err(error) => warnings.push(format!("Chưa đặt được thumbnail: {error:#}")),
             }
@@ -709,7 +789,7 @@ fn request_body(document: &PublishDocument) -> Value {
 async fn send_thumbnail(api: &mut Api<'_>, video_id: &str, path: &Path) -> Result<()> {
     let image = tokio::fs::read(path)
         .await
-        .context("Chưa có render/thumbnail.jpg. Tạo thumbnail ở bước Xuất video")?;
+        .context("Chưa có thumbnail.jpg. Hãy tạo thumbnail trước khi đăng.")?;
     ensure!(
         !image.is_empty() && image.len() as u64 <= MAX_THUMBNAIL_BYTES,
         "Thumbnail phải nhỏ hơn 2 MB"
@@ -748,61 +828,47 @@ async fn send_thumbnail(api: &mut Api<'_>, video_id: &str, path: &Path) -> Resul
     bail!("{hint}{}", api_error_message(status.as_u16(), &body))
 }
 
-async fn mark_thumbnail(pool: &SqlitePool, upload_id: &str) -> Result<()> {
-    sqlx::query("UPDATE uploads SET thumbnail_set = 1, updated_at = datetime('now') WHERE id = ?")
+async fn mark_thumbnail_in(pool: &SqlitePool, table: &str, upload_id: &str) -> Result<()> {
+    let sql = format!("UPDATE {table} SET thumbnail_set = 1, updated_at = datetime('now') WHERE id = ?");
+    sqlx::query(&sql)
         .bind(upload_id)
         .execute(pool)
         .await?;
     Ok(())
 }
 
-/// Publishes with an explicit account and API location.
 #[allow(clippy::too_many_arguments)]
-pub async fn publish_chapter_with(
+async fn execute_upload(
     pool: &SqlitePool,
-    ws: &Workspace,
     engine: &JobEngine,
-    chapter_id: &str,
+    target: UploadTarget<'_>,
+    item_key: &str,
+    video_path: PathBuf,
+    thumbnail_path: PathBuf,
+    document: PublishDocument,
     allow_duplicate: bool,
     config: &ApiConfig,
     credentials: &Credentials,
     channel_id: &str,
 ) -> Result<YoutubeUploadResult> {
-    let _active = ActiveUpload::claim(chapter_id)?;
-    let document = load_publish_document(pool, ws, chapter_id).await?;
-    validate_for_upload(pool, &document).await?;
-    let render_dir = chapter_render_dir(pool, ws, chapter_id).await?;
-    ensure!(
-        render_dir.join(VIDEO_FILE).is_file(),
-        "Chưa có video 1080p. Hãy render ở bước Xuất video trước."
-    );
-    let rendering: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM jobs WHERE chapter_id = ? AND step = ? AND status = 'running'",
-    )
-    .bind(chapter_id)
-    .bind(PipelineStep::TimelineRender.as_str())
-    .fetch_one(pool)
-    .await?;
-    ensure!(
-        rendering == 0,
-        "Chương đang render. Chờ render xong rồi đăng."
-    );
-
+    let job_chapter_id = target.job_chapter_id();
     let job_id = engine
         .enqueue_job(
-            chapter_id,
+            job_chapter_id,
             PipelineStep::PublishYoutube,
-            ITEM_KEY,
+            item_key,
             &sha256_hex(request_body(&document).to_string().as_bytes()),
         )
         .await?;
     let upload = Upload {
         pool,
         engine,
-        chapter_id,
+        target,
+        item_key,
         channel_id,
         job_id: &job_id,
-        render_dir,
+        video_path,
+        thumbnail_path,
         document,
         allow_duplicate,
     };
@@ -810,9 +876,9 @@ pub async fn publish_chapter_with(
     let output = engine
         .execute_job(
             &job_id,
-            chapter_id,
+            job_chapter_id,
             PipelineStep::PublishYoutube,
-            ITEM_KEY,
+            item_key,
             ResourceKind::Api,
             // Never retried as a whole: the transfer retries itself without duplicating videos.
             move |_| async move {
@@ -837,6 +903,56 @@ pub async fn publish_chapter_with(
     serde_json::from_str(&output).context("Không đọc được kết quả upload YouTube")
 }
 
+/// Publishes with an explicit account and API location.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_chapter_with(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    allow_duplicate: bool,
+    config: &ApiConfig,
+    credentials: &Credentials,
+    channel_id: &str,
+) -> Result<YoutubeUploadResult> {
+    let _active = ActiveUpload::claim(chapter_id, "Chương này đang được tải lên YouTube.")?;
+    let document = load_publish_document(pool, ws, chapter_id).await?;
+    validate_for_upload(pool, &document).await?;
+    let render_dir = chapter_render_dir(pool, ws, chapter_id).await?;
+    let video_path = render_dir.join(VIDEO_FILE);
+    let thumbnail_path = render_dir.join(THUMBNAIL_FILE);
+    ensure!(
+        video_path.is_file(),
+        "Chưa có video 1080p. Hãy render ở bước Xuất video trước."
+    );
+    let rendering: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE chapter_id = ? AND step = ? AND status = 'running'",
+    )
+    .bind(chapter_id)
+    .bind(PipelineStep::TimelineRender.as_str())
+    .fetch_one(pool)
+    .await?;
+    ensure!(
+        rendering == 0,
+        "Chương đang render. Chờ render xong rồi đăng."
+    );
+
+    execute_upload(
+        pool,
+        engine,
+        UploadTarget::Chapter { chapter_id },
+        ITEM_KEY,
+        video_path,
+        thumbnail_path,
+        document,
+        allow_duplicate,
+        config,
+        credentials,
+        channel_id,
+    )
+    .await
+}
+
 /// Publishes the chapter's 1080p video to the connected channel using the saved metadata.
 pub async fn publish_chapter(
     pool: &SqlitePool,
@@ -851,6 +967,81 @@ pub async fn publish_chapter(
         ws,
         engine,
         chapter_id,
+        allow_duplicate,
+        &ApiConfig::default(),
+        &credentials,
+        &channel.id,
+    )
+    .await;
+    drop_rejected_token(pool, &credentials, result).await
+}
+
+/// Publishes a compiled multi-chapter video with an explicit account and API location.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_compilation_with(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    compilation_id: &str,
+    allow_duplicate: bool,
+    config: &ApiConfig,
+    credentials: &Credentials,
+    channel_id: &str,
+) -> Result<YoutubeUploadResult> {
+    let _active = ActiveUpload::claim(
+        &compilation_active_key(compilation_id),
+        "Tập gộp này đang được tải lên YouTube.",
+    )?;
+    let compilation = crate::compilation::get_compilation(pool, compilation_id).await?;
+    ensure!(
+        compilation.status != "merging",
+        "Tập gộp đang ghép video. Chờ ghép xong rồi đăng."
+    );
+    let document = load_compilation_publish_document(pool, ws, compilation_id).await?;
+    validate_for_upload(pool, &document).await?;
+    let comp_dir = crate::compilation::compilation_dir(pool, ws, &compilation).await?;
+    let video_path = crate::compilation::compilation_video_path(pool, ws, &compilation).await?;
+    let thumbnail_path = comp_dir.join(THUMBNAIL_FILE);
+    ensure!(
+        video_path.is_file(),
+        "Chưa có video tập gộp. Hãy ghép video trước khi đăng."
+    );
+    let job_chapter_id = crate::compilation::anchor_chapter_id(pool, &compilation).await?;
+    let item_key = format!("compilation_upload:{compilation_id}");
+
+    execute_upload(
+        pool,
+        engine,
+        UploadTarget::Compilation {
+            compilation_id,
+            job_chapter_id: &job_chapter_id,
+        },
+        &item_key,
+        video_path,
+        thumbnail_path,
+        document,
+        allow_duplicate,
+        config,
+        credentials,
+        channel_id,
+    )
+    .await
+}
+
+/// Publishes the compiled video to the connected channel using the saved metadata.
+pub async fn publish_compilation(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    compilation_id: &str,
+    allow_duplicate: bool,
+) -> Result<YoutubeUploadResult> {
+    let (credentials, channel) = saved_connection(pool).await?;
+    let result = publish_compilation_with(
+        pool,
+        ws,
+        engine,
+        compilation_id,
         allow_duplicate,
         &ApiConfig::default(),
         &credentials,
@@ -895,7 +1086,7 @@ pub async fn set_video_thumbnail_with(
         .join(THUMBNAIL_FILE);
     let mut api = Api::new(config, credentials)?;
     send_thumbnail(&mut api, video_id, &path).await?;
-    mark_thumbnail(pool, &upload_id).await
+    mark_thumbnail_in(pool, "uploads", &upload_id).await
 }
 
 pub async fn set_video_thumbnail(
@@ -909,6 +1100,51 @@ pub async fn set_video_thumbnail(
         pool,
         ws,
         chapter_id,
+        video_id,
+        &ApiConfig::default(),
+        &credentials,
+    )
+    .await;
+    drop_rejected_token(pool, &credentials, result).await
+}
+
+/// Sends the selected thumbnail again to a video a compilation uploaded earlier.
+pub async fn set_compilation_thumbnail_with(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    compilation_id: &str,
+    video_id: &str,
+    config: &ApiConfig,
+    credentials: &Credentials,
+) -> Result<()> {
+    let upload_id: String = sqlx::query_scalar(
+        "SELECT id FROM compilation_uploads WHERE compilation_id = ? AND video_id = ? AND status = 'completed' ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(compilation_id)
+    .bind(video_id)
+    .fetch_optional(pool)
+    .await?
+    .context("Video này không thuộc lịch sử đăng của tập gộp.")?;
+    let compilation = crate::compilation::get_compilation(pool, compilation_id).await?;
+    let path = crate::compilation::compilation_dir(pool, ws, &compilation)
+        .await?
+        .join(THUMBNAIL_FILE);
+    let mut api = Api::new(config, credentials)?;
+    send_thumbnail(&mut api, video_id, &path).await?;
+    mark_thumbnail_in(pool, "compilation_uploads", &upload_id).await
+}
+
+pub async fn set_compilation_thumbnail(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    compilation_id: &str,
+    video_id: &str,
+) -> Result<()> {
+    let (credentials, _) = saved_connection(pool).await?;
+    let result = set_compilation_thumbnail_with(
+        pool,
+        ws,
+        compilation_id,
         video_id,
         &ApiConfig::default(),
         &credentials,

@@ -18,6 +18,7 @@ import {
   isTauriRuntime,
   tauriApi,
   toAssetUrl,
+  type Compilation,
   type FfmpegCapabilities,
   type GoogleDriveStatus,
   type GoogleDriveUploadResult,
@@ -62,7 +63,16 @@ export function TimelineView() {
 }
 
 function ChapterTimelineView() {
-  const { selectedChapterId } = useAppStore();
+  const {
+    selectedChapterId,
+    selectedSeriesId,
+    selectedCompilationId,
+    setSelectedCompilationId,
+    setPublishMode,
+    setActiveTab,
+  } = useAppStore();
+  const [compilations, setCompilations] = useState<Compilation[]>([]);
+  const [bannerMode, setBannerMode] = useState<"chapter" | "compilation">("chapter");
   const [timeline, setTimeline] = useState<TimelineDocument | null>(null);
   const [chapterPageCount, setChapterPageCount] = useState<number>(0);
   const [caps, setCaps] = useState<FfmpegCapabilities | null>(null);
@@ -236,6 +246,23 @@ function ChapterTimelineView() {
       setBusy(false);
     }
   };
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    tauriApi
+      .listCompilations()
+      .then((list) => setCompilations(list))
+      .catch(() => {});
+  }, [selectedSeriesId]);
+
+  const seriesCompilations = selectedSeriesId
+    ? compilations.filter((c) => c.series_id === selectedSeriesId)
+    : compilations;
+  const activeCompilation =
+    seriesCompilations.find((c) => c.id === selectedCompilationId) ??
+    seriesCompilations.find((c) => c.status === "succeeded") ??
+    seriesCompilations[0] ??
+    null;
 
   if (!selectedChapterId) {
     return (
@@ -604,7 +631,84 @@ function ChapterTimelineView() {
         </div>
       </div>
 
-      <ThumbnailPanel key={selectedChapterId} chapterId={selectedChapterId} refreshToken={videoVersion} />
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-2.5 text-xs">
+          <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-1">
+            <button
+              type="button"
+              onClick={() => setBannerMode("chapter")}
+              className={`rounded-md px-3 py-1 font-medium transition-colors ${
+                bannerMode === "chapter"
+                  ? "bg-indigo-600 text-white"
+                  : "text-zinc-400 hover:text-zinc-100"
+              }`}
+            >
+              Banner chương lẻ
+            </button>
+            <button
+              type="button"
+              onClick={() => setBannerMode("compilation")}
+              className={`rounded-md px-3 py-1 font-medium transition-colors ${
+                bannerMode === "compilation"
+                  ? "bg-indigo-600 text-white"
+                  : "text-zinc-400 hover:text-zinc-100"
+              }`}
+            >
+              Banner tập gộp ({seriesCompilations.length})
+            </button>
+          </div>
+          {bannerMode === "compilation" && (
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Chọn tập gộp làm banner"
+                value={activeCompilation?.id ?? ""}
+                onChange={(e) => setSelectedCompilationId(e.target.value || null)}
+                disabled={seriesCompilations.length === 0}
+                className="max-w-xs rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 disabled:opacity-50"
+              >
+                {seriesCompilations.length === 0 && (
+                  <option value="">Chưa có tập gộp</option>
+                )}
+                {seriesCompilations.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.from_number === c.to_number
+                      ? `Chương ${c.from_number}`
+                      : `Chương ${c.from_number}–${c.to_number}`}
+                  </option>
+                ))}
+              </select>
+              {activeCompilation && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedCompilationId(activeCompilation.id);
+                    setPublishMode("compilation");
+                    setActiveTab("publish");
+                  }}
+                  className="rounded-md border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-xs font-medium text-indigo-200 hover:bg-indigo-500/20"
+                >
+                  Sang Bước 10 · Đăng tập gộp
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {bannerMode === "compilation" ? (
+          activeCompilation ? (
+            <ThumbnailPanel
+              key={`timeline-comp:${activeCompilation.id}`}
+              compilationId={activeCompilation.id}
+            />
+          ) : (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 text-xs text-zinc-400">
+              Bộ truyện này chưa có tập gộp nào. Hãy gộp video ở mục Tiến trình tự động trước.
+            </div>
+          )
+        ) : (
+          <ThumbnailPanel key={selectedChapterId} chapterId={selectedChapterId} refreshToken={videoVersion} />
+        )}
+      </div>
 
       {/* Segment timeline tracks */}
       {timeline && (

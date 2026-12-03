@@ -218,6 +218,19 @@ pub(crate) async fn validate_for_upload(pool: &SqlitePool, doc: &PublishDocument
     Ok(())
 }
 
+fn map_upload_row(row: &sqlx::sqlite::SqliteRow) -> YoutubeUploadRecord {
+    YoutubeUploadRecord {
+        video_id: row.get("video_id"),
+        status: row.get("status"),
+        title: row.get("title"),
+        privacy: row.get("privacy"),
+        bytes_sent: row.get("bytes_sent"),
+        total_bytes: row.get("total_bytes"),
+        thumbnail_set: row.get("thumbnail_set"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
 async fn default_document(pool: &SqlitePool, chapter_id: &str) -> Result<PublishDocument> {
     let chapter = get_chapter_by_id(pool, chapter_id)
         .await?
@@ -238,6 +251,54 @@ async fn default_document(pool: &SqlitePool, chapter_id: &str) -> Result<Publish
     })
 }
 
+async fn default_compilation_document(
+    pool: &SqlitePool,
+    compilation_id: &str,
+) -> Result<PublishDocument> {
+    let compilation = crate::compilation::get_compilation(pool, compilation_id).await?;
+    let series = get_series_by_id(pool, &compilation.series_id)
+        .await?
+        .context("Không tìm thấy bộ truyện.")?;
+    let range_label =
+        crate::compilation::range_label(&compilation.from_number, &compilation.to_number);
+    let mut descriptions = Vec::new();
+    for cid in &compilation.chapter_ids {
+        let Some(chapter) = get_chapter_by_id(pool, cid).await? else {
+            continue;
+        };
+        let summary = chapter.summary.trim();
+        if summary.is_empty() {
+            continue;
+        }
+        if compilation.chapter_ids.len() == 1 {
+            descriptions.push(summary.to_string());
+        } else {
+            descriptions.push(format!("Chương {}: {}", chapter.number, summary));
+        }
+    }
+    let fitted = fit_metadata(ChapterMetadataSuggestion {
+        title: format!("{} - {}", series.name, range_label),
+        description: descriptions.join("\n\n"),
+        tags: vec![series.name],
+    });
+    Ok(PublishDocument {
+        title: fitted.title,
+        description: fitted.description,
+        tags: fitted.tags,
+        ..PublishDocument::default()
+    })
+}
+
+fn read_publish_file(path: &std::path::Path) -> Result<Option<PublishDocument>> {
+    match std::fs::read(path) {
+        Ok(raw) => serde_json::from_slice(&raw)
+            .map(Some)
+            .with_context(|| format!("File {} bị hỏng. Sửa hoặc xóa file này.", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("Không đọc được publish.json"),
+    }
+}
+
 /// The saved metadata, or a starting point built from the chapter.
 pub async fn load_publish_document(
     pool: &SqlitePool,
@@ -247,13 +308,25 @@ pub async fn load_publish_document(
     let path = chapter_render_dir(pool, ws, chapter_id)
         .await?
         .join(PUBLISH_FILE);
-    match std::fs::read(&path) {
-        Ok(raw) => serde_json::from_slice(&raw)
-            .with_context(|| format!("File {} bị hỏng. Sửa hoặc xóa file này.", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            default_document(pool, chapter_id).await
-        }
-        Err(error) => Err(error).context("Không đọc được publish.json"),
+    match read_publish_file(&path)? {
+        Some(doc) => Ok(doc),
+        None => default_document(pool, chapter_id).await,
+    }
+}
+
+/// The saved metadata, or a starting point built from the compilation's chapters.
+pub async fn load_compilation_publish_document(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    compilation_id: &str,
+) -> Result<PublishDocument> {
+    let compilation = crate::compilation::get_compilation(pool, compilation_id).await?;
+    let path = crate::compilation::compilation_dir(pool, ws, &compilation)
+        .await?
+        .join(PUBLISH_FILE);
+    match read_publish_file(&path)? {
+        Some(doc) => Ok(doc),
+        None => default_compilation_document(pool, compilation_id).await,
     }
 }
 
@@ -265,6 +338,20 @@ pub async fn save_publish_document(
 ) -> Result<()> {
     validate_draft(document)?;
     let path = chapter_render_dir(pool, ws, chapter_id)
+        .await?
+        .join(PUBLISH_FILE);
+    write_atomic(&path, &serde_json::to_vec_pretty(document)?)
+}
+
+pub async fn save_compilation_publish_document(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    compilation_id: &str,
+    document: &PublishDocument,
+) -> Result<()> {
+    validate_draft(document)?;
+    let compilation = crate::compilation::get_compilation(pool, compilation_id).await?;
+    let path = crate::compilation::compilation_dir(pool, ws, &compilation)
         .await?
         .join(PUBLISH_FILE);
     write_atomic(&path, &serde_json::to_vec_pretty(document)?)
@@ -300,20 +387,42 @@ pub async fn get_publish_state(
         }),
         thumbnail_abs_path: non_empty_file(&thumbnail_path)
             .map(|_| thumbnail_path.display().to_string()),
-        uploads: rows
-            .iter()
-            .map(|row| YoutubeUploadRecord {
-                video_id: row.get("video_id"),
-                status: row.get("status"),
-                title: row.get("title"),
-                privacy: row.get("privacy"),
-                bytes_sent: row.get("bytes_sent"),
-                total_bytes: row.get("total_bytes"),
-                thumbnail_set: row.get("thumbnail_set"),
-                updated_at: row.get("updated_at"),
-            })
-            .collect(),
+        uploads: rows.iter().map(map_upload_row).collect(),
         uploading: upload::is_uploading(chapter_id),
+    })
+}
+
+pub async fn get_compilation_publish_state(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    compilation_id: &str,
+) -> Result<PublishState> {
+    let compilation = crate::compilation::get_compilation(pool, compilation_id).await?;
+    let document = load_compilation_publish_document(pool, ws, compilation_id).await?;
+    let comp_dir = crate::compilation::compilation_dir(pool, ws, &compilation).await?;
+    let video_path = crate::compilation::compilation_video_path(pool, ws, &compilation).await?;
+    let thumbnail_path = comp_dir.join(THUMBNAIL_FILE);
+    let rows = sqlx::query(
+        "SELECT video_id, status, title, privacy, bytes_sent, total_bytes, thumbnail_set, updated_at FROM compilation_uploads WHERE compilation_id = ? ORDER BY rowid DESC",
+    )
+    .bind(compilation_id)
+    .fetch_all(pool)
+    .await?;
+    let video = if compilation.status == "merging" {
+        None
+    } else {
+        non_empty_file(&video_path).map(|size_bytes| PublishVideo {
+            abs_path: video_path.display().to_string(),
+            size_bytes,
+        })
+    };
+    Ok(PublishState {
+        document,
+        video,
+        thumbnail_abs_path: non_empty_file(&thumbnail_path)
+            .map(|_| thumbnail_path.display().to_string()),
+        uploads: rows.iter().map(map_upload_row).collect(),
+        uploading: upload::is_uploading_compilation(compilation_id),
     })
 }
 

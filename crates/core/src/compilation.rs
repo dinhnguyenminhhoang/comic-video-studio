@@ -4,13 +4,16 @@
 use crate::Workspace;
 use crate::automation::{SOURCE_QUICK, SOURCE_TRIGGER, insert_run};
 use crate::db::{self, SqlitePool, slugify};
-use crate::models::{Chapter, JobStatus, PipelineStep, SeriesTrigger, SeriesTriggerConfig};
+use crate::models::{
+    Chapter, JobStatus, PipelineStep, SeriesTrigger, SeriesTriggerConfig, TimelineDocument,
+    VideoCard,
+};
 use crate::video_merge::MergePart;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const MAX_GROUP_SIZE: u32 = 50;
 /// Automatic retries of a stopped group before it waits for the user.
@@ -104,6 +107,62 @@ impl Compilation {
             format!("chương {}–{}", self.from_number, self.to_number)
         }
     }
+}
+
+pub fn range_label(from_number: &str, to_number: &str) -> String {
+    if from_number == to_number {
+        format!("Chương {from_number}")
+    } else {
+        format!("Chương {from_number}–{to_number}")
+    }
+}
+
+/// Resolves the output MP4 path of a compilation (preferring the recorded existing file).
+pub async fn compilation_video_path(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    item: &Compilation,
+) -> Result<PathBuf> {
+    if let Some(ref p) = item.video_path
+        && Path::new(p).is_file()
+    {
+        return Ok(PathBuf::from(p));
+    }
+    output_path(pool, ws, item).await
+}
+
+/// Resolves the working/artifact folder for a compilation without creating it on disk.
+pub async fn compilation_dir(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    item: &Compilation,
+) -> Result<PathBuf> {
+    if let Some(ref p) = item.video_path
+        && Path::new(p).is_file()
+        && let Some(parent) = Path::new(p).parent()
+    {
+        return Ok(parent.to_path_buf());
+    }
+    let output = output_path(pool, ws, item).await?;
+    output
+        .parent()
+        .context("Đường dẫn tập gộp không hợp lệ.")
+        .map(Path::to_path_buf)
+}
+
+/// Picks an existing chapter ID for FK-scoped `jobs` rows belonging to this compilation.
+pub async fn anchor_chapter_id(pool: &SqlitePool, item: &Compilation) -> Result<String> {
+    for cid in &item.chapter_ids {
+        if db::get_chapter_by_id(pool, cid).await?.is_some() {
+            return Ok(cid.clone());
+        }
+    }
+    let fallback: Option<String> =
+        sqlx::query_scalar("SELECT id FROM chapters WHERE series_id = ? ORDER BY rowid ASC LIMIT 1")
+            .bind(&item.series_id)
+            .fetch_optional(pool)
+            .await?;
+    fallback.context("Tập gộp không còn chương nào trong hệ thống để thực hiện tác vụ.")
 }
 
 pub async fn get_compilation(pool: &SqlitePool, id: &str) -> Result<Compilation> {
@@ -486,11 +545,160 @@ pub(crate) enum Readiness {
     Ready(Vec<MergePart>),
 }
 
+fn legacy_card_duration_ms(card: &VideoCard, audio_dir: &Path, kind: &str) -> Option<u64> {
+    if !card.is_active() {
+        return Some(0);
+    }
+    if card.text.trim().is_empty() {
+        return Some(card.pause_ms.max(1_000));
+    }
+    let prefix = format!("card_{kind}_");
+    let newest = std::fs::read_dir(audio_dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(&prefix) && name.ends_with(".wav")
+        })
+        .filter_map(|e| {
+            let modified = e.metadata().ok()?.modified().ok()?;
+            Some((modified, e.path()))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, path)| path)?;
+    let bytes = std::fs::read(newest).ok()?;
+    let wav_ms = crate::tts::parse_wav_duration_ms(&bytes)?;
+    Some(wav_ms.max(400) + card.pause_ms)
+}
+
+fn infer_legacy_card_timings(render_dir: &Path) -> Option<(u64, u64, u64)> {
+    let raw = std::fs::read_to_string(render_dir.join("timeline.json")).ok()?;
+    let timeline: TimelineDocument = serde_json::from_str(&raw).ok()?;
+    if !timeline.intro.is_active() && !timeline.outro.is_active() {
+        return None;
+    }
+    let body_ms = timeline
+        .segments
+        .iter()
+        .map(|s| s.duration_ms + s.pause_ms)
+        .sum::<u64>();
+    let audio_dir = render_dir.parent()?.join("audio");
+    let intro_ms = legacy_card_duration_ms(&timeline.intro, &audio_dir, "intro")?;
+    let outro_ms = legacy_card_duration_ms(&timeline.outro, &audio_dir, "outro")?;
+    Some((intro_ms, body_ms, outro_ms))
+}
+
+fn build_merge_part(label: String, video: PathBuf, strip_intro: bool, strip_outro: bool) -> MergePart {
+    if !strip_intro && !strip_outro {
+        return MergePart::full(label, video);
+    }
+    let Some(render_dir) = video.parent() else {
+        return MergePart::full(label, video);
+    };
+
+    if let Some(meta) = crate::render::load_render_meta(render_dir) {
+        let do_intro = strip_intro && meta.intro_ms > 0;
+        let do_outro = strip_outro && meta.outro_ms > 0;
+        if !do_intro && !do_outro {
+            return MergePart::full(label, video);
+        }
+        let srt_start_ms = if do_intro { meta.intro_ms } else { 0 };
+        let srt_end_ms = if do_outro {
+            Some(meta.intro_ms + meta.body_ms)
+        } else {
+            None
+        };
+
+        if !meta.has_bgm && !meta.body_parts.is_empty() {
+            let mut files: Vec<PathBuf> = Vec::new();
+            if !do_intro
+                && let Some(rel) = meta.intro_part.as_deref()
+            {
+                files.push(render_dir.join(rel));
+            }
+            for rel in &meta.body_parts {
+                files.push(render_dir.join(rel));
+            }
+            if !do_outro
+                && let Some(rel) = meta.outro_part.as_deref()
+            {
+                files.push(render_dir.join(rel));
+            }
+            if !files.is_empty()
+                && files
+                    .iter()
+                    .all(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
+            {
+                return MergePart {
+                    label,
+                    video,
+                    source_files: Some(files),
+                    trim_start_ms: 0,
+                    trim_end_ms: 0,
+                    srt_start_ms,
+                    srt_end_ms,
+                    expected_untrimmed_ms: None,
+                };
+            }
+        }
+
+        let trim_start_ms = if do_intro {
+            meta.intro_video_ms.unwrap_or(meta.intro_ms)
+        } else {
+            0
+        };
+        let trim_end_ms = if do_outro {
+            meta.outro_video_ms.unwrap_or(meta.outro_ms)
+        } else {
+            0
+        };
+        return MergePart {
+            label,
+            video,
+            source_files: None,
+            trim_start_ms,
+            trim_end_ms,
+            srt_start_ms,
+            srt_end_ms,
+            expected_untrimmed_ms: None,
+        };
+    }
+
+    if let Some((intro_ms, body_ms, outro_ms)) = infer_legacy_card_timings(render_dir) {
+        let do_intro = strip_intro && intro_ms > 0;
+        let do_outro = strip_outro && outro_ms > 0;
+        if do_intro || do_outro {
+            let trim_start_ms = if do_intro { intro_ms } else { 0 };
+            let trim_end_ms = if do_outro { outro_ms } else { 0 };
+            let srt_start_ms = trim_start_ms;
+            let srt_end_ms = if do_outro {
+                Some(intro_ms + body_ms)
+            } else {
+                None
+            };
+            return MergePart {
+                label,
+                video,
+                source_files: None,
+                trim_start_ms,
+                trim_end_ms,
+                srt_start_ms,
+                srt_end_ms,
+                expected_untrimmed_ms: Some(intro_ms + body_ms + outro_ms),
+            };
+        }
+    }
+
+    MergePart::full(label, video)
+}
+
 async fn readiness(pool: &SqlitePool, ws: &Workspace, item: &Compilation) -> Result<Readiness> {
     let mut parts = Vec::new();
     let mut waiting = false;
     let mut stopped = None;
-    for chapter_id in &item.chapter_ids {
+    let total = item.chapter_ids.len();
+    for (idx, chapter_id) in item.chapter_ids.iter().enumerate() {
         let Some(chapter) = db::get_chapter_by_id(pool, chapter_id).await? else {
             return Ok(Readiness::Blocked {
                 error: "Một chương của tập đã bị xóa.".into(),
@@ -504,10 +712,16 @@ async fn readiness(pool: &SqlitePool, ws: &Workspace, item: &Compilation) -> Res
         let run = latest_run(pool, &item.id, chapter_id).await?;
         match chapter_video(pool, ws, chapter_id).await? {
             // An older video must not stand in for a production that just failed.
-            Some(video) if !did_not_finish(&run) => parts.push(MergePart {
-                label: format!("Chương {}", chapter.number),
-                video,
-            }),
+            Some(video) if !did_not_finish(&run) => {
+                let strip_intro = total > 1 && idx > 0;
+                let strip_outro = total > 1 && idx + 1 < total;
+                parts.push(build_merge_part(
+                    format!("Chương {}", chapter.number),
+                    video,
+                    strip_intro,
+                    strip_outro,
+                ));
+            }
             _ => {
                 let cancelled = matches!(run, Some((JobStatus::Cancelled, _)));
                 let reason = run.and_then(|(_, error)| error).unwrap_or_else(|| {
@@ -647,6 +861,10 @@ pub(crate) async fn mark_cancelled(pool: &SqlitePool, id: &str) -> Result<bool> 
 /// Removes a group that is not being worked on, with its joined video. Chapters are kept.
 /// Returns a warning when the files could not be removed.
 pub async fn delete(pool: &SqlitePool, ws: &Workspace, id: &str) -> Result<Option<String>> {
+    ensure!(
+        !crate::youtube::upload::is_uploading_compilation(id),
+        "Tập gộp đang được tải lên YouTube. Hãy dừng tải trước khi xóa."
+    );
     let item = get_compilation(pool, id).await?;
     let output = output_path(pool, ws, &item).await?;
     let removed = sqlx::query(

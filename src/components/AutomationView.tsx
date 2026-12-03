@@ -25,8 +25,13 @@ export function AutomationView() {
     try { await tauriApi.cancelAutoRun(id); }
     catch (err) { setNotice(`Lỗi hủy: ${String(err)}`); }
   };
-  const retry = async (run: AutoRun) => {
-    try { await startReviewedAutoRun(run.chapter_id, run.series_id); }
+  const retry = async (run: AutoRun, freshRebuild = false) => {
+    try {
+      const queued = await startReviewedAutoRun(run.chapter_id, run.series_id, { freshRebuild });
+      if (queued) {
+        setAutoRuns([queued, ...autoRuns.filter(item => item.id !== queued.id)]);
+      }
+    }
     catch (err) { setNotice(`Lỗi chạy lại: ${String(err)}`); }
   };
   const openChapter = (run: AutoRun) => {
@@ -52,17 +57,19 @@ export function AutomationView() {
           <h3 className="text-sm font-semibold text-white">Tiến trình tạo video</h3>
           {finished > 0 && <button className="rounded-md border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800" onClick={() => removeHistory(null)}>Dọn lịch sử ({finished})</button>}
         </div>
-        <p className="mt-1 text-xs text-zinc-500">Các bộ truyện chạy song song; mỗi bộ xử lý lần lượt từng chương khi ứng dụng đang mở. Chạy lại chỉ làm các phần còn thiếu.</p>
+        <p className="mt-1 text-xs text-zinc-500">Các bộ truyện chạy song song; mỗi bộ xử lý lần lượt từng chương khi ứng dụng đang mở. “Chạy tiếp” chỉ làm phần còn thiếu; “Tạo mới từ đầu” xóa dữ liệu cũ của chương và dựng lại toàn bộ.</p>
         {autoRuns.length === 0 ? <p className="mt-4 text-xs text-zinc-500">Chưa có lượt chạy nào.</p> : <ul className="mt-3 divide-y divide-zinc-800">
           {autoRuns.map(run => <li key={run.id} className="space-y-1 py-3 text-xs">
             <div className="flex flex-wrap items-center gap-2">
               <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${STATUS[run.status].className}`}>{STATUS[run.status].label}</span>
               <span className="text-sm text-zinc-100">{run.series_name} · Chương {run.chapter_number}</span>
               <span className="text-zinc-500">{run.source === "trigger" ? "Tự động" : "Thao tác nhanh"}</span>
+              {run.fresh_rebuild && <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-300">Từ đầu</span>}
               {run.status !== "succeeded" && run.step && <span className="text-zinc-400">{autoStepLabel(run.step)} {run.detail}</span>}
               <span className="ml-auto flex gap-2">
                 {(run.status === "queued" || run.status === "running") && <button className="rounded bg-zinc-800 px-2 py-1 hover:bg-red-500/20" onClick={() => cancel(run.id)}>Hủy</button>}
-                {(run.status === "failed" || run.status === "cancelled") && <button className="rounded bg-zinc-800 px-2 py-1 hover:bg-indigo-500/20" onClick={() => retry(run)}>Chạy tiếp</button>}
+                {(run.status === "failed" || run.status === "cancelled") && <button className="rounded bg-zinc-800 px-2 py-1 hover:bg-indigo-500/20" onClick={() => retry(run, false)}>Chạy tiếp</button>}
+                {run.status !== "queued" && run.status !== "running" && <button className="rounded bg-zinc-800 px-2 py-1 text-amber-200 hover:bg-amber-500/20" onClick={() => retry(run, true)}>Tạo mới từ đầu</button>}
                 {run.video_path && <button className="rounded bg-zinc-800 px-2 py-1 hover:bg-indigo-500/20" onClick={() => setWatching(watching?.id === run.id ? null : run)}>{watching?.id === run.id ? "Đóng video" : "Xem video"}</button>}
                 <button className="rounded bg-zinc-800 px-2 py-1 hover:bg-zinc-700" onClick={() => openChapter(run)}>Mở chương</button>
                 {run.status !== "queued" && run.status !== "running" && <button className="rounded bg-zinc-800 px-2 py-1 text-red-300 hover:bg-red-500/20" onClick={() => removeHistory(run.id)}>Xóa</button>}

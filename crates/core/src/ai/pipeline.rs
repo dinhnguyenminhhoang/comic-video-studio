@@ -208,6 +208,161 @@ pub fn resolve_scene_characters(
     resolved
 }
 
+fn resolve_scene_characters_with_bible(
+    characters: &[String],
+    bible: &crate::ai::character_guard::CharacterBible,
+    speaker_names: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut resolved = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in characters {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let name = bible
+            .canonical_display_name(trimmed)
+            .or_else(|| speaker_names.get(trimmed).cloned())
+            .unwrap_or_else(|| trimmed.to_string());
+        if name.starts_with("ai-") || uuid::Uuid::parse_str(&name).is_ok() {
+            continue;
+        }
+        let key = crate::ai::character_guard::normalize_name(&name);
+        if seen.insert(key) {
+            resolved.push(name);
+        }
+    }
+    resolved
+}
+
+/// Deterministic post-pass that upgrades generic appearance labels in scenes.json and
+/// unedited text_regions once a canonical identity is confirmed anywhere in the chapter.
+pub async fn reconcile_chapter_characters(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    series_id: &str,
+    chapter_id: &str,
+) -> Result<()> {
+    let chapter = get_chapter_by_id(pool, chapter_id)
+        .await?
+        .ok_or_else(|| anyhow!("Chapter not found: {chapter_id}"))?;
+    let series = get_series_by_id(pool, series_id)
+        .await?
+        .ok_or_else(|| anyhow!("Series not found: {series_id}"))?;
+    let bible = crate::ai::character_guard::CharacterBible::load(pool, series_id, chapter_id).await?;
+    let speaker_names = build_speaker_names(&list_characters(pool, series_id).await?);
+
+    let chapter_dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
+    let scenes_path = chapter_dir.join("ai").join("scenes.json");
+    let mut scenes: Vec<ScenePanelSummary> = match std::fs::read_to_string(&scenes_path) {
+        Ok(raw) => match serde_json::from_str(&raw) {
+            Ok(s) => s,
+            Err(_) => Vec::new(),
+        },
+        Err(_) => Vec::new(),
+    };
+    let regions = list_chapter_text_regions(pool, chapter_id).await?;
+
+    let confirmed_refs = bible.chapter_confirmed_refs(&scenes, &regions);
+    let mut full_pool: Vec<&crate::ai::character_guard::BibleCharacter> = confirmed_refs.clone();
+    for c in &bible.characters {
+        if !c.is_generic
+            && (c.appeared_before || c.manual_authored)
+            && !full_pool.iter().any(|existing| {
+                crate::ai::character_guard::normalize_name(&existing.canonical_name)
+                    == crate::ai::character_guard::normalize_name(&c.canonical_name)
+            })
+        {
+            full_pool.push(c);
+        }
+    }
+
+    // 1. Reconcile generic ai-* speaker_ids on unedited text_regions when unambiguously resolved.
+    for r in &regions {
+        if r.delivery_edited || r.text_kind != "dialogue" {
+            continue;
+        }
+        let Some(sid) = r.speaker_id.as_deref() else {
+            continue;
+        };
+        let Some(bc) = bible.resolve_name(sid) else {
+            continue;
+        };
+        if !bc.is_generic {
+            continue;
+        }
+        let matched = bible
+            .resolve_generic_by_appearance(&bc.canonical_name, &confirmed_refs)
+            .or_else(|| bible.resolve_generic_by_appearance(&bc.canonical_name, &full_pool));
+        if let Some(target) = matched
+            && let Some(target_id) = &target.id
+            && target_id != sid
+        {
+            sqlx::query("UPDATE text_regions SET speaker_id = ? WHERE id = ? AND delivery_edited = 0")
+                .bind(target_id)
+                .bind(&r.id)
+                .execute(pool)
+                .await?;
+        }
+    }
+
+    // Reload regions after any speaker_id updates so scenes.json uses updated speakers.
+    let regions = list_chapter_text_regions(pool, chapter_id).await?;
+    let mut scenes_changed = false;
+    for scene in &mut scenes {
+        let mut panel_refs = Vec::new();
+        for r in regions.iter().filter(|r| {
+            r.panel_id.as_deref() == Some(scene.panel_id.as_str())
+                || (r.panel_id.is_none() && r.page_id == scene.panel_id)
+        }) {
+            if let Some(sid) = &r.speaker_id
+                && let Some(bc) = bible.resolve_name(sid)
+                && !bc.is_generic
+            {
+                panel_refs.push(bc);
+            }
+        }
+        let mut next_chars = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for c in &scene.characters {
+            let mut resolved = bible
+                .canonical_display_name(c)
+                .or_else(|| speaker_names.get(c.trim()).cloned())
+                .unwrap_or_else(|| c.trim().to_string());
+            if crate::story_memory::is_generic_appearance_name(&resolved) {
+                let matched = bible
+                    .resolve_generic_by_appearance(&resolved, &panel_refs)
+                    .or_else(|| bible.resolve_generic_by_appearance(&resolved, &confirmed_refs))
+                    .or_else(|| bible.resolve_generic_by_appearance(&resolved, &full_pool));
+                if let Some(target) = matched {
+                    resolved = target.canonical_name.clone();
+                }
+            }
+            if resolved.is_empty()
+                || resolved.starts_with("ai-")
+                || uuid::Uuid::parse_str(&resolved).is_ok()
+            {
+                continue;
+            }
+            let k = crate::ai::character_guard::normalize_name(&resolved);
+            if seen.insert(k) {
+                next_chars.push(resolved);
+            }
+        }
+        if next_chars != scene.characters {
+            scene.characters = next_chars;
+            scenes_changed = true;
+        }
+    }
+    if scenes_changed && !scenes.is_empty() {
+        write_atomic(
+            &scenes_path,
+            serde_json::to_string_pretty(&scenes)?.as_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
 /// Strips Step 5's unrefined dialogue drafts so downstream steps rely on refined/edited text_regions.
 fn lean_scene(s: &ScenePanelSummary, speaker_names: &HashMap<String, String>) -> serde_json::Value {
     json!({
@@ -470,9 +625,15 @@ async fn vision_chapter(
     }
 
     let panels = list_chapter_panels(pool, chapter_id).await?;
+    let bible =
+        crate::ai::character_guard::CharacterBible::load(pool, &series.id, chapter_id).await?;
     let memory_hints = crate::story_memory::chapter_hints(pool, ws, chapter_id).await?;
-    let continuity =
+    let mut continuity =
         crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
+    let visual_roster = bible.visual_roster_json();
+    if !visual_roster.is_empty() {
+        continuity["visual_character_roster"] = json!(visual_roster);
+    }
     let cache_context = crate::story_memory::cache_context(pool, &series, chapter_id)
         .await?
         .to_string();
@@ -730,6 +891,7 @@ async fn vision_chapter(
     for ((unit, (key, input_hash)), reused) in units.iter().zip(&keys).zip(reused) {
         let (provider, prompt, profile, series) = (&provider, &prompt, &profile, &series);
         let (schema, char_context, budgets) = (&schema, &char_context, &settings.budgets);
+        let bible = &bible;
         jobs.push(async move {
             let task = move |job_id: String| async move {
                 let recorder = RecordingProvider {
@@ -782,6 +944,7 @@ async fn vision_chapter(
                             .collect()
                     },
                     |_chunk, output| {
+                        let mut converted = Vec::with_capacity(output.panels.len());
                         for p in &output.panels {
                             validate_vietnamese_text(&p.scene_summary)?;
                             for d in &p.dialogues {
@@ -789,8 +952,17 @@ async fn vision_chapter(
                                     validate_vietnamese_text(&d.text_vi)?;
                                 }
                             }
+                            converted.push(ScenePanelSummary {
+                                panel_id: p.panel_id.clone(),
+                                scene_summary: p.scene_summary.clone(),
+                                characters: p.characters.clone(),
+                                emotion: p.emotion.clone(),
+                                dialogues: p.dialogues.clone(),
+                                is_story: p.is_story,
+                                skip_reason: p.skip_reason.clone(),
+                            });
                         }
-                        Ok(())
+                        crate::ai::character_guard::validate_vision_characters(bible, &converted)
                     },
                 )
                 .await
@@ -905,6 +1077,16 @@ async fn vision_chapter(
                                         if d.emotion.trim().is_empty() {
                                             d.emotion = s.emotion.clone();
                                         }
+                                        if d.text_kind == "dialogue"
+                                            && let Some(sp) = d.speaker.as_deref()
+                                            && let Some(bc) = bible.resolve_name(sp)
+                                        {
+                                            d.speaker = Some(
+                                                bc.id
+                                                    .clone()
+                                                    .unwrap_or_else(|| bc.canonical_name.clone()),
+                                            );
+                                        }
                                         d
                                     })
                                     .collect()
@@ -921,7 +1103,8 @@ async fn vision_chapter(
                     .map(|chars| build_speaker_names(&chars))
                     .unwrap_or_default();
                 for mut scene in unit_scenes {
-                    scene.characters = resolve_scene_characters(&scene.characters, &speaker_names);
+                    scene.characters =
+                        resolve_scene_characters_with_bible(&scene.characters, &bible, &speaker_names);
                     scenes.insert(scene.panel_id.clone(), scene);
                 }
                 write_atomic(
@@ -985,7 +1168,14 @@ async fn vision_chapter(
     failures.sort();
     finish_units(total, &failures)?;
 
-    Ok(ordered(&scenes))
+    reconcile_chapter_characters(pool, ws, &series.id, chapter_id).await?;
+    let reconciled: HashMap<String, ScenePanelSummary> = std::fs::read_to_string(&scenes_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<ScenePanelSummary>>(&raw).ok())
+        .map(|list| list.into_iter().map(|s| (s.panel_id.clone(), s)).collect())
+        .unwrap_or(scenes);
+
+    Ok(ordered(&reconciled))
 }
 
 /// Step 6: Translates unedited dialogue lines using series glossary & character context.
@@ -1063,7 +1253,7 @@ pub async fn run_vision_translate_chapter(
     .execute(pool)
     .await?;
 
-    let updated = list_chapter_text_regions(pool, chapter_id).await?;
+    let mut updated = list_chapter_text_regions(pool, chapter_id).await?;
     save_translation_file(pool, ws, chapter_id, &updated).await?;
     if changed.load(Ordering::Relaxed) {
         let _ = engine
@@ -1078,8 +1268,19 @@ pub async fn run_vision_translate_chapter(
             errors.join("\n")
         ));
     }
+    reconcile_chapter_characters(pool, ws, &updated_series_id(pool, chapter_id).await?, chapter_id)
+        .await?;
+    updated = list_chapter_text_regions(pool, chapter_id).await?;
+    save_translation_file(pool, ws, chapter_id, &updated).await?;
     crate::story_memory::update_after_translation(pool, ws, engine, chapter_id).await;
     Ok(updated)
+}
+
+async fn updated_series_id(pool: &SqlitePool, chapter_id: &str) -> Result<String> {
+    let chapter = get_chapter_by_id(pool, chapter_id)
+        .await?
+        .ok_or_else(|| anyhow!("Chapter not found: {chapter_id}"))?;
+    Ok(chapter.series_id)
 }
 
 /// Translation of a small ready batch, made while Vision is still running.
@@ -1145,6 +1346,8 @@ async fn translate_chapter(
     let story = crate::story::load_story_material(pool, ws, chapter_id).await?;
     let pages = story.pages;
     let regions = story.regions;
+    let bible =
+        crate::ai::character_guard::CharacterBible::load(pool, &series.id, chapter_id).await?;
     let speaker_names = build_speaker_names(&list_characters(pool, &series.id).await?);
     let memory_hints = crate::story_memory::chapter_hints(pool, ws, chapter_id).await?;
     let continuity =
@@ -1156,6 +1359,8 @@ async fn translate_chapter(
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
+    let chapter_confirmed_cast = bible.chapter_confirmed_cast(&scenes, &regions, true);
+    let chapter_confirmed_refs = bible.chapter_confirmed_refs(&scenes, &regions);
     // While Vision runs, pages keep dropping out of the story, so a single page is numbered
     // by its place in the whole chapter to keep its job key stable.
     let all_pages = match &only {
@@ -1273,14 +1478,57 @@ async fn translate_chapter(
                     })
                 }),
         );
+        let batch_scenes: Vec<serde_json::Value> = scenes
+            .iter()
+            .filter(|s| panel_ids.contains(&&s.panel_id) || page_ids.contains(&&s.panel_id))
+            .map(|s| lean_scene(s, &speaker_names))
+            .collect();
+        if for_cache {
+            return json!({
+                "project": crate::project::ai_context(&series),
+                "continuity": &cache_context,
+                "scenes": batch_scenes,
+                "nearby_dialogues": nearby,
+                "items": lines
+                    .iter()
+                    .map(|r| json!({ "region_id": r.id, "src_text": r.src_text, "panel_id": r.panel_id,
+                        "translation_edited": r.edited, "current_translation": r.edited.then_some(&r.translation),
+                        "delivery_edited": r.delivery_edited,
+                        "speaker_id": r.delivery_edited.then_some(&r.speaker_id), "emotion": r.delivery_edited.then_some(&r.emotion), "text_kind": r.delivery_edited.then_some(&r.text_kind) }))
+                    .collect::<Vec<_>>()
+            })
+            .to_string();
+        }
+        let mut batch_hints = Vec::new();
+        for s in scenes
+            .iter()
+            .filter(|s| panel_ids.contains(&&s.panel_id) || page_ids.contains(&&s.panel_id))
+        {
+            batch_hints.push(s.scene_summary.clone());
+            batch_hints.extend(s.characters.clone());
+        }
+        for r in lines {
+            batch_hints.push(r.src_text.clone());
+            if !r.translation.trim().is_empty() {
+                batch_hints.push(r.translation.clone());
+            }
+            if let Some(sid) = &r.speaker_id {
+                batch_hints.push(sid.clone());
+                if let Some(name) = speaker_names.get(sid) {
+                    batch_hints.push(name.clone());
+                }
+            }
+        }
+        for n in &nearby {
+            batch_hints.push(n.to_string());
+        }
+        let active_cast_dossier = bible.active_cast_dossier(&batch_hints, true);
         json!({
             "project": crate::project::ai_context(&series),
-            "continuity": if for_cache { &cache_context } else { &continuity },
-            "scenes": scenes
-                .iter()
-                .filter(|s| panel_ids.contains(&&s.panel_id) || page_ids.contains(&&s.panel_id))
-                .map(|s| lean_scene(s, &speaker_names))
-                .collect::<Vec<_>>(),
+            "continuity": &continuity,
+            "active_cast_dossier": active_cast_dossier,
+            "chapter_confirmed_characters": &chapter_confirmed_cast,
+            "scenes": batch_scenes,
             "nearby_dialogues": nearby,
             "items": lines
                 .iter()
@@ -1328,7 +1576,8 @@ async fn translate_chapter(
     for ((unit, (key, input_hash)), reused) in units.iter().zip(&keys).zip(reused) {
         let (provider, prompt, profile, series) = (&provider, &prompt, &profile, &series);
         let (schema, payload, budgets) = (&schema, &payload, &settings.budgets);
-        let system = &system;
+        let (system, bible, chapter_confirmed_refs) =
+            (&system, &bible, &chapter_confirmed_refs);
         jobs.push(async move {
             let task = move |job_id: String| async move {
                 let recorder = RecordingProvider {
@@ -1377,7 +1626,12 @@ async fn translate_chapter(
                                 validate_vietnamese_text(&t.translation)?;
                             }
                         }
-                        Ok(())
+                        crate::ai::character_guard::validate_translate_characters(
+                            bible,
+                            chunk,
+                            &output.translations,
+                            chapter_confirmed_refs,
+                        )
                     },
                 )
                 .await
@@ -1495,8 +1749,6 @@ async fn translate_chapter(
         return Ok(Vec::new());
     }
 
-    let updated = list_chapter_text_regions(pool, chapter_id).await?;
-    save_translation_file(pool, ws, chapter_id, &updated).await?;
     if produced_new {
         let _ = engine
             .mark_downstream_stale(chapter_id, PipelineStep::Translate)
@@ -1505,6 +1757,9 @@ async fn translate_chapter(
     failures.sort();
     finish_units(total, &failures)?;
 
+    reconcile_chapter_characters(pool, ws, &series.id, chapter_id).await?;
+    let updated = list_chapter_text_regions(pool, chapter_id).await?;
+    save_translation_file(pool, ws, chapter_id, &updated).await?;
     crate::story_memory::update_after_translation(pool, ws, engine, chapter_id).await;
     Ok(updated)
 }
@@ -1644,10 +1899,29 @@ pub(crate) async fn run_generate_script_configured(
     let regions = story.regions;
     let panels = story.panels;
     let characters = list_characters(pool, &series.id).await?;
+    let bible =
+        crate::ai::character_guard::CharacterBible::load(pool, &series.id, chapter_id).await?;
     let speaker_names = build_speaker_names(&characters);
     let memory_hints = crate::story_memory::chapter_hints(pool, ws, chapter_id).await?;
     let continuity =
         crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
+    let mut script_continuity = continuity.clone();
+    if let Some(arr) = script_continuity["characters"].as_array_mut() {
+        for item in arr {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("id");
+                if let Some(pronouns) = obj.get_mut("pronouns").and_then(|v| v.as_array_mut()) {
+                    for p in pronouns {
+                        if let Some(p_obj) = p.as_object_mut() {
+                            p_obj.remove("target_id");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let chapter_confirmed_cast = bible.chapter_confirmed_cast(&scenes, &regions, false);
+    let chapter_confirmed_refs = bible.chapter_confirmed_refs(&scenes, &regions);
 
     // Include split panels per page, or whole-page ID for any unsplit page
     let page_panel_ids: Vec<(usize, Vec<String>)> = pages
@@ -1677,8 +1951,8 @@ pub(crate) async fn run_generate_script_configured(
     crate::db::set_chapter_target_minutes(pool, chapter_id, target_minutes).await?;
 
     // Context budget guard: keep glossary intact, trim older summaries first if large
-    let prev_text = continuity["story_memory"].to_string();
-    let characters_json = continuity.to_string();
+    let prev_text = script_continuity["story_memory"].to_string();
+    let characters_json = script_continuity.to_string();
     // Vietnamese whitespace words are mostly syllables; estimate from real voice samples
     // when available, otherwise use a natural 260 syllables/minute before speed adjustment.
     let speech_config = speech_config.unwrap_or(&series.project_settings.tts);
@@ -1942,12 +2216,66 @@ pub(crate) async fn run_generate_script_configured(
             .collect::<Vec<_>>()
             .join("\n");
 
+        let raw_chunk_material = |page_no: usize,
+                                  end_page_no: usize,
+                                  part: usize,
+                                  ids: &[String]|
+         -> (Vec<ScenePanelSummary>, Vec<TextRegionRecord>) {
+            let chunk_scenes: Vec<ScenePanelSummary> = scenes
+                .iter()
+                .filter(|s| ids.contains(&s.panel_id))
+                .cloned()
+                .collect();
+            let mut chunk_regions = Vec::new();
+            for page in &pages[page_no - 1..end_page_no] {
+                let page_panels = panels
+                    .iter()
+                    .filter(|p| p.page_id == page.id)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                chunk_regions.extend(
+                    regions
+                        .iter()
+                        .filter(|r| {
+                            r.page_id == page.id
+                                && if !r.translation.trim().is_empty() {
+                                    !is_ocr_noise(&r.translation)
+                                } else {
+                                    !is_ocr_noise(&r.src_text)
+                                }
+                        })
+                        .filter(|r| {
+                            let panel_id = if page_panels.is_empty() {
+                                Some(page.id.clone())
+                            } else {
+                                r.panel_id
+                                    .clone()
+                                    .or_else(|| assign_region_panel(&r.polygon, &page_panels))
+                            };
+                            panel_id
+                                .as_ref()
+                                .map(|p| ids.contains(p))
+                                .unwrap_or(part == 1)
+                        })
+                        .cloned(),
+                );
+            }
+            (chunk_scenes, chunk_regions)
+        };
+
         let task = |job_id: String| {
             let (provider, prompt, profile, series) = (&provider, &prompt, &profile, &series);
             let (schema, chapter, pages, chapter_panel_ids) =
                 (&schema, &chapter, &pages, &chapter_panel_ids);
             let (characters_json, tail, chapter_arc) = (&characters_json, &tail, &chapter_arc);
-            let (material, words_for) = (&material, &words_for);
+            let (material, raw_chunk_material, words_for) =
+                (&material, &raw_chunk_material, &words_for);
+            let (bible, chapter_confirmed_cast, chapter_confirmed_refs, speaker_names) = (
+                &bible,
+                &chapter_confirmed_cast,
+                &chapter_confirmed_refs,
+                &speaker_names,
+            );
             let system = &system;
             async move {
                 let recorder = RecordingProvider {
@@ -1961,11 +2289,32 @@ pub(crate) async fn run_generate_script_configured(
                     unit.items.clone(),
                     |chunk, previous_parts| {
                         let (chunk_scenes, chunk_lines) = material(unit.page_no, unit.end_page_no, unit.part, chunk);
+                        let (raw_scenes, raw_regions) = raw_chunk_material(unit.page_no, unit.end_page_no, unit.part, chunk);
                         let narrated = previous_parts
                             .iter()
                             .flat_map(|o| o.segments.iter().map(|s| s.text.as_str()))
                             .last()
                             .unwrap_or(tail.as_str());
+                        let mut chunk_hints = Vec::new();
+                        if !narrated.trim().is_empty() {
+                            chunk_hints.push(narrated.to_string());
+                        }
+                        for s in &raw_scenes {
+                            chunk_hints.push(s.scene_summary.clone());
+                            chunk_hints.extend(s.characters.clone());
+                        }
+                        for r in &raw_regions {
+                            if !r.translation.trim().is_empty() {
+                                chunk_hints.push(r.translation.clone());
+                            }
+                            if let Some(sid) = &r.speaker_id {
+                                chunk_hints.push(sid.clone());
+                                if let Some(name) = speaker_names.get(sid) {
+                                    chunk_hints.push(name.clone());
+                                }
+                            }
+                        }
+                        let active_cast_dossier = bible.active_cast_dossier(&chunk_hints, false);
                         let opening = if chunk.first() == chapter_panel_ids.first() {
                             if direct_opening {
                                 "BẮT ĐẦU TRỰC TIẾP bằng diễn biến truyện đầu tiên. Các khung giới thiệu/credit đã bị bỏ. Bỏ quy tắc Hook: không chào, không mở bài, không tóm tắt lại, không bịa câu mở đầu và không nhắc phần đã bỏ."
@@ -1981,7 +2330,7 @@ pub(crate) async fn run_generate_script_configured(
                             "Chương vẫn tiếp tục sau phần này: chưa kết thúc chương."
                         };
                         let payload = format!(
-                            "Bộ truyện: {} (Chương {}). Bạn đang viết lời kể cho trang {}–{} trên tổng {} trang.\n{opening} {ending}\nPhong cách riêng: {}\nĐộ dài mục tiêu cho phần này: khoảng {} từ tiếng Việt. Giữ sát mức độ dài này; gộp các khung liên tiếp vào cùng một đoạn thay vì tách thành nhiều đoạn dài lê thê. Không kéo dài các tình tiết ngắn.\nQUY TẮC PHỦ KHUNG BẮT BUỘC: gán ĐẦY ĐỦ mọi panel_id trong danh sách bên dưới, mỗi ID xuất hiện đúng một lần và đúng thứ tự đọc, xuyên suốt các phần tử `segments` (gộp các panel_id liền nhau khi cần).\n`chapter_summary` chỉ tóm tắt diễn biến của riêng phần này trong 1–2 câu tiếng Việt có dấu đầy đủ.\nToàn cảnh mạch truyện chương này (chỉ dùng để tạo Hook mở đầu trúng cao trào và giữ nhịp — chỉ viết lời kể cho các panel_id của phần này): {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory của các chương trước): {}\nLời kể ngay trước phần này (kể nối tiếp, không lặp lại): {}\nDanh sách panel_id của phần này theo thứ tự đọc: {}\nMô tả cảnh (Vision scenes): {}\nThoại đã dịch chuẩn (Translated dialogues): {}",
+                            "Bộ truyện: {} (Chương {}). Bạn đang viết lời kể cho trang {}–{} trên tổng {} trang.\n{opening} {ending}\nPhong cách riêng: {}\nĐộ dài mục tiêu cho phần này: khoảng {} từ tiếng Việt. Giữ sát mức độ dài này; gộp các khung liên tiếp vào cùng một đoạn thay vì tách thành nhiều đoạn dài lê thê. Không kéo dài các tình tiết ngắn.\nQUY TẮC PHỦ KHUNG BẮT BUỘC: gán ĐẦY ĐỦ mọi panel_id trong danh sách bên dưới, mỗi ID xuất hiện đúng một lần và đúng thứ tự đọc, xuyên suốt các phần tử `segments` (gộp các panel_id liền nhau khi cần).\n`chapter_summary` chỉ tóm tắt diễn biến của riêng phần này trong 1–2 câu tiếng Việt có dấu đầy đủ.\nToàn cảnh mạch truyện chương này (chỉ dùng để tạo Hook mở đầu trúng cao trào và giữ nhịp — chỉ viết lời kể cho các panel_id của phần này): {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory của các chương trước): {}\nHồ sơ BẮT BUỘC của nhân vật đang xuất hiện trong phần này (active_cast_dossier — dùng đúng tên, bộc lộ chính xác 100% tính cách, khẩu khí và xưng hô): {}\nDanh sách nhân vật đã xác nhận trong cả chương (chapter_confirmed_characters): {}\nLời kể ngay trước phần này (kể nối tiếp, không lặp lại): {}\nDanh sách panel_id của phần này theo thứ tự đọc: {}\nMô tả cảnh (Vision scenes): {}\nThoại đã dịch chuẩn (Translated dialogues): {}",
                             series.name,
                             chapter.number,
                             unit.page_no,
@@ -1991,6 +2340,8 @@ pub(crate) async fn run_generate_script_configured(
                             words_for(chunk),
                             chapter_arc,
                             characters_json,
+                            json!(active_cast_dossier),
+                            json!(chapter_confirmed_cast),
                             narrated,
                             json!(chunk),
                             json!(chunk_scenes),
@@ -2018,12 +2369,26 @@ pub(crate) async fn run_generate_script_configured(
                             Vec::new()
                         }
                     },
-                    |_chunk, output| {
+                    |chunk, output| {
                         validate_vietnamese_text(&output.chapter_summary)?;
                         for seg in &output.segments {
                             validate_vietnamese_text(&seg.text)?;
                         }
-                        Ok(())
+                        let raw_segs: Vec<(String, Vec<String>)> = output
+                            .segments
+                            .iter()
+                            .map(|s| (s.text.clone(), s.panel_ids.clone()))
+                            .collect();
+                        let (raw_scenes, raw_regions) =
+                            raw_chunk_material(unit.page_no, unit.end_page_no, unit.part, chunk);
+                        crate::ai::character_guard::validate_script_characters(
+                            bible,
+                            &raw_segs,
+                            &output.chapter_summary,
+                            &raw_scenes,
+                            &raw_regions,
+                            chapter_confirmed_refs,
+                        )
                     },
                 )
                 .await
@@ -2208,10 +2573,31 @@ pub async fn rewrite_script_segment(
         "required": ["text"]
     });
 
+    let bible =
+        crate::ai::character_guard::CharacterBible::load(pool, &chapter.series_id, chapter_id)
+            .await?;
+    let regions = list_chapter_text_regions(pool, chapter_id).await?;
+    let mut hints = vec![target.text.clone(), instruction.to_string()];
+    for r in &regions {
+        if r.panel_id
+            .as_ref()
+            .is_some_and(|pid| target.panel_ids.contains(pid))
+            || target.panel_ids.contains(&r.page_id)
+        {
+            if let Some(sid) = &r.speaker_id {
+                hints.push(sid.clone());
+            }
+            if !r.translation.trim().is_empty() {
+                hints.push(r.translation.clone());
+            }
+        }
+    }
+    let active_cast_dossier = bible.active_cast_dossier(&hints, false);
+
     let req = UnifiedRequest {
         model: profile.model.clone(),
         system: system_prompt(
-            "Bạn là biên tập viên lời kể review truyện tranh tiếng Việt. Chỉ viết lại ĐÚNG đoạn lời kể được cung cấp theo yêu cầu của người dùng. Bắt buộc viết tiếng Việt có dấu đầy đủ, đúng chính tả, không viết dính chữ, không gõ lỗi Telex. Trả về JSON `{ \"text\": \"...\" }`.",
+            "Bạn là biên tập viên lời kể review truyện tranh tiếng Việt. Chỉ viết lại ĐÚNG đoạn lời kể được cung cấp theo yêu cầu của người dùng. Giữ đúng tên nhân vật, tính cách, cách nói và xưng hô theo hồ sơ. Bắt buộc viết tiếng Việt có dấu đầy đủ, đúng chính tả, không viết dính chữ, không gõ lỗi Telex. Trả về JSON `{ \"text\": \"...\" }`.",
             &series.project_settings.language,
             WritingTask::Narration,
         ),
@@ -2219,8 +2605,11 @@ pub async fn rewrite_script_segment(
             role: "user".into(),
             parts: vec![ContentPart {
                 text: Some(format!(
-                    "Đoạn lời kể hiện tại:\n{}\n\nYêu cầu chỉnh sửa:\n{}",
-                    target.text, instruction
+                    "Hồ sơ nhân vật liên quan (giữ đúng tên, tính cách, khẩu khí và xưng hô): {}\nThuật ngữ (Glossary): {}\nĐoạn lời kể hiện tại:\n{}\n\nYêu cầu chỉnh sửa:\n{}",
+                    json!(active_cast_dossier),
+                    series.glossary_json,
+                    target.text,
+                    instruction
                 )),
                 image_path: None,
             }],
@@ -2254,7 +2643,11 @@ pub async fn rewrite_script_segment(
                         RewriteSegmentOutput,
                         _,
                     >(&provider, req, |out| {
-                        validate_vietnamese_text(&out.text)
+                        validate_vietnamese_text(&out.text)?;
+                        if crate::ai::character_guard::contains_raw_character_id(&out.text) {
+                            return Err("Lời kể không được chứa mã ID `ai-...` hay UUID.".into());
+                        }
+                        Ok(())
                     })
                     .await
                     .map_err(classify_llm_error)?;
@@ -2287,33 +2680,28 @@ pub async fn rewrite_script_segment(
     Ok(updated)
 }
 
-/// Generates YouTube metadata (title <= 100 chars without < or >, description, tags).
-pub async fn generate_chapter_metadata(
+async fn generate_metadata_with_context(
     pool: &SqlitePool,
     engine: &JobEngine,
-    chapter_id: &str,
+    job_chapter_id: &str,
+    item_key: &str,
+    input_hash: &str,
+    user_text: String,
 ) -> Result<ChapterMetadataSuggestion> {
     let settings = load_settings(pool).await?;
     engine
-        .check_api_budget(chapter_id, &settings.budgets)
+        .check_api_budget(job_chapter_id, &settings.budgets)
         .await?;
     let profile = require_profile(&settings.task_profiles, "metadata")?;
     let provider = HttpLlmProvider::from_profile(&settings, &profile)?;
 
-    let chapter = get_chapter_by_id(pool, chapter_id)
-        .await?
-        .ok_or_else(|| anyhow!("Chapter not found: {chapter_id}"))?;
-    let series = get_series_by_id(pool, &chapter.series_id)
-        .await?
-        .ok_or_else(|| anyhow!("Series not found: {}", chapter.series_id))?;
-
     let prompt = load_prompt("metadata");
     let job_id = engine
         .enqueue_job(
-            chapter_id,
+            job_chapter_id,
             PipelineStep::PublishYoutube,
-            "metadata",
-            &sha256_hex(chapter.summary.as_bytes()),
+            item_key,
+            input_hash,
         )
         .await?;
 
@@ -2333,10 +2721,7 @@ pub async fn generate_chapter_metadata(
         messages: vec![ChatMessage {
             role: "user".into(),
             parts: vec![ContentPart {
-                text: Some(format!(
-                    "Series: {}\nChapter: {} {}\nSummary:\n{}",
-                    series.name, chapter.number, chapter.title, chapter.summary
-                )),
+                text: Some(user_text),
                 image_path: None,
             }],
         }],
@@ -2353,9 +2738,9 @@ pub async fn generate_chapter_metadata(
     let out_str = engine
         .execute_job(
             &job_id,
-            chapter_id,
+            job_chapter_id,
             PipelineStep::PublishYoutube,
-            "metadata",
+            item_key,
             ResourceKind::Api,
             move |_token| {
                 let provider = provider.clone();
@@ -2393,6 +2778,86 @@ pub async fn generate_chapter_metadata(
     Ok(crate::youtube::fit_metadata(serde_json::from_str(
         &out_str,
     )?))
+}
+
+/// Generates YouTube metadata (title <= 100 chars without < or >, description, tags).
+pub async fn generate_chapter_metadata(
+    pool: &SqlitePool,
+    engine: &JobEngine,
+    chapter_id: &str,
+) -> Result<ChapterMetadataSuggestion> {
+    let chapter = get_chapter_by_id(pool, chapter_id)
+        .await?
+        .ok_or_else(|| anyhow!("Chapter not found: {chapter_id}"))?;
+    let series = get_series_by_id(pool, &chapter.series_id)
+        .await?
+        .ok_or_else(|| anyhow!("Series not found: {}", chapter.series_id))?;
+
+    let user_text = format!(
+        "Series: {}\nChapter: {} {}\nSummary:\n{}",
+        series.name, chapter.number, chapter.title, chapter.summary
+    );
+    generate_metadata_with_context(
+        pool,
+        engine,
+        chapter_id,
+        "metadata",
+        &sha256_hex(chapter.summary.as_bytes()),
+        user_text,
+    )
+    .await
+}
+
+/// Generates YouTube metadata for a compiled video spanning multiple chapters.
+pub async fn generate_compilation_metadata(
+    pool: &SqlitePool,
+    engine: &JobEngine,
+    compilation_id: &str,
+) -> Result<ChapterMetadataSuggestion> {
+    let compilation = crate::compilation::get_compilation(pool, compilation_id).await?;
+    let series = get_series_by_id(pool, &compilation.series_id)
+        .await?
+        .ok_or_else(|| anyhow!("Series not found: {}", compilation.series_id))?;
+    let anchor_chapter_id = crate::compilation::anchor_chapter_id(pool, &compilation).await?;
+    let range_label =
+        crate::compilation::range_label(&compilation.from_number, &compilation.to_number);
+
+    let mut summary_parts = Vec::new();
+    for cid in &compilation.chapter_ids {
+        let Some(chapter) = get_chapter_by_id(pool, cid).await? else {
+            continue;
+        };
+        let s = chapter.summary.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let title_part = if chapter.title.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", chapter.title.trim())
+        };
+        summary_parts.push(format!("Chương {}{}: {}", chapter.number, title_part, s));
+    }
+    let combined_raw = summary_parts.join("\n");
+    let combined: String = combined_raw.chars().take(12_000).collect();
+
+    let user_text = format!(
+        "Series: {}\nCompilation: {} ({} chapters)\nCombined chapter summaries:\n{}",
+        series.name,
+        range_label,
+        compilation.chapter_ids.len(),
+        combined
+    );
+    let item_key = format!("compilation_metadata:{compilation_id}");
+    generate_metadata_with_context(
+        pool,
+        engine,
+        &anchor_chapter_id,
+        &item_key,
+        &sha256_hex(combined.as_bytes()),
+        user_text,
+    )
+    .await
 }
 
 /// Reuse the complete Vision pass so non-story cards are found anywhere in a chapter.

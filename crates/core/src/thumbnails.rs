@@ -108,17 +108,12 @@ fn validate_set(set: &ThumbnailSet, render_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn get_chapter_thumbnails(
+async fn collect_chapter_sources(
     pool: &SqlitePool,
     ws: &Workspace,
     chapter_id: &str,
-) -> Result<ThumbnailEditor> {
-    let chapter = get_chapter_by_id(pool, chapter_id)
-        .await?
-        .context("Không tìm thấy chương.")?;
-    let series = get_series_by_id(pool, &chapter.series_id)
-        .await?
-        .context("Không tìm thấy bộ truyện.")?;
+    chapter_prefix: Option<&str>,
+) -> Result<Vec<ThumbnailSource>> {
     let story = load_story_material(pool, ws, chapter_id).await?;
     let mut sources = Vec::new();
     for page in &story.pages {
@@ -137,9 +132,13 @@ pub async fn get_chapter_thumbnails(
             .filter(|p| p.page_id == page.id)
             .collect();
         if panels.is_empty() {
+            let label = match chapter_prefix {
+                Some(num) => format!("Ch.{num} · Trang {}", page.idx + 1),
+                None => format!("Trang {}", page.idx + 1),
+            };
             sources.push(ThumbnailSource {
                 id: page.id.clone(),
-                label: format!("Trang {}", page.idx + 1),
+                label,
                 image_abs_path: image.display().to_string(),
                 width: page.width as u32,
                 height: page.height as u32,
@@ -147,9 +146,17 @@ pub async fn get_chapter_thumbnails(
             });
         } else {
             for panel in panels {
+                let label = match chapter_prefix {
+                    Some(num) => format!(
+                        "Ch.{num} · Trang {} · Khung {}",
+                        page.idx + 1,
+                        panel.idx + 1
+                    ),
+                    None => format!("Trang {} · Khung {}", page.idx + 1, panel.idx + 1),
+                };
                 sources.push(ThumbnailSource {
                     id: panel.id.clone(),
-                    label: format!("Trang {} · Khung {}", page.idx + 1, panel.idx + 1),
+                    label,
                     image_abs_path: image.display().to_string(),
                     width: page.width as u32,
                     height: page.height as u32,
@@ -158,6 +165,29 @@ pub async fn get_chapter_thumbnails(
             }
         }
     }
+    Ok(sources)
+}
+
+fn compilation_badge(from_number: &str, to_number: &str) -> String {
+    if from_number == to_number {
+        format!("CHƯƠNG {from_number}")
+    } else {
+        format!("CHƯƠNG {from_number}–{to_number}")
+    }
+}
+
+pub async fn get_chapter_thumbnails(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+) -> Result<ThumbnailEditor> {
+    let chapter = get_chapter_by_id(pool, chapter_id)
+        .await?
+        .context("Không tìm thấy chương.")?;
+    let series = get_series_by_id(pool, &chapter.series_id)
+        .await?
+        .context("Không tìm thấy bộ truyện.")?;
+    let sources = collect_chapter_sources(pool, ws, chapter_id, None).await?;
     let render_dir = chapter_render_dir(pool, ws, chapter_id).await?;
     let saved = read_set(&render_dir);
     let title = saved
@@ -181,11 +211,56 @@ pub async fn get_chapter_thumbnails(
     })
 }
 
-pub async fn generate_chapter_thumbnails(
+pub async fn get_compilation_thumbnails(
     pool: &SqlitePool,
     ws: &Workspace,
+    compilation_id: &str,
+) -> Result<ThumbnailEditor> {
+    let compilation = crate::compilation::get_compilation(pool, compilation_id).await?;
+    let series = get_series_by_id(pool, &compilation.series_id)
+        .await?
+        .context("Không tìm thấy bộ truyện.")?;
+    let mut sources = Vec::new();
+    for cid in &compilation.chapter_ids {
+        let Some(chapter) = get_chapter_by_id(pool, cid).await? else {
+            continue;
+        };
+        sources.extend(
+            collect_chapter_sources(pool, ws, &chapter.id, Some(chapter.number.as_str())).await?,
+        );
+    }
+    let comp_dir = crate::compilation::compilation_dir(pool, ws, &compilation).await?;
+    let saved = read_set(&comp_dir);
+    let title = saved
+        .as_ref()
+        .map(|s| s.title.clone())
+        .unwrap_or(series.name.chars().take(120).collect());
+    let badge = saved
+        .as_ref()
+        .map(|s| s.badge.clone())
+        .unwrap_or_else(|| compilation_badge(&compilation.from_number, &compilation.to_number));
+    let generated = saved.filter(|set| {
+        set.source_ids
+            .iter()
+            .all(|id| sources.iter().any(|s| &s.id == id))
+    });
+    Ok(ThumbnailEditor {
+        title,
+        badge,
+        sources,
+        generated,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn generate_thumbnails_for_dir(
     engine: &JobEngine,
-    chapter_id: &str,
+    job_chapter_id: &str,
+    item_key: &str,
+    render_dir: &Path,
+    sources: &[ThumbnailSource],
+    empty_sources_msg: &str,
+    invalid_source_msg: &str,
     title: &str,
     badge: &str,
     source_ids: &[String],
@@ -200,11 +275,7 @@ pub async fn generate_chapter_thumbnails(
         badge.chars().count() <= 45,
         "Dòng phụ thumbnail tối đa 45 ký tự."
     );
-    let editor = get_chapter_thumbnails(pool, ws, chapter_id).await?;
-    ensure!(
-        !editor.sources.is_empty(),
-        "Chương chưa có ảnh truyện hợp lệ để tạo thumbnail."
-    );
+    ensure!(!sources.is_empty(), "{empty_sources_msg}");
     ensure!(
         source_ids.len() <= 3
             && source_ids
@@ -217,93 +288,157 @@ pub async fn generate_chapter_thumbnails(
     ensure!(
         source_ids
             .iter()
-            .all(|id| editor.sources.iter().any(|s| &s.id == id)),
-        "Khung đã chọn không thuộc nội dung được giữ lại của chương."
+            .all(|id| sources.iter().any(|s| &s.id == id)),
+        "{invalid_source_msg}"
     );
-    let render_dir = chapter_render_dir(pool, ws, chapter_id).await?;
+    std::fs::create_dir_all(render_dir)?;
     let version_dir = render_dir
         .join("thumbnails")
         .join(uuid::Uuid::new_v4().to_string());
     let python = resolve_worker_python()?;
-    // Keep automatic scoring bounded for very long chapters, sampling across the entire chapter.
-    let candidates: Vec<_> = if source_ids.is_empty() && editor.sources.len() > 300 {
+    // Keep automatic scoring bounded for very long chapters/compilations, sampling across the full list.
+    let candidates: Vec<_> = if source_ids.is_empty() && sources.len() > 300 {
         (0..300)
-            .map(|i| editor.sources[i * editor.sources.len() / 300].clone())
+            .map(|i| sources[i * sources.len() / 300].clone())
             .collect()
     } else if !source_ids.is_empty() {
-        editor
-            .sources
+        sources
             .iter()
             .filter(|s| source_ids.contains(&s.id))
             .cloned()
             .collect()
     } else {
-        editor.sources.clone()
+        sources.to_vec()
     };
     let params = serde_json::json!({"title": title, "badge": badge, "source_ids": source_ids, "sources": candidates, "output_dir": version_dir});
     let job = engine
         .enqueue_job(
-            chapter_id,
+            job_chapter_id,
             PipelineStep::PublishYoutube,
-            "youtube_thumbnails",
+            item_key,
             &sha256_hex(params.to_string().as_bytes()),
         )
         .await?;
+    let render_dir_buf = render_dir.to_path_buf();
+    let allowed_sources: Vec<String> = sources.iter().map(|s| s.id.clone()).collect();
     let output = engine
         .execute_job(
             &job,
-            chapter_id,
+            job_chapter_id,
             PipelineStep::PublishYoutube,
-            "youtube_thumbnails",
+            item_key,
             ResourceKind::Cpu,
-            |_| async {
-                let work: Result<String> = async {
-                    let event = tokio::time::timeout(
-                        Duration::from_secs(180),
-                        engine.image_workers.call_pooled(
-                            &python,
-                            &["-m", "comic_worker"],
-                            "image_heavy",
-                            1,
-                            WorkerRequest {
-                                id: uuid::Uuid::new_v4().to_string(),
-                                method: "compose_thumbnails".into(),
-                                params: params.clone(),
-                            },
-                        ),
-                    )
-                    .await
-                    .context("Tạo thumbnail quá thời gian chờ.")??;
-                    let data = match event {
-                        WorkerEvent::Result { ok: true, data, .. } => data,
-                        WorkerEvent::Error { msg, .. } => return Err(anyhow!(msg)),
-                        other => return Err(anyhow!("Phản hồi thumbnail không hợp lệ: {other:?}")),
-                    };
-                    let set = ThumbnailSet {
-                        title: title.clone(),
-                        badge: badge.clone(),
-                        source_ids: serde_json::from_value(data["source_ids"].clone())?,
-                        variants: serde_json::from_value(data["variants"].clone())?,
-                        selected_variant: "triptych".into(),
-                        primary_abs_path: render_dir.join("thumbnail.jpg").display().to_string(),
-                    };
-                    ensure!(
-                        set.source_ids
-                            .iter()
-                            .all(|id| editor.sources.iter().any(|s| &s.id == id)),
-                        "Worker trả ảnh nguồn không thuộc chương."
-                    );
-                    validate_set(&set, &render_dir)?;
-                    save_selection(&render_dir, &set)?;
-                    Ok(serde_json::to_string(&set)?)
+            move |_| {
+                let python = python.clone();
+                let params = params.clone();
+                let title = title.clone();
+                let badge = badge.clone();
+                let render_dir = render_dir_buf.clone();
+                let allowed_sources = allowed_sources.clone();
+                async move {
+                    let work: Result<String> = async {
+                        let event = tokio::time::timeout(
+                            Duration::from_secs(180),
+                            engine.image_workers.call_pooled(
+                                &python,
+                                &["-m", "comic_worker"],
+                                "image_heavy",
+                                1,
+                                WorkerRequest {
+                                    id: uuid::Uuid::new_v4().to_string(),
+                                    method: "compose_thumbnails".into(),
+                                    params: params.clone(),
+                                },
+                            ),
+                        )
+                        .await
+                        .context("Tạo thumbnail quá thời gian chờ.")??;
+                        let data = match event {
+                            WorkerEvent::Result { ok: true, data, .. } => data,
+                            WorkerEvent::Error { msg, .. } => return Err(anyhow!(msg)),
+                            other => return Err(anyhow!("Phản hồi thumbnail không hợp lệ: {other:?}")),
+                        };
+                        let set = ThumbnailSet {
+                            title: title.clone(),
+                            badge: badge.clone(),
+                            source_ids: serde_json::from_value(data["source_ids"].clone())?,
+                            variants: serde_json::from_value(data["variants"].clone())?,
+                            selected_variant: "triptych".into(),
+                            primary_abs_path: render_dir.join("thumbnail.jpg").display().to_string(),
+                        };
+                        ensure!(
+                            set.source_ids
+                                .iter()
+                                .all(|id| allowed_sources.iter().any(|s| s == id)),
+                            "Worker trả ảnh nguồn không hợp lệ."
+                        );
+                        validate_set(&set, &render_dir)?;
+                        save_selection(&render_dir, &set)?;
+                        Ok(serde_json::to_string(&set)?)
+                    }
+                    .await;
+                    work.map_err(|error| JobError::Permanent(error.to_string()))
                 }
-                .await;
-                work.map_err(|error| JobError::Permanent(error.to_string()))
             },
         )
         .await
         .map_err(|error| anyhow!(error.to_string()))?;
     Ok(serde_json::from_str(&output)?)
+}
+
+pub async fn generate_chapter_thumbnails(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    title: &str,
+    badge: &str,
+    source_ids: &[String],
+) -> Result<ThumbnailSet> {
+    let editor = get_chapter_thumbnails(pool, ws, chapter_id).await?;
+    let render_dir = chapter_render_dir(pool, ws, chapter_id).await?;
+    generate_thumbnails_for_dir(
+        engine,
+        chapter_id,
+        "youtube_thumbnails",
+        &render_dir,
+        &editor.sources,
+        "Chương chưa có ảnh truyện hợp lệ để tạo thumbnail.",
+        "Khung đã chọn không thuộc nội dung được giữ lại của chương.",
+        title,
+        badge,
+        source_ids,
+    )
+    .await
+}
+
+pub async fn generate_compilation_thumbnails(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    compilation_id: &str,
+    title: &str,
+    badge: &str,
+    source_ids: &[String],
+) -> Result<ThumbnailSet> {
+    let compilation = crate::compilation::get_compilation(pool, compilation_id).await?;
+    let editor = get_compilation_thumbnails(pool, ws, compilation_id).await?;
+    let comp_dir = crate::compilation::compilation_dir(pool, ws, &compilation).await?;
+    let job_chapter_id = crate::compilation::anchor_chapter_id(pool, &compilation).await?;
+    let item_key = format!("compilation_thumbnails:{compilation_id}");
+    generate_thumbnails_for_dir(
+        engine,
+        &job_chapter_id,
+        &item_key,
+        &comp_dir,
+        &editor.sources,
+        "Tập gộp chưa có ảnh truyện hợp lệ để tạo thumbnail.",
+        "Khung đã chọn không thuộc nội dung được giữ lại của tập gộp.",
+        title,
+        badge,
+        source_ids,
+    )
+    .await
 }
 
 fn save_selection(render_dir: &Path, set: &ThumbnailSet) -> Result<()> {
@@ -323,6 +458,18 @@ fn save_selection(render_dir: &Path, set: &ThumbnailSet) -> Result<()> {
     )
 }
 
+fn select_thumbnail_in_dir(render_dir: &Path, variant_id: &str) -> Result<ThumbnailSet> {
+    let mut set =
+        read_set(render_dir).context("Chưa có bộ thumbnail hợp lệ. Hãy tạo ảnh trước.")?;
+    ensure!(
+        set.variants.iter().any(|v| v.id == variant_id),
+        "Phương án thumbnail không hợp lệ."
+    );
+    set.selected_variant = variant_id.to_string();
+    save_selection(render_dir, &set)?;
+    Ok(set)
+}
+
 pub async fn select_chapter_thumbnail(
     pool: &SqlitePool,
     ws: &Workspace,
@@ -330,15 +477,18 @@ pub async fn select_chapter_thumbnail(
     variant_id: &str,
 ) -> Result<ThumbnailSet> {
     let render_dir = chapter_render_dir(pool, ws, chapter_id).await?;
-    let mut set =
-        read_set(&render_dir).context("Chưa có bộ thumbnail hợp lệ. Hãy tạo ảnh trước.")?;
-    ensure!(
-        set.variants.iter().any(|v| v.id == variant_id),
-        "Phương án thumbnail không hợp lệ."
-    );
-    set.selected_variant = variant_id.to_string();
-    save_selection(&render_dir, &set)?;
-    Ok(set)
+    select_thumbnail_in_dir(&render_dir, variant_id)
+}
+
+pub async fn select_compilation_thumbnail(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    compilation_id: &str,
+    variant_id: &str,
+) -> Result<ThumbnailSet> {
+    let compilation = crate::compilation::get_compilation(pool, compilation_id).await?;
+    let comp_dir = crate::compilation::compilation_dir(pool, ws, &compilation).await?;
+    select_thumbnail_in_dir(&comp_dir, variant_id)
 }
 
 pub async fn ensure_chapter_thumbnails(

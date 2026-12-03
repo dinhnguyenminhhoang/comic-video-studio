@@ -200,19 +200,45 @@ pub fn resolve_speaker(value: Option<&str>, characters: &[CharacterRecord]) -> O
     if value.is_empty() {
         return None;
     }
+    let norm = crate::ai::character_guard::normalize_name(value);
     let matches = characters
         .iter()
         .filter(|c| {
             c.id == value
-                || c.name.eq_ignore_ascii_case(value)
+                || crate::ai::character_guard::normalize_name(&c.name) == norm
                 || (!c.profile.vietnamese_name.is_empty()
-                    && c.profile.vietnamese_name.eq_ignore_ascii_case(value))
+                    && crate::ai::character_guard::normalize_name(&c.profile.vietnamese_name)
+                        == norm)
                 || c.aliases
                     .iter()
-                    .any(|alias| alias.eq_ignore_ascii_case(value))
+                    .any(|alias| crate::ai::character_guard::normalize_name(alias) == norm)
         })
         .collect::<Vec<_>>();
-    (matches.len() == 1).then(|| matches[0].id.clone())
+    if matches.len() == 1 {
+        return Some(matches[0].id.clone());
+    }
+    if matches.is_empty() {
+        let folded = crate::ai::character_guard::strip_vietnamese_diacritics(&norm);
+        if folded.chars().count() >= 4 {
+            let folded_matches = characters
+                .iter()
+                .filter(|c| {
+                    crate::ai::character_guard::strip_vietnamese_diacritics(&c.name) == folded
+                        || (!c.profile.vietnamese_name.is_empty()
+                            && crate::ai::character_guard::strip_vietnamese_diacritics(
+                                &c.profile.vietnamese_name,
+                            ) == folded)
+                        || c.aliases.iter().any(|alias| {
+                            crate::ai::character_guard::strip_vietnamese_diacritics(alias) == folded
+                        })
+                })
+                .collect::<Vec<_>>();
+            if folded_matches.len() == 1 {
+                return Some(folded_matches[0].id.clone());
+            }
+        }
+    }
+    None
 }
 
 pub fn ai_context(series: &Series) -> serde_json::Value {

@@ -1484,12 +1484,13 @@ pub async fn apply_vision_dialogues(
 
         // One region takes one line, so a second bubble given the same ID is not lost.
         let mut used: Vec<String> = Vec::new();
-        let series_id: String = sqlx::query_scalar(
-            "SELECT c.series_id FROM chapters c JOIN pages p ON p.chapter_id = c.id WHERE p.id = ?",
+        let (series_id, chap_number): (String, String) = sqlx::query_as(
+            "SELECT c.series_id, c.number FROM chapters c JOIN pages p ON p.chapter_id = c.id WHERE p.id = ?",
         )
         .bind(&panel.page_id)
         .fetch_one(&mut *tx)
         .await?;
+        let max_chapter = crate::story_memory::chapter_number(&chap_number);
         for (order, dlg) in panel.dialogues.iter().enumerate() {
             let kind = if ["dialogue", "narration", "sfx"].contains(&dlg.text_kind.as_str()) {
                 dlg.text_kind.as_str()
@@ -1512,12 +1513,13 @@ pub async fn apply_vision_dialogues(
             let speaker = if matched.is_some_and(|(_, _, manual)| *manual != 0) {
                 None
             } else {
-                ensure_ai_speaker(
+                ensure_ai_speaker_bounded(
                     &mut tx,
                     &series_id,
                     dlg.speaker.as_deref(),
                     kind,
                     panel.panel_id.as_deref(),
+                    max_chapter,
                 )
                 .await?
             };
@@ -1584,12 +1586,13 @@ pub async fn apply_vision_dialogues(
 
 /// Match the existing sheet first. A genuinely new, identifiable speaker gets a stable entry,
 /// even if the user has not created character profiles yet. Never invent identity for unknowns.
-pub(crate) async fn ensure_ai_speaker(
+pub(crate) async fn ensure_ai_speaker_bounded(
     conn: &mut sqlx::SqliteConnection,
     series_id: &str,
     speaker: Option<&str>,
     kind: &str,
     panel_id: Option<&str>,
+    max_chapter: Option<f64>,
 ) -> Result<Option<String>> {
     if kind != "dialogue" {
         return Ok(None);
@@ -1631,6 +1634,16 @@ pub(crate) async fn ensure_ai_speaker(
         "nhóm người",
         "người qua đường",
         "tạp binh",
+        "kẻ lạ mặt",
+        "người bí ẩn",
+        "nam nhân",
+        "nữ nhân",
+        "lão giả",
+        "thiếu niên",
+        "thiếu nữ",
+        "lính gác",
+        "hộ vệ",
+        "người lạ",
     ]
     .contains(&normalized.as_str())
     {
@@ -1646,43 +1659,141 @@ pub(crate) async fn ensure_ai_speaker(
     if let Some(row) = rows.iter().find(|row| row.get::<String, _>("id") == name) {
         return Ok(Some(row.get("id")));
     }
+
+    let row_names = |row: &sqlx::sqlite::SqliteRow| -> Vec<String> {
+        let aliases: Vec<String> =
+            serde_json::from_str(&row.get::<String, _>("aliases_json")).unwrap_or_default();
+        let profile: crate::models::CharacterProfile =
+            serde_json::from_str(&row.get::<String, _>("profile_json")).unwrap_or_default();
+        let mut all = vec![row.get::<String, _>("name")];
+        if !profile.vietnamese_name.trim().is_empty() {
+            all.push(profile.vietnamese_name);
+        }
+        all.extend(aliases);
+        all
+    };
+
     let matches = rows
         .iter()
         .filter(|row| {
-            let aliases: Vec<String> =
-                serde_json::from_str(&row.get::<String, _>("aliases_json")).unwrap_or_default();
-            let profile: crate::models::CharacterProfile =
-                serde_json::from_str(&row.get::<String, _>("profile_json")).unwrap_or_default();
-            row.get::<String, _>("name").to_lowercase() == normalized
-                || profile.vietnamese_name.to_lowercase() == normalized
-                || aliases
-                    .iter()
-                    .any(|a| a.trim().to_lowercase() == normalized)
+            row_names(row)
+                .into_iter()
+                .any(|n| crate::ai::character_guard::normalize_name(&n) == normalized)
         })
         .collect::<Vec<_>>();
     if matches.len() == 1 {
         return Ok(Some(matches[0].get("id")));
     }
+
+    let folded = crate::ai::character_guard::strip_vietnamese_diacritics(&normalized);
+
+    if matches.is_empty() {
+        // Honorific-stripped exact match (e.g. "Đại quản gia Trác Phàm" -> "Trác Phàm")
+        if let Some(stripped) = crate::ai::character_guard::strip_honorific_prefix(&normalized) {
+            let hon_matches = rows
+                .iter()
+                .filter(|row| {
+                    row_names(row)
+                        .into_iter()
+                        .any(|n| crate::ai::character_guard::normalize_name(&n) == stripped)
+                })
+                .collect::<Vec<_>>();
+            if hon_matches.len() == 1 {
+                return Ok(Some(hon_matches[0].get("id")));
+            }
+        }
+
+        // Diacritic-stripped exact match (e.g. "Co Nhat Pham" -> "Cổ Nhất Phàm")
+        if folded.chars().count() >= 4 {
+            let folded_matches = rows
+                .iter()
+                .filter(|row| {
+                    row_names(row)
+                        .into_iter()
+                        .any(|n| crate::ai::character_guard::strip_vietnamese_diacritics(&n) == folded)
+                })
+                .collect::<Vec<_>>();
+            if folded_matches.len() == 1 {
+                return Ok(Some(folded_matches[0].get("id")));
+            }
+        }
+
+        // Prior non-stale story_memories alias lookup (strictly < max_chapter when bounded)
+        let mem_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT m.document_json, c.number FROM story_memories m JOIN chapters c ON c.id = m.chapter_id WHERE c.series_id = ? AND m.stale = 0",
+        )
+        .bind(series_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut candidate_canonical_names = Vec::new();
+        for (doc_json, chap_no) in mem_rows {
+            if let Some(limit) = max_chapter {
+                let Some(n) = crate::story_memory::chapter_number(&chap_no) else {
+                    continue;
+                };
+                if n >= limit {
+                    continue;
+                }
+            }
+            let Ok(doc) = serde_json::from_str::<crate::story_memory::MemoryDocument>(&doc_json) else {
+                continue;
+            };
+            for mc in doc.characters {
+                let matched_mc = std::iter::once(mc.name.as_str())
+                    .chain(mc.aliases.iter().map(String::as_str))
+                    .any(|cand| {
+                        let cnorm = crate::ai::character_guard::normalize_name(cand);
+                        cnorm == normalized
+                            || (folded.chars().count() >= 4
+                                && crate::ai::character_guard::strip_vietnamese_diacritics(&cnorm)
+                                    == folded)
+                    });
+                if matched_mc {
+                    candidate_canonical_names.push(mc.name);
+                }
+            }
+        }
+        if !candidate_canonical_names.is_empty() {
+            let mem_db_matches = rows
+                .iter()
+                .filter(|row| {
+                    let names = row_names(row);
+                    candidate_canonical_names.iter().any(|cn| {
+                        let cnn = crate::ai::character_guard::normalize_name(cn);
+                        let cnf = crate::ai::character_guard::strip_vietnamese_diacritics(&cnn);
+                        names.iter().any(|rn| {
+                            let rnn = crate::ai::character_guard::normalize_name(rn);
+                            rnn == cnn
+                                || (cnf.chars().count() >= 4
+                                    && crate::ai::character_guard::strip_vietnamese_diacritics(&rnn)
+                                        == cnf)
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
+            if mem_db_matches.len() == 1 {
+                return Ok(Some(mem_db_matches[0].get("id")));
+            }
+        }
+    }
+
     if matches.is_empty()
         && !crate::story_memory::is_generic_appearance_name(&name)
         && normalized.split_whitespace().count() >= 2
         && normalized.chars().count() >= 5
     {
         let suffix = format!(" {normalized}");
+        let folded_suffix = format!(" {folded}");
         let suffix_matches = rows
             .iter()
             .filter(|row| {
-                let profile: crate::models::CharacterProfile =
-                    serde_json::from_str(&row.get::<String, _>("profile_json")).unwrap_or_default();
-                let check = |full: &str| {
-                    let norm_full = full
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .to_lowercase();
-                    norm_full.split_whitespace().count() >= 3 && norm_full.ends_with(&suffix)
-                };
-                check(&row.get::<String, _>("name")) || check(&profile.vietnamese_name)
+                row_names(row).into_iter().any(|full| {
+                    let norm_full = crate::ai::character_guard::normalize_name(&full);
+                    norm_full.split_whitespace().count() >= 3
+                        && (norm_full.ends_with(&suffix)
+                            || crate::ai::character_guard::strip_vietnamese_diacritics(&norm_full)
+                                .ends_with(&folded_suffix))
+                })
             })
             .collect::<Vec<_>>();
         if suffix_matches.len() == 1 {
@@ -1730,20 +1841,23 @@ pub async fn apply_ai_translations(
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     for item in items {
-        let row = sqlx::query("SELECT c.series_id, tr.panel_id, tr.delivery_edited FROM text_regions tr JOIN pages p ON p.id = tr.page_id JOIN chapters c ON c.id = p.chapter_id WHERE tr.id = ? AND c.id = ?")
+        let row = sqlx::query("SELECT c.series_id, c.number, tr.panel_id, tr.delivery_edited FROM text_regions tr JOIN pages p ON p.id = tr.page_id JOIN chapters c ON c.id = p.chapter_id WHERE tr.id = ? AND c.id = ?")
             .bind(&item.region_id).bind(chapter_id).fetch_optional(&mut *tx).await?;
         let Some(row) = row else {
             continue;
         };
         let series_id: String = row.get("series_id");
+        let chap_number: String = row.get("number");
+        let max_chapter = crate::story_memory::chapter_number(&chap_number);
         let panel_id: Option<String> = row.get("panel_id");
         let speaker = if row.get::<i64, _>("delivery_edited") == 0 {
-            ensure_ai_speaker(
+            ensure_ai_speaker_bounded(
                 &mut tx,
                 &series_id,
                 item.speaker.as_deref(),
                 &item.text_kind,
                 panel_id.as_deref(),
+                max_chapter,
             )
             .await?
         } else {

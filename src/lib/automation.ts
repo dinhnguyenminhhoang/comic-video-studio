@@ -2,6 +2,7 @@ import type { AutomationSettings, SeriesGrouping, SeriesTriggerConfig } from "./
 
 const STEP_LABELS: Record<string, string> = {
   preflight: "Kiểm tra cấu hình",
+  reset: "Xóa dữ liệu cũ",
   panel_split: "Tách khung",
   ocr: "Phát hiện chữ",
   inpaint: "Xóa chữ",

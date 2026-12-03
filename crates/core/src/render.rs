@@ -9,18 +9,82 @@ use crate::timeline::{
     build_srt_cues_window, chapter_render_dir, load_chapter_timeline, validate_timeline_sources,
     write_chapter_srt_segments,
 };
-use crate::workspace::{Workspace, sha256_hex};
+use crate::workspace::{Workspace, sha256_hex, write_atomic};
 use anyhow::{Context, Result, anyhow};
 use futures_util::stream::{self, StreamExt};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, RgbaImage};
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::UNIX_EPOCH;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+
+pub const RENDER_META_FILENAME: &str = "render_meta.json";
+
+/// Sidecar manifest describing the rendered `final_1080p.mp4` segments so multi-chapter
+/// compilations can omit intermediate intro/outro cards without re-rendering chapters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RenderMeta {
+    #[serde(default)]
+    pub intro_ms: u64,
+    #[serde(default)]
+    pub body_ms: u64,
+    #[serde(default)]
+    pub outro_ms: u64,
+    #[serde(default)]
+    pub total_ms: u64,
+    #[serde(default)]
+    pub intro_video_ms: Option<u64>,
+    #[serde(default)]
+    pub outro_video_ms: Option<u64>,
+    #[serde(default)]
+    pub intro_part: Option<String>,
+    #[serde(default)]
+    pub body_parts: Vec<String>,
+    #[serde(default)]
+    pub outro_part: Option<String>,
+    #[serde(default)]
+    pub has_bgm: bool,
+}
+
+/// Loads `render_meta.json` from a chapter's render directory if present and valid.
+pub fn load_render_meta(render_dir: &Path) -> Option<RenderMeta> {
+    let bytes = std::fs::read(render_dir.join(RENDER_META_FILENAME)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+async fn probe_duration_ms(ffprobe: &Path, video: &Path) -> Option<u64> {
+    let out = Command::new(ffprobe)
+        .hide_window()
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(video)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let secs: f64 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .ok()?;
+    (secs.is_finite() && secs > 0.0).then_some((secs * 1000.0).round() as u64)
+}
 
 /// Resolves FFmpeg and ffprobe executables (bundled sidecar -> env var -> system PATH).
 pub fn resolve_ffmpeg_binaries() -> (Option<PathBuf>, Option<PathBuf>) {
@@ -1231,7 +1295,15 @@ fn segment_render_hash(
     sha256_hex(payload.to_string().as_bytes())[..12].to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryRole {
+    Intro,
+    Body,
+    Outro,
+}
+
 struct RenderEntry {
+    role: EntryRole,
     prefix: String,
     item_key: String,
     segment: TimelineSegment,
@@ -1386,6 +1458,7 @@ pub async fn render_chapter_video(
     );
     if let Some((segment, extra_identity)) = intro_entry {
         entries.push(RenderEntry {
+            role: EntryRole::Intro,
             prefix: "intro".into(),
             item_key: "part_intro".into(),
             segment,
@@ -1394,6 +1467,7 @@ pub async fn render_chapter_video(
     }
     for seg in &timeline.segments {
         entries.push(RenderEntry {
+            role: EntryRole::Body,
             prefix: format!("seg_{:04}", seg.idx + 1),
             item_key: format!("part_{:04}", seg.idx + 1),
             segment: seg.clone(),
@@ -1402,11 +1476,24 @@ pub async fn render_chapter_video(
     }
     if let Some((segment, extra_identity)) = outro_entry {
         entries.push(RenderEntry {
+            role: EntryRole::Outro,
             prefix: "outro".into(),
             item_key: "part_outro".into(),
             segment,
             extra_identity,
         });
+    }
+
+    let mut intro_ms = 0u64;
+    let mut body_ms = 0u64;
+    let mut outro_ms = 0u64;
+    for entry in &entries {
+        let seg_ms = entry.segment.duration_ms + entry.segment.pause_ms;
+        match entry.role {
+            EntryRole::Intro => intro_ms += seg_ms,
+            EntryRole::Body => body_ms += seg_ms,
+            EntryRole::Outro => outro_ms += seg_ms,
+        }
     }
 
     let effective_segments: Vec<TimelineSegment> =
@@ -1526,14 +1613,16 @@ pub async fn render_chapter_video(
     let mut units: Vec<RenderUnit> = Vec::with_capacity(entries.len());
     let mut rendered_count = 0usize;
     let mut reused_count = 0usize;
+    let is_batchable = |idx: usize| -> bool {
+        !computed[idx].single_cached
+            && computed[idx].is_static
+            && entries[computed[idx].entry_idx].role == EntryRole::Body
+    };
     let mut i = 0usize;
     while i < computed.len() {
-        if !computed[i].single_cached && computed[i].is_static && can_batch_static {
+        if is_batchable(i) && can_batch_static {
             let mut run_end = i;
-            while run_end < computed.len()
-                && !computed[run_end].single_cached
-                && computed[run_end].is_static
-            {
+            while run_end < computed.len() && is_batchable(run_end) {
                 run_end += 1;
             }
             let run_len = run_end - i;
@@ -2216,6 +2305,34 @@ pub async fn render_chapter_video(
     units.sort_by_key(|u| match u {
         RenderUnit::Single { order_idx, .. } | RenderUnit::StaticBatch { order_idx, .. } => *order_idx,
     });
+    let rel_part_path = |path: &Path| -> String {
+        path.strip_prefix(&render_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let mut intro_part: Option<String> = None;
+    let mut body_parts: Vec<String> = Vec::new();
+    let mut outro_part: Option<String> = None;
+    for u in &units {
+        match u {
+            RenderUnit::Single {
+                entry_idx,
+                part_path,
+                ..
+            } => {
+                let rel = rel_part_path(part_path);
+                match entries[*entry_idx].role {
+                    EntryRole::Intro => intro_part = Some(rel),
+                    EntryRole::Body => body_parts.push(rel),
+                    EntryRole::Outro => outro_part = Some(rel),
+                }
+            }
+            RenderUnit::StaticBatch { batch_path, .. } => {
+                body_parts.push(rel_part_path(batch_path));
+            }
+        }
+    }
     let part_files: Vec<PathBuf> = units
         .into_iter()
         .map(|u| match u {
@@ -2330,6 +2447,40 @@ pub async fn render_chapter_video(
         )
         .await
         .map_err(|error| anyhow!(error.to_string()))?;
+
+    if !preview_540p {
+        let (intro_video_ms, outro_video_ms) = if has_bgm {
+            if let Some(ffprobe) = resolve_ffmpeg_binaries().1 {
+                let intro_v = match intro_part.as_deref() {
+                    Some(rel) => probe_duration_ms(&ffprobe, &render_dir.join(rel)).await,
+                    None => None,
+                };
+                let outro_v = match outro_part.as_deref() {
+                    Some(rel) => probe_duration_ms(&ffprobe, &render_dir.join(rel)).await,
+                    None => None,
+                };
+                (intro_v, outro_v)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let meta = RenderMeta {
+            intro_ms,
+            body_ms,
+            outro_ms,
+            total_ms: total_duration_ms,
+            intro_video_ms,
+            outro_video_ms,
+            intro_part,
+            body_parts,
+            outro_part,
+            has_bgm,
+        };
+        let bytes = serde_json::to_vec_pretty(&meta)?;
+        write_atomic(&render_dir.join(RENDER_META_FILENAME), &bytes)?;
+    }
 
     Ok(RenderResult {
         output_abs_path: final_output.display().to_string(),

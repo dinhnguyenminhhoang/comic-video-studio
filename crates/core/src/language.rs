@@ -121,8 +121,8 @@ pub fn instructions(style: &LanguageStyle, task: WritingTask) -> Option<String> 
     }
     let mut rules = Vec::new();
     rules.push(match task {
-        WritingTask::Translation => "Chỉ đổi CÁCH NÓI của câu dịch: giữ đúng nghĩa, không thêm sự kiện hay lời bình. Mức độ suồng sã phải hợp tính cách, tuổi và vai vế người nói; nhân vật trang nghiêm hoặc trẻ em nói nhẹ hơn hẳn. SFX không áp dụng.",
-        WritingTask::Narration => "Áp dụng cho lời kể trong `segments`. `chapter_summary` phải viết trung tính, đầy đủ chữ, không từ lóng và không từ tục.",
+        WritingTask::Translation => "Chỉ đổi CÁCH NÓI của câu dịch: giữ đúng nghĩa, không thêm sự kiện hay lời bình. Mức độ suồng sã phải hợp tính cách, tuổi và vai vế người nói; nhân vật trang nghiêm hoặc trẻ em nói nhẹ hơn hẳn. Tính cách (`personality`), kiểu nói (`speech_style`) và xưng hô gốc của từng nhân vật được ưu tiên tuyệt đối hơn tiếng lóng, giọng cà khịa hay chửi thề. SFX không áp dụng.",
+        WritingTask::Narration => "Áp dụng cho lời kể trong `segments`. `chapter_summary` phải viết trung tính, đầy đủ chữ, không từ lóng và không từ tục. Giọng cà khịa hoặc tiếng lóng chỉ dành cho lời bình của người kể, TUYỆT ĐỐI không làm méo mó tính cách, thái độ, cách xưng hô hay tên gọi chuẩn của từng nhân vật.",
     }.to_string());
     if let Some(rule) = region_rule(style.region) {
         rules.push(rule.to_string());

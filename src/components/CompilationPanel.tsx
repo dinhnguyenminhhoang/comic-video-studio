@@ -20,6 +20,10 @@ const smallButton = "rounded bg-zinc-800 px-2 py-1 hover:bg-zinc-700";
 export function CompilationPanel() {
   const seriesList = useAppStore((s) => s.seriesList);
   const selectedSeriesId = useAppStore((s) => s.selectedSeriesId);
+  const setSelectedSeriesId = useAppStore((s) => s.setSelectedSeriesId);
+  const setSelectedCompilationId = useAppStore((s) => s.setSelectedCompilationId);
+  const setPublishMode = useAppStore((s) => s.setPublishMode);
+  const setActiveTab = useAppStore((s) => s.setActiveTab);
   const [seriesId, setSeriesId] = useState(selectedSeriesId ?? "");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
@@ -146,6 +150,24 @@ export function CompilationPanel() {
                   <button type="button" className={smallButton} onClick={() => setWatching(watching === item.id ? null : item.id)}>{watching === item.id ? "Đóng video" : "Xem video"}</button>
                   <button type="button" className={smallButton} onClick={() => revealItemInDir(item.video_path!).catch((error) => setNotice(String(error)))}>Mở thư mục</button>
                 </>}
+                {!active && item.status !== "cancelled" && (
+                  <button
+                    type="button"
+                    className={
+                      item.video_path
+                        ? "rounded bg-indigo-600 px-2 py-1 font-medium text-white hover:bg-indigo-500"
+                        : smallButton
+                    }
+                    onClick={() => {
+                      setSelectedSeriesId(item.series_id);
+                      setSelectedCompilationId(item.id);
+                      setPublishMode("compilation");
+                      setActiveTab("publish");
+                    }}
+                  >
+                    Banner &amp; Đăng YT
+                  </button>
+                )}
                 {!active && <button type="button" disabled={busy} className={`${smallButton} text-red-300`} onClick={() => remove(item)}>Xóa</button>}
               </span>
             </div>

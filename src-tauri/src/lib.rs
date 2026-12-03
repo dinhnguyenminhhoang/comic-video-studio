@@ -4,6 +4,7 @@ use pipeline_core::compilation::{Compilation, SeriesGrouping};
 use pipeline_core::ai::pipeline::{
     RunMode, filter_non_story_panels_chapter,
     generate_chapter_metadata as core_generate_chapter_metadata,
+    generate_compilation_metadata as core_generate_compilation_metadata,
     rewrite_script_segment as core_rewrite_script_segment, run_generate_script_confirmed,
     run_translate_chapter, run_vision_scene_chapter, run_vision_translate_chapter,
 };
@@ -1036,6 +1037,17 @@ async fn generate_chapter_metadata(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn generate_compilation_metadata(
+    state: State<'_, AppState>,
+    compilation_id: String,
+) -> Result<ChapterMetadataSuggestion, String> {
+    let ctx = state.get_or_init().await?;
+    core_generate_compilation_metadata(&ctx.pool, &ctx.job_engine, &compilation_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // --- Phase 4: TTS, Timeline, Subtitles & FFmpeg Render ---
 
 #[tauri::command]
@@ -1082,6 +1094,60 @@ async fn select_chapter_thumbnail(
         &ctx.pool,
         &ctx.workspace,
         &chapter_id,
+        &variant_id,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_compilation_thumbnails(
+    state: State<'_, AppState>,
+    compilation_id: String,
+) -> Result<pipeline_core::thumbnails::ThumbnailEditor, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::thumbnails::get_compilation_thumbnails(
+        &ctx.pool,
+        &ctx.workspace,
+        &compilation_id,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn generate_compilation_thumbnails(
+    state: State<'_, AppState>,
+    compilation_id: String,
+    title: String,
+    badge: String,
+    source_ids: Vec<String>,
+) -> Result<pipeline_core::thumbnails::ThumbnailSet, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::thumbnails::generate_compilation_thumbnails(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &compilation_id,
+        &title,
+        &badge,
+        &source_ids,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn select_compilation_thumbnail(
+    state: State<'_, AppState>,
+    compilation_id: String,
+    variant_id: String,
+) -> Result<pipeline_core::thumbnails::ThumbnailSet, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::thumbnails::select_compilation_thumbnail(
+        &ctx.pool,
+        &ctx.workspace,
+        &compilation_id,
         &variant_id,
     )
     .await
@@ -1425,6 +1491,73 @@ async fn set_youtube_thumbnail(
     .map_err(|e| format!("{e:#}"))
 }
 
+#[tauri::command]
+async fn get_compilation_youtube_publish_state(
+    state: State<'_, AppState>,
+    compilation_id: String,
+) -> Result<PublishState, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::get_compilation_publish_state(
+        &ctx.pool,
+        &ctx.workspace,
+        &compilation_id,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn save_compilation_youtube_publish_document(
+    state: State<'_, AppState>,
+    compilation_id: String,
+    document: PublishDocument,
+) -> Result<(), String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::save_compilation_publish_document(
+        &ctx.pool,
+        &ctx.workspace,
+        &compilation_id,
+        &document,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn publish_compilation_to_youtube(
+    state: State<'_, AppState>,
+    compilation_id: String,
+    allow_duplicate: bool,
+) -> Result<YoutubeUploadResult, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::upload::publish_compilation(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &compilation_id,
+        allow_duplicate,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn set_compilation_youtube_thumbnail(
+    state: State<'_, AppState>,
+    compilation_id: String,
+    video_id: String,
+) -> Result<(), String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::upload::set_compilation_thumbnail(
+        &ctx.pool,
+        &ctx.workspace,
+        &compilation_id,
+        &video_id,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
 // --- Automation: scheduled chapter checks and end-to-end production ---
 
 #[tauri::command]
@@ -1530,10 +1663,11 @@ async fn start_auto_run(
     state: State<'_, AppState>,
     chapter_id: String,
     confirm_overwrite: bool,
+    fresh_rebuild: Option<bool>,
 ) -> Result<AutoRun, String> {
     let ctx = state.get_or_init().await?;
     ctx.automation
-        .start_run(&chapter_id, confirm_overwrite)
+        .start_run_with_options(&chapter_id, confirm_overwrite, fresh_rebuild.unwrap_or(false))
         .await
         .map_err(|e| e.to_string())
 }
@@ -1788,9 +1922,13 @@ pub fn run() {
             reorder_script_segments,
             get_chapter_cost,
             generate_chapter_metadata,
+            generate_compilation_metadata,
             get_chapter_thumbnails,
             generate_chapter_thumbnails,
             select_chapter_thumbnail,
+            get_compilation_thumbnails,
+            generate_compilation_thumbnails,
+            select_compilation_thumbnail,
             get_ffmpeg_capabilities,
             resolve_workspace_file,
             synthesize_segment_tts,
@@ -1816,6 +1954,10 @@ pub fn run() {
             save_youtube_publish_document,
             publish_chapter_to_youtube,
             set_youtube_thumbnail,
+            get_compilation_youtube_publish_state,
+            save_compilation_youtube_publish_document,
+            publish_compilation_to_youtube,
+            set_compilation_youtube_thumbnail,
             list_jobs,
             cancel_job,
             retry_job,
