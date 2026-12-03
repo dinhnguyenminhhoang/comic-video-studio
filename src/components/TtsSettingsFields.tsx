@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { isTauriRuntime, tauriApi, type LocalVoiceCatalog, type TtsBackend, type TtsConfig } from "../lib/tauriApi";
-import { backendDefaults, inputClass, isVieNeuVoice, voiceLabel } from "../lib/projectSettings";
+import { Loader2, Volume2 } from "lucide-react";
+import { isTauriRuntime, tauriApi, toAssetUrl, type LocalVoiceCatalog, type TtsBackend, type TtsConfig } from "../lib/tauriApi";
+import { backendDefaults, DEFAULT_VOICE_PREVIEW_SAMPLE, inputClass, isVieNeuVoice, secondaryButtonClass, voiceLabel } from "../lib/projectSettings";
 
 export function TtsSettingsFields({ value, onChange, disabled = false, onAvailabilityChange }: {
   value: TtsConfig; onChange: (value: TtsConfig) => void; disabled?: boolean;
@@ -12,6 +13,10 @@ export function TtsSettingsFields({ value, onChange, disabled = false, onAvailab
   const [loading, setLoading] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
+  const [sampleText, setSampleText] = useState(DEFAULT_VOICE_PREVIEW_SAMPLE);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const latest = useRef({ value, onChange });
   latest.current = { value, onChange };
   useEffect(() => {
@@ -36,6 +41,23 @@ export function TtsSettingsFields({ value, onChange, disabled = false, onAvailab
   useEffect(() => {
     onAvailabilityChange?.(engine !== "vieneu" || (!!catalog?.installed && catalog.voices.length > 0 && !loading));
   }, [engine, catalog, loading, onAvailabilityChange]);
+  const previewUnavailable = !isTauriRuntime() || (engine === "vieneu" && (!catalog?.installed || localVoices.length === 0 || loading));
+  const handlePreviewVoice = async () => {
+    if (!isTauriRuntime()) {
+      setPreviewError("Mở app desktop để nghe thử giọng đọc.");
+      return;
+    }
+    setPreviewBusy(true);
+    setPreviewError(null);
+    try {
+      const wavPath = await tauriApi.previewTtsVoice(value, sampleText);
+      setPreviewUrl(`${toAssetUrl(wavPath)}?v=${Date.now()}`);
+    } catch (err) {
+      setPreviewError(`Lỗi nghe thử giọng: ${String(err)}`);
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
   return <fieldset disabled={disabled} className="grid gap-4 sm:grid-cols-2 disabled:opacity-50">
     <label className="space-y-1 text-xs text-zinc-400">Engine
       <select aria-label="Engine giọng đọc" className={inputClass} value={engine} onChange={e => {
@@ -77,6 +99,20 @@ export function TtsSettingsFields({ value, onChange, disabled = false, onAvailab
     <label className="space-y-1 text-xs text-zinc-400 sm:col-span-2">Chỉ dẫn cách đọc
       <textarea className={inputClass} rows={2} value={value.instructions} onChange={e => update({ instructions: e.target.value })} placeholder="Đọc rõ, ngắt nhịp tự nhiên; hạ giọng ở đoạn hồi hộp…" />
     </label>
+    <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 sm:col-span-2">
+      <label className="block space-y-1 text-xs text-zinc-400">
+        <span>Câu mẫu nghe thử (có thể nhập tên nhân vật để kiểm tra phát âm)</span>
+        <input className={inputClass} value={sampleText} onChange={e => setSampleText(e.target.value)} placeholder={DEFAULT_VOICE_PREVIEW_SAMPLE} />
+      </label>
+      <div className="flex flex-wrap items-center gap-3">
+        <button type="button" disabled={disabled || previewBusy || previewUnavailable} onClick={handlePreviewVoice} className={`inline-flex items-center gap-1.5 ${secondaryButtonClass}`}>
+          {previewBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Volume2 className="h-3.5 w-3.5" />}
+          {previewBusy ? "Đang tổng hợp…" : "Nghe thử giọng"}
+        </button>
+        {previewError && <span role="status" className="text-xs text-red-300">{previewError}</span>}
+      </div>
+      {previewUrl && <audio key={previewUrl} controls autoPlay src={previewUrl} className="h-9 w-full" />}
+    </div>
     <p className="text-xs leading-relaxed text-zinc-500 sm:col-span-2">
       {value.backend === "local" ? (engine === "vieneu" ? "VieNeu-TTS giữ nguyên 1 chất giọng ổn định theo tốc độ, cao độ và âm lượng đã chọn (không bẻ giọng theo cảm xúc để tránh rè/méo tiếng). Model được tải ở lần tạo audio đầu tiên."
         : "Nam Minh và Hoài My dùng Edge TTS miễn phí, cần Internet và không cần API key. Nếu Edge lỗi, app sẽ báo lỗi và giữ đúng lựa chọn giọng của bạn.")

@@ -75,6 +75,7 @@ use pipeline_core::timeline::{
     write_chapter_srt,
 };
 use pipeline_core::tts::{
+    preview_tts_voice as core_preview_tts_voice,
     synthesize_chapter_tts as core_synth_chapter_tts,
     synthesize_segment_tts as core_synth_segment_tts,
 };
@@ -1205,6 +1206,18 @@ async fn synthesize_segment_tts(
 }
 
 #[tauri::command]
+async fn preview_tts_voice(
+    state: State<'_, AppState>,
+    config: TtsConfig,
+    sample_text: Option<String>,
+) -> Result<String, String> {
+    let ctx = state.get_or_init().await?;
+    core_preview_tts_voice(&ctx.pool, &ctx.workspace, &config, sample_text.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn list_local_tts_voices(
     engine: String,
 ) -> Result<pipeline_core::models::LocalVoiceCatalog, String> {
@@ -2187,6 +2200,7 @@ pub fn run() {
             get_ffmpeg_capabilities,
             resolve_workspace_file,
             synthesize_segment_tts,
+            preview_tts_voice,
             list_local_tts_voices,
             synthesize_chapter_tts,
             build_chapter_timeline,

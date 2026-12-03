@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
 
+pub const DEFAULT_VOICE_PREVIEW_SAMPLE: &str = "Ai cũng cười nhạo gọi hắn là phế vật — cho đến khi hắn rút kiếm chém vỡ cả lôi đài chỉ bằng một chiêu!";
+
 /// Deterministic cache hash for a segment's TTS audio (Plan Section 2 Step 8).
 pub fn tts_cache_key(text: &str, cfg: &TtsConfig) -> String {
     if cfg.backend == TtsBackend::Local {
@@ -39,6 +41,31 @@ pub fn tts_cache_key(text: &str, cfg: &TtsConfig) -> String {
         serde_json::json!({"version": if cfg.pitch != 0.0 { 3 } else { 2 }, "text": text.trim(), "config": cfg})
             .to_string()
             .as_bytes(),
+    )
+}
+
+/// Deterministic cache hash for voice preview clips in `cache/voice_previews/`.
+pub fn voice_preview_cache_key(cfg: &TtsConfig, sample_text: Option<&str>) -> String {
+    let mut canonical = cfg.clone();
+    normalize_default_and_local_voice(&mut canonical);
+    let text = sample_text
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_VOICE_PREVIEW_SAMPLE);
+    sha256_hex(
+        json!({
+            "version": 1,
+            "backend": canonical.backend,
+            "model": canonical.model,
+            "voice": canonical.voice,
+            "speed": canonical.speed,
+            "pitch": canonical.pitch,
+            "volume": canonical.volume,
+            "instructions": canonical.instructions,
+            "text": text,
+        })
+        .to_string()
+        .as_bytes(),
     )
 }
 
@@ -486,6 +513,52 @@ fn is_transient_tts_error(message: &str) -> bool {
         || ["no audio was received", "không trả về audio hợp lệ", "429"]
             .iter()
             .any(|marker| lower.contains(marker))
+}
+
+async fn synthesize_local_oneshot_once(text: &str, cfg: &TtsConfig, out_path: &Path) -> Result<()> {
+    let python = resolve_worker_python()?;
+    let is_vieneu = is_vieneu_voice(&cfg.voice);
+    let skip_wav_convert = !is_vieneu && resolve_ffmpeg_binaries().0.is_some();
+    let mut client = WorkerClient::spawn(&python, &["-m", "comic_worker"]).await?;
+    let evt = client
+        .call(WorkerRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            method: "tts_synthesize".into(),
+            params: json!({
+                "text": text,
+                "out": out_path.display().to_string(),
+                "voice": cfg.voice,
+                "speed": cfg.speed,
+                "pitch": cfg.pitch,
+                "volume": cfg.volume,
+                "skip_wav_convert": skip_wav_convert,
+                "engine_policy": "strict-v1",
+            }),
+        })
+        .await;
+    let _ = client.shutdown().await;
+    match evt? {
+        WorkerEvent::Result { ok: true, data, .. } => validate_local_identity(&data, cfg),
+        WorkerEvent::Error { msg, .. } => Err(anyhow!("Local TTS worker error: {msg}")),
+        other => Err(anyhow!("Unexpected worker response: {other:?}")),
+    }
+}
+
+async fn synthesize_local_oneshot(text: &str, cfg: &TtsConfig, out_path: &Path) -> Result<()> {
+    let mut attempt = 1;
+    loop {
+        match synthesize_local_oneshot_once(text, cfg, out_path).await {
+            Err(error)
+                if attempt < LOCAL_TTS_TRIES && is_transient_tts_error(&format!("{error:#}")) =>
+            {
+                tracing::warn!("Preview speech attempt {attempt} failed, retrying: {error:#}");
+                let wait = attempt * LOCAL_TTS_RETRY_STEP_SECS;
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 async fn synthesize_local_with_retry(engine: &JobEngine, text: &str, cfg: &TtsConfig, out_path: &Path) -> Result<()> {
@@ -1121,6 +1194,90 @@ async fn ensure_cached_tts_wav(
         let _ = std::fs::remove_file(&raw_tmp);
     }
     Ok(())
+}
+
+/// Synthesizes a short cached preview WAV for the given TTS settings and returns its path.
+pub async fn preview_tts_voice(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    cfg: &TtsConfig,
+    sample_text: Option<&str>,
+) -> Result<String> {
+    crate::project::validate_tts(cfg)?;
+    let mut voice_cfg = cfg.clone();
+    normalize_default_and_local_voice(&mut voice_cfg);
+    crate::project::validate_tts(&voice_cfg)?;
+
+    let text = sample_text
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_VOICE_PREVIEW_SAMPLE);
+    let key = voice_preview_cache_key(&voice_cfg, Some(text));
+    let preview_dir = ws.cache_dir().join("voice_previews");
+    std::fs::create_dir_all(&preview_dir)?;
+    let cached = preview_dir.join(format!("{key}.wav"));
+
+    if cached.is_file()
+        && (voice_cfg.backend != TtsBackend::Local || local_cache_matches(&cached, &voice_cfg))
+    {
+        return Ok(cached.display().to_string());
+    }
+
+    let settings = load_settings(pool).await?;
+    let conn = resolve_tts_connection(&settings, voice_cfg.backend)?;
+    let raw_tmp = cached.with_extension("raw.wav");
+
+    let synth_res: Result<()> = match voice_cfg.backend {
+        TtsBackend::OpenAi | TtsBackend::Custom => {
+            let pid = if voice_cfg.backend == TtsBackend::Custom {
+                ProviderId::Custom
+            } else {
+                ProviderId::OpenAi
+            };
+            let bytes = synthesize_openai_tts(
+                text,
+                &voice_cfg,
+                pid,
+                conn.custom_base.as_deref(),
+                conn.custom_provider_id.as_deref(),
+            )
+            .await?;
+            write_atomic(&raw_tmp, &bytes)
+        }
+        TtsBackend::Gemini => {
+            let pid = if conn.gemini_direct {
+                ProviderId::Gemini
+            } else {
+                ProviderId::Custom
+            };
+            let bytes = synthesize_gemini_tts(
+                text,
+                &voice_cfg,
+                conn.custom_base.as_deref(),
+                pid,
+                conn.custom_provider_id.as_deref(),
+            )
+            .await?;
+            write_atomic(&raw_tmp, &bytes)
+        }
+        TtsBackend::Local => synthesize_local_oneshot(text, &voice_cfg, &raw_tmp).await,
+    };
+
+    if let Err(err) = synth_res {
+        let _ = std::fs::remove_file(&raw_tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = postprocess_wav_with_ffmpeg(&raw_tmp, &cached, &voice_cfg).await {
+        let _ = std::fs::remove_file(&raw_tmp);
+        return Err(err);
+    }
+    if voice_cfg.backend == TtsBackend::Local {
+        let metadata = serde_json::to_vec(&expected_local_identity(&voice_cfg))?;
+        write_atomic(&cached.with_extension("json"), &metadata)?;
+    }
+    let _ = std::fs::remove_file(&raw_tmp);
+    Ok(cached.display().to_string())
 }
 
 pub async fn synthesize_segment_tts(

@@ -1020,6 +1020,8 @@ export const tauriApi = {
     segmentId: string;
     config: TtsConfig;
   }) => invoke<ScriptSegmentRecord>("synthesize_segment_tts", params),
+  previewTtsVoice: (config: TtsConfig, sampleText?: string | null) =>
+    invoke<string>("preview_tts_voice", { config, sampleText: sampleText ?? null }),
   synthesizeChapterTts: (chapterId: string, config: TtsConfig) =>
     invoke<ScriptSegmentRecord[]>("synthesize_chapter_tts", {
       chapterId,

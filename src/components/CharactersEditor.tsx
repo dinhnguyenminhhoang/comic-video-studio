@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { isTauriRuntime, tauriApi, type CharacterProfile, type CharacterRecord, type TtsConfig } from "../lib/tauriApi";
+import { Loader2, Volume2 } from "lucide-react";
+import { isTauriRuntime, tauriApi, toAssetUrl, type CharacterProfile, type CharacterRecord, type TtsConfig } from "../lib/tauriApi";
 import { confirmDialog } from "../lib/dialog";
-import { buttonClass, defaultCharacterProfile, defaultTtsConfig, inputClass } from "../lib/projectSettings";
+import { buttonClass, defaultCharacterProfile, defaultTtsConfig, DEFAULT_VOICE_PREVIEW_SAMPLE, inputClass, secondaryButtonClass } from "../lib/projectSettings";
 
 export function CharactersEditor({ seriesId, tts = defaultTtsConfig, onChanged }: { seriesId: string; tts?: TtsConfig; onChanged?: () => void }) {
   const [characters, setCharacters] = useState<CharacterRecord[]>([]);
@@ -12,7 +13,10 @@ export function CharactersEditor({ seriesId, tts = defaultTtsConfig, onChanged }
   const [profile, setProfile] = useState<CharacterProfile>(defaultCharacterProfile);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  const reset = () => { setEditing(null); setName(""); setAliases(""); setDescription(""); setProfile(defaultCharacterProfile()); };
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const reset = () => { setEditing(null); setName(""); setAliases(""); setDescription(""); setProfile(defaultCharacterProfile()); setPreviewUrl(null); setPreviewError(null); };
   useEffect(() => {
     let active = true;
     reset(); setCharacters([]); setNotice(null);
@@ -79,10 +83,33 @@ export function CharactersEditor({ seriesId, tts = defaultTtsConfig, onChanged }
           <button className="text-xs text-indigo-300" onClick={() => update({ pronouns: [...profile.pronouns, { target_id: "", self_pronoun: "", other_pronoun: "" }] })}>+ Thêm cặp xưng hô</button>
         </div>
         <label className="flex items-center gap-2 text-sm text-zinc-300"><input type="checkbox" checked={!!profile.voice} onChange={e => update({ voice: e.target.checked ? { backend: tts.backend, voice: tts.voice, speed: tts.speed, pitch: tts.pitch } : null })} />Giọng riêng khi lồng tiếng</label>
-        {profile.voice && <div className="grid gap-3 sm:grid-cols-3">
-          <label className="space-y-1 text-xs text-zinc-400">Giọng ({tts.backend})<input className={inputClass} value={profile.voice.voice} onChange={e => update({ voice: { ...profile.voice!, backend: tts.backend, voice: e.target.value } })} /></label>
-          <label className="space-y-1 text-xs text-zinc-400">Tốc độ<input type="number" min={tts.backend === "local" ? 0.5 : 0.25} max={tts.backend === "local" ? 2 : 4} step={0.05} className={inputClass} value={profile.voice.speed} onChange={e => update({ voice: { ...profile.voice!, speed: Number(e.target.value) } })} /></label>
-          <label className="space-y-1 text-xs text-zinc-400">Cao độ<input type="number" min={-12} max={12} step={0.5} className={inputClass} value={profile.voice.pitch} onChange={e => update({ voice: { ...profile.voice!, pitch: Number(e.target.value) } })} /></label>
+        {profile.voice && <div className="space-y-2">
+          <div className="grid gap-3 sm:grid-cols-3">
+            <label className="space-y-1 text-xs text-zinc-400">Giọng ({tts.backend})<input className={inputClass} value={profile.voice.voice} onChange={e => update({ voice: { ...profile.voice!, backend: tts.backend, voice: e.target.value } })} /></label>
+            <label className="space-y-1 text-xs text-zinc-400">Tốc độ<input type="number" min={tts.backend === "local" ? 0.5 : 0.25} max={tts.backend === "local" ? 2 : 4} step={0.05} className={inputClass} value={profile.voice.speed} onChange={e => update({ voice: { ...profile.voice!, speed: Number(e.target.value) } })} /></label>
+            <label className="space-y-1 text-xs text-zinc-400">Cao độ<input type="number" min={-12} max={12} step={0.5} className={inputClass} value={profile.voice.pitch} onChange={e => update({ voice: { ...profile.voice!, pitch: Number(e.target.value) } })} /></label>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <button type="button" disabled={previewBusy || !isTauriRuntime()} onClick={async () => {
+              if (!profile.voice) return;
+              setPreviewBusy(true);
+              setPreviewError(null);
+              try {
+                const merged: TtsConfig = { ...tts, voice: profile.voice.voice || tts.voice, speed: profile.voice.speed, pitch: profile.voice.pitch };
+                const wavPath = await tauriApi.previewTtsVoice(merged, DEFAULT_VOICE_PREVIEW_SAMPLE);
+                setPreviewUrl(`${toAssetUrl(wavPath)}?v=${Date.now()}`);
+              } catch (err) {
+                setPreviewError(`Lỗi nghe thử giọng: ${String(err)}`);
+              } finally {
+                setPreviewBusy(false);
+              }
+            }} className={`inline-flex items-center gap-1.5 ${secondaryButtonClass}`}>
+              {previewBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Volume2 className="h-3.5 w-3.5" />}
+              {previewBusy ? "Đang tổng hợp…" : "Nghe thử"}
+            </button>
+            {previewError && <span role="status" className="text-xs text-red-300">{previewError}</span>}
+          </div>
+          {previewUrl && <audio key={previewUrl} controls autoPlay src={previewUrl} className="h-9 w-full" />}
         </div>}
         {profile.voice?.backend && profile.voice.backend !== tts.backend && <p className="text-xs text-amber-300">Giọng riêng đang thuộc engine {profile.voice.backend}. Nhập giọng của engine hiện tại để dùng; trong lúc đó app dùng giọng mặc định.</p>}
         <p className="text-xs text-zinc-500">Giọng riêng dùng cùng engine của bộ truyện. Chưa gán giọng hoặc chưa xác định người nói sẽ dùng giọng mặc định.</p>
