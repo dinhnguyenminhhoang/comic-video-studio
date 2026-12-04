@@ -16,7 +16,7 @@ repository = "https://github.com/dinhnguyenminhhoang/comic-video-studio-"
 [workspace.dependencies]
 anyhow = "1"
 async-trait = "0.1"
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
 futures-util = "0.3"
