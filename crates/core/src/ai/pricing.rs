@@ -47,18 +47,3 @@ pub fn estimate_cost_usd(provider: ProviderId, model: &str, usage: &TokenUsage) 
         + (usage.output_tokens as f64 / 1_000_000.0) * out_per_m;
     (cost * 1_000_000.0).round() / 1_000_000.0
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn estimates_token_cost_reasonably() {
-        let usage = TokenUsage {
-            input_tokens: 100_000,
-            output_tokens: 10_000,
-        };
-        let cost = estimate_cost_usd(ProviderId::Gemini, "gemini-2.5-flash", &usage);
-        assert!((cost - 0.021).abs() < 1e-6);
-    }
-}

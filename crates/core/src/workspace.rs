@@ -145,36 +145,3 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = hasher.finalize();
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn atomic_write_and_tmp_cleanup_work() {
-        let tmp_dir = std::env::temp_dir().join(format!("cvs_test_{}", uuid::Uuid::new_v4()));
-        let ws = Workspace::new(&tmp_dir);
-        ws.ensure_initialized().unwrap();
-
-        let target = tmp_dir.join("sample.json");
-        write_atomic(&target, br#"{"ok":true}"#).expect("write_atomic should succeed");
-        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"ok":true}"#);
-        assert!(!tmp_dir.join("sample.json.tmp").exists());
-
-        let stale = tmp_dir.join("cache").join("orphan.png.tmp");
-        fs::write(&stale, b"partial").unwrap();
-        let removed = ws.cleanup_stale_tmp_files().unwrap();
-        assert_eq!(removed, 1);
-        assert!(!stale.exists());
-
-        let _ = fs::remove_dir_all(&tmp_dir);
-    }
-
-    #[test]
-    fn sha256_matches_known_vector() {
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-}

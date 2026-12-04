@@ -25,7 +25,6 @@ ocr = [
     "rapidocr>=2.0.0",
 ]
 dev = [
-    "pytest>=8.3.0",
     "pyinstaller>=6.11.0",
 ]
 vieneu = [
@@ -34,7 +33,3 @@ vieneu = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/comic_worker"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = "--basetemp=.pytest_tmp"

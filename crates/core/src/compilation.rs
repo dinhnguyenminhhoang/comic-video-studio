@@ -379,26 +379,10 @@ pub async fn create_manual(
     step: Option<u32>,
 ) -> Result<Vec<Compilation>> {
     ensure!(
-        from.is_finite() && to.is_finite() && from >= 0.0 && from <= to,
-        "Khoảng chương không hợp lệ."
-    );
-    ensure!(
         step.is_none_or(|s| (1..=MAX_GROUP_SIZE).contains(&s)),
         "Bước nhảy phải từ 1 đến {MAX_GROUP_SIZE}."
     );
-    let mut chapters: Vec<(f64, Chapter)> = db::list_chapters_by_series(pool, series_id)
-        .await?
-        .into_iter()
-        .filter(|c| c.page_count > 0)
-        .filter_map(|c| Some((crate::trigger::chapter_value(&c.number)?, c)))
-        .filter(|(n, _)| *n >= from - EPSILON && *n <= to + EPSILON)
-        .collect();
-    chapters.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let chapters: Vec<Chapter> = chapters.into_iter().map(|(_, c)| c).collect();
-    ensure!(
-        !chapters.is_empty(),
-        "Không có chương nào đã tải trong khoảng này."
-    );
+    let chapters = chapters_in_range(pool, series_id, from, to).await?;
     let size = step.map_or(chapters.len(), |s| s as usize);
     ensure!(
         size <= MAX_GROUP_SIZE as usize,
@@ -445,6 +429,105 @@ pub async fn create_manual(
         created.push(get_compilation(pool, &id).await?);
     }
     Ok(created)
+}
+
+/// Joins chapters numbered `from`..=`to` right away, in this process, for the command-line
+/// agent workflow (`pipeline-cli compile`). Unlike `create_manual` it never queues a chapter
+/// production, which the app would make with the AI provider: every chapter must already have
+/// its video. Groups are made as in `create_manual` and joined as the app's queue would.
+pub async fn compile_now(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &crate::job::JobEngine,
+    series_id: &str,
+    from: f64,
+    to: f64,
+    step: Option<u32>,
+) -> Result<Vec<Compilation>> {
+    let chapters = chapters_in_range(pool, series_id, from, to).await?;
+    let missing = without_video(
+        pool,
+        ws,
+        &chapters.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+    )
+    .await?;
+    let numbers: Vec<&str> = chapters
+        .iter()
+        .filter(|c| missing.contains(&c.id))
+        .map(|c| c.number.as_str())
+        .collect();
+    ensure!(
+        numbers.is_empty(),
+        "Các chương chưa có video 1080p: {}. Làm video từng chương trước (pipeline-cli produce).",
+        numbers.join(", ")
+    );
+
+    let mut joined = Vec::new();
+    for item in create_manual(pool, ws, series_id, from, to, step).await? {
+        match readiness(pool, ws, &item).await? {
+            Readiness::Ready(parts) => {
+                ensure!(
+                    claim(pool, &item.id).await?,
+                    "Tập {} vừa bị hủy hoặc đang được app ghép.",
+                    item.label()
+                );
+                let merged = async {
+                    // The same single FFmpeg slot as chapter rendering.
+                    let _permit = engine
+                        .acquire_resource(crate::job::ResourceKind::Ffmpeg)
+                        .await?;
+                    merge(pool, ws, &item, &parts).await
+                }
+                .await;
+                if let Err(error) = merged {
+                    let error = crate::secrets::redact_secrets(&format!("Ghép video lỗi: {error:#}"));
+                    set_blocked(pool, &item.id, "merging", &error, true).await?;
+                    anyhow::bail!("{} ({}): {error}", item.label(), item.id);
+                }
+            }
+            Readiness::Waiting => {
+                // Left waiting, the app's queue would join it later on its own.
+                mark_cancelled(pool, &item.id).await?;
+                anyhow::bail!(
+                    "Một chương của {} đang được xử lý ở nơi khác. Chờ xong rồi chạy lại.",
+                    item.label()
+                );
+            }
+            Readiness::Blocked { error, retryable } => {
+                set_blocked(pool, &item.id, "waiting", &error, retryable).await?;
+                anyhow::bail!("{} ({}): {error}", item.label(), item.id);
+            }
+        }
+        joined.push(get_compilation(pool, &item.id).await?);
+    }
+    Ok(joined)
+}
+
+/// Imported chapters of a series numbered `from`..=`to`, in reading order.
+async fn chapters_in_range(
+    pool: &SqlitePool,
+    series_id: &str,
+    from: f64,
+    to: f64,
+) -> Result<Vec<Chapter>> {
+    ensure!(
+        from.is_finite() && to.is_finite() && from >= 0.0 && from <= to,
+        "Khoảng chương không hợp lệ."
+    );
+    let mut chapters: Vec<(f64, Chapter)> = db::list_chapters_by_series(pool, series_id)
+        .await?
+        .into_iter()
+        .filter(|c| c.page_count > 0)
+        .filter_map(|c| Some((crate::trigger::chapter_value(&c.number)?, c)))
+        .filter(|(n, _)| *n >= from - EPSILON && *n <= to + EPSILON)
+        .collect();
+    chapters.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let chapters: Vec<Chapter> = chapters.into_iter().map(|(_, c)| c).collect();
+    ensure!(
+        !chapters.is_empty(),
+        "Không có chương nào đã tải trong khoảng này."
+    );
+    Ok(chapters)
 }
 
 /// Queues a downloaded group from the new-chapter check and moves the series' progress past it,

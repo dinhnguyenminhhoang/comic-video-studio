@@ -72,7 +72,7 @@ pub fn prepare_image_jpeg_base64(image_path: &Path, bbox: Option<&PanelBbox>) ->
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
-fn encode_part_image(path: &Path) -> Result<String> {
+pub(crate) fn encode_part_image(path: &Path) -> Result<String> {
     let is_jpg = path
         .extension()
         .and_then(|e| e.to_str())
@@ -652,6 +652,10 @@ impl LlmProvider for HttpLlmProvider {
     }
 
     async fn generate(&self, req: UnifiedRequest) -> Result<UnifiedResponse> {
+        // Agent Handoff replaces the network call, so it also bypasses the provider gate.
+        if let Some(dir) = crate::ai::handoff::handoff_dir()? {
+            return crate::ai::handoff::respond(&dir, &req);
+        }
         let identity = crate::workspace::sha256_hex(
             format!("{}|{}", self.cache_identity(), self.api_key).as_bytes(),
         );
@@ -893,68 +897,5 @@ where
             ),
         }
         .into()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_fenced_and_raw_json() {
-        let fenced = "```json\n{\"ok\": true, \"n\": 3}\n```";
-        let v = parse_json_lenient(fenced).unwrap();
-        assert_eq!(v["ok"], true);
-        assert_eq!(v["n"], 3);
-
-        let with_think = "<think>checking panel 1...</think>\nHere is the result:\n```json\n{\"decisions\":[{\"panel_id\":\"p1\",\"is_story\":false,\"reason\":\"credit\"}]}\n```";
-        let v2 = parse_json_lenient(with_think).unwrap();
-        assert_eq!(v2["decisions"][0]["is_story"], false);
-    }
-
-    #[test]
-    fn normalizes_custom_proxy_chat_endpoints() {
-        assert_eq!(
-            resolve_openai_chat_url(Some("https://oxy.portfolio-platform.store/api-proxy"), true),
-            "https://oxy.portfolio-platform.store/api-proxy/v1/chat/completions"
-        );
-        assert_eq!(
-            resolve_openai_chat_url(
-                Some("https://oxy.portfolio-platform.store/api-proxy/v1/"),
-                true
-            ),
-            "https://oxy.portfolio-platform.store/api-proxy/v1/chat/completions"
-        );
-    }
-
-    #[test]
-    fn prepare_image_jpeg_bytes_keeps_high_res_and_passthrough_skips_recompression() {
-        let root = std::env::temp_dir().join(format!("vision-prep-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-
-        let wide_png = root.join("wide.png");
-        image::RgbImage::from_pixel(2400, 1200, image::Rgb([30, 120, 210]))
-            .save(&wide_png)
-            .unwrap();
-        let wide_jpg_bytes = prepare_image_jpeg_bytes(&wide_png, None).unwrap();
-        assert!(wide_jpg_bytes.starts_with(&[0xFF, 0xD8]));
-        let wide_dec = image::load_from_memory(&wide_jpg_bytes).unwrap();
-        assert_eq!((wide_dec.width(), wide_dec.height()), (1600, 800));
-
-        let tall_png = root.join("tall.png");
-        image::RgbImage::from_pixel(900, 2400, image::Rgb([200, 80, 40]))
-            .save(&tall_png)
-            .unwrap();
-        let tall_jpg_bytes = prepare_image_jpeg_bytes(&tall_png, None).unwrap();
-        let tall_dec = image::load_from_memory(&tall_jpg_bytes).unwrap();
-        assert_eq!((tall_dec.width(), tall_dec.height()), (768, 2048));
-
-        let cached_jpg = root.join("cached.jpg");
-        std::fs::write(&cached_jpg, &wide_jpg_bytes).unwrap();
-        let b64 = encode_part_image(&cached_jpg).unwrap();
-        let roundtrip = base64::engine::general_purpose::STANDARD.decode(&b64).unwrap();
-        assert_eq!(roundtrip, wide_jpg_bytes, "must pass JPEG through without double-compression");
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

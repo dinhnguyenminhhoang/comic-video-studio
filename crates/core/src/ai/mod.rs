@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod character_guard;
+pub mod handoff;
 pub mod pipeline;
 pub mod pricing;
 pub mod prompts;

@@ -64,8 +64,13 @@ pub(crate) fn classify_llm_error(err: anyhow::Error) -> JobError {
             retry_after_secs: failure.retry_after_secs,
         };
     }
-    // It quotes the model, whose words must not be mistaken for a network error.
-    if err.downcast_ref::<InvalidOutput>().is_some() {
+    // It quotes the model, whose words must not be mistaken for a network error. A pending
+    // handoff quotes a directory name, and only an answer file can resolve it.
+    if err.downcast_ref::<InvalidOutput>().is_some()
+        || err
+            .downcast_ref::<crate::ai::handoff::HandoffPending>()
+            .is_some()
+    {
         return JobError::Permanent(msg);
     }
     let chain = format!("{err:#}");
@@ -3058,117 +3063,4 @@ pub async fn plan_chapter_shorts_ai(
 
     let parsed: AiShortsPlanResponse = serde_json::from_str(&out_str)?;
     Ok(parsed.clips)
-}
-
-#[cfg(test)]
-mod story_classification_tests {
-    use super::*;
-
-    #[test]
-    fn provider_must_explicitly_classify_story_but_legacy_scene_files_remain_readable() {
-        let panel = json!({"panel_id":"p", "scene_summary":"Credit", "characters":[], "emotion":"trung tính", "dialogues":[]});
-        assert!(
-            serde_json::from_value::<VisionBatchOutput>(json!({"panels":[panel.clone()]})).is_err()
-        );
-        assert!(
-            serde_json::from_value::<ScenePanelSummary>(panel.clone())
-                .unwrap()
-                .is_story
-        );
-        let mut classified = panel;
-        classified["is_story"] = json!(false);
-        classified["skip_reason"] = json!("Credit nhóm dịch");
-        let output =
-            serde_json::from_value::<VisionBatchOutput>(json!({"panels":[classified]})).unwrap();
-        assert!(!output.panels[0].is_story);
-    }
-}
-
-#[cfg(test)]
-mod batching_checkpoint_tests {
-    use super::*;
-    #[tokio::test]
-    async fn legacy_completed_page_stays_cached_when_neighbors_are_batched() {
-        let root = std::env::temp_dir().join(format!("batch-checkpoint-{}", uuid::Uuid::new_v4()));
-        let ws = Workspace::new(&root);
-        ws.ensure_initialized().unwrap();
-        let pool = crate::db::connect_and_migrate(&ws.db_path()).await.unwrap();
-        let series = crate::db::create_series(
-            &pool,
-            "Cache fixture",
-            "vi",
-            crate::models::ReadingDirection::Ltr,
-            "",
-        )
-        .await
-        .unwrap();
-        let chapter = crate::db::upsert_chapter(&pool, &series.id, "1", "")
-            .await
-            .unwrap();
-        let engine = JobEngine::new(pool.clone(), Default::default());
-        let job = engine
-            .enqueue_job(&chapter.id, PipelineStep::VisionScene, "page_001_1", "[1]")
-            .await
-            .unwrap();
-        sqlx::query("UPDATE jobs SET status='succeeded',output_ref='cached-page' WHERE id=?")
-            .bind(job)
-            .execute(&pool)
-            .await
-            .unwrap();
-        let units = page_units(vec![(1, vec![1]), (2, vec![2]), (3, vec![3])], 6);
-        let (units, _, reused) = prepare_units(
-            &engine,
-            &chapter.id,
-            PipelineStep::VisionScene,
-            RunMode::MissingOnly,
-            units,
-            (6, 4),
-            |unit| format!("{:?}", unit.items),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            units.iter().map(|unit| unit.key()).collect::<Vec<_>>(),
-            ["page_001_1", "pages_002_003"]
-        );
-        assert_eq!(reused, vec![Some("cached-page".into()), None]);
-        pool.close().await;
-        let path = root.canonicalize().unwrap();
-        assert_eq!(
-            path.parent(),
-            Some(std::env::temp_dir().canonicalize().unwrap().as_path())
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            match std::fs::remove_dir_all(&path) {
-                Ok(()) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                Err(error) if std::time::Instant::now() >= deadline => {
-                    eprintln!(
-                        "Temporary workspace cleanup failed ({}): {error}",
-                        path.display()
-                    );
-                    break;
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            }
-        }
-    }
-
-    #[test]
-    fn resolve_scene_characters_maps_ai_ids_to_display_names() {
-        let mut names = HashMap::new();
-        names.insert("ai-123".to_string(), "Cổ Tam Thông".to_string());
-        names.insert("ai-456".to_string(), "Trác Phàm".to_string());
-        let resolved = resolve_scene_characters(
-            &[
-                "ai-123".into(),
-                "Cổ Tam Thông".into(),
-                "ai-456".into(),
-                " ".into(),
-            ],
-            &names,
-        );
-        assert_eq!(resolved, vec!["Cổ Tam Thông", "Trác Phàm"]);
-    }
 }

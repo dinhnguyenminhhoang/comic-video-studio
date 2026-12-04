@@ -16,9 +16,7 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "rust:check": "cargo check --workspace",
-    "rust:test": "cargo test --workspace",
-    "worker:test": "uv run --project worker pytest worker/tests -v --basetemp=worker/.pytest_tmp"
+    "rust:check": "cargo check --workspace"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.5",

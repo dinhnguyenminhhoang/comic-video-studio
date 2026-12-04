@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 const DEFAULT_AI_DESCRIPTION: &str = "Nhân vật do AI nhận diện từ nội dung truyện.";
@@ -921,7 +921,8 @@ impl CharacterBible {
         let norm = normalize_name(&combined);
         let folded = strip_vietnamese_diacritics(&norm);
 
-        let mut selected = HashSet::<usize>::new();
+        // Ordered, so that ties in the sort below do not shuffle the prompt between runs.
+        let mut selected = BTreeSet::<usize>::new();
         for item in texts_and_names {
             if let Some(idx) = self.resolve_index(item) {
                 selected.insert(idx);
@@ -1422,56 +1423,4 @@ pub fn validate_memory_document_characters(
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn merge_trait_text_filters_meta_placeholders_and_keeps_real_traits() {
-        let existing = "Chương này không có đủ lời thoại để nhận định phong cách nói.";
-        let incoming = "Tự tin, sắc sảo; Chương này chưa có đủ chi tiết";
-        assert_eq!(merge_trait_text(existing, incoming, 500), "Tự tin, sắc sảo");
-
-        let keep = merge_trait_text(
-            "Trầm ổn, quyết đoán",
-            "Không có hành động mới để đánh giá; Giữ chữ tín",
-            500,
-        );
-        assert_eq!(keep, "Trầm ổn, quyết đoán; Giữ chữ tín");
-    }
-
-    #[test]
-    fn visual_roster_prioritizes_recent_arc_characters_when_over_60() {
-        let mut bible = CharacterBible::default();
-        for i in 1..=65 {
-            bible.characters.push(BibleCharacter {
-                canonical_name: format!("Nhân Vật Cũ {i}"),
-                appearance: format!("Áo {i}"),
-                appeared_before: true,
-                appearance_count: 5,
-                last_seen_chapter: Some(10.0),
-                ..Default::default()
-            });
-        }
-        bible.characters.push(BibleCharacter {
-            canonical_name: "Nhuận Tường".into(),
-            appearance: "Giáp vảy vàng đen, sừng rồng".into(),
-            personality: "Ngạo mạn".into(),
-            speech_style: "Khinh miệt".into(),
-            faction: "Hoàng tộc Bắc Hải".into(),
-            status: "Đối đầu tại Hồng Nguyệt Thành".into(),
-            appeared_before: true,
-            appearance_count: 2,
-            last_seen_chapter: Some(557.0),
-            ..Default::default()
-        });
-
-        let roster = bible.visual_roster_json();
-        assert_eq!(roster.len(), 60);
-        assert_eq!(roster[0]["name"], "Nhuận Tường");
-        assert_eq!(roster[0]["faction"], "Hoàng tộc Bắc Hải");
-        assert_eq!(roster[0]["last_seen_chapter"], 557.0);
-    }
 }

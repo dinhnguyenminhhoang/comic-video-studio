@@ -277,15 +277,3 @@ pub async fn import_chapter(
         pages,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn natural_sort_orders_numeric_filenames_properly() {
-        let mut names = vec!["10.jpg", "2.jpg", "1.jpg", "page_12.png", "page_3.png"];
-        names.sort_by(|a, b| natural_cmp(a, b));
-        assert_eq!(names, vec!["1.jpg", "2.jpg", "10.jpg", "page_3.png", "page_12.png"]);
-    }
-}

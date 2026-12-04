@@ -38,6 +38,12 @@ pub const SOURCE_TRIGGER: &str = "trigger";
 const IDLE_WAIT: Duration = Duration::from_secs(5);
 const SCHEDULER_TICK: Duration = Duration::from_secs(30);
 const INPAINT_TILE: u32 = 1024;
+const AGENT_RUN_INTERRUPTED: &str =
+    "Lần chạy bằng agent bị ngắt giữa chừng. Chạy lại `pipeline-cli produce` để làm tiếp.";
+/// `settings` key prefix, followed by a run ID, that marks a run made by `produce_chapter_now`.
+/// A key rather than a column or table: a schema change would stop app builds that predate it
+/// from opening the database.
+const AGENT_RUN_KEY: &str = "agent_run:";
 
 const SELECT_RUNS: &str = "SELECT r.id, r.chapter_id, r.source, r.status, r.step, r.detail, r.fresh_rebuild, r.error, r.warnings_json, r.video_path, r.created_at, r.started_at, r.finished_at, c.number AS chapter_number, s.id AS series_id, s.name AS series_name FROM auto_runs r JOIN chapters c ON c.id = r.chapter_id JOIN series s ON s.id = c.series_id";
 
@@ -151,10 +157,28 @@ pub(crate) async fn insert_run_with_options(
 }
 
 /// Puts runs interrupted by closing the app back in the queue; finished steps are not redone.
+/// An interrupted agent run is marked failed instead: queued, the app would send its AI
+/// requests to the provider. `pipeline-cli produce` resumes it.
 pub async fn recover_interrupted_runs(pool: &SqlitePool) -> Result<u64> {
+    recover_interrupted_agent_runs(pool).await?;
     let result = sqlx::query(
         "UPDATE auto_runs SET status = 'queued', started_at = NULL WHERE status = 'running'",
     )
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Marks agent runs left `running` by a process that stopped as failed, so that
+/// `produce_chapter_now` can continue them. Only for when no agent process is running.
+pub async fn recover_interrupted_agent_runs(pool: &SqlitePool) -> Result<u64> {
+    let result = sqlx::query(
+        "UPDATE auto_runs SET status = 'failed', error = ?, finished_at = datetime('now')
+         WHERE status = 'running'
+           AND EXISTS (SELECT 1 FROM settings s WHERE s.key = ? || auto_runs.id)",
+    )
+    .bind(AGENT_RUN_INTERRUPTED)
+    .bind(AGENT_RUN_KEY)
     .execute(pool)
     .await?;
     Ok(result.rows_affected())
@@ -230,6 +254,8 @@ async fn preflight(pool: &SqlitePool, chapter: &Chapter, series: &Series) -> Res
     crate::project::validate_tts(&project.tts)?;
 
     let settings = load_settings(pool).await?;
+    // With Agent Handoff no request reaches the provider, so its key is not needed.
+    let handoff = crate::ai::handoff::handoff_dir()?.is_some();
     let narration = chapter.audio_mode.unwrap_or(series.audio_mode) == AudioMode::Narration;
     let mut tasks = vec!["vision_scene", "translate"];
     if narration {
@@ -245,7 +271,9 @@ async fn preflight(pool: &SqlitePool, chapter: &Chapter, series: &Series) -> Res
             })?;
         let connection = settings.task_connection(profile)?;
         ensure!(
-            get_provider_api_key(connection.provider, connection.custom_provider_id)?.is_some(),
+            handoff
+                || get_provider_api_key(connection.provider, connection.custom_provider_id)?
+                    .is_some(),
             "Chưa cấu hình API key cho tác vụ '{task}'."
         );
     }
@@ -575,6 +603,7 @@ pub async fn reset_chapter_for_fresh_rebuild(
 }
 
 /// Runs every remaining step of a chapter and returns the 1080p video path.
+#[allow(clippy::too_many_arguments)]
 async fn produce_chapter(
     ws: &Workspace,
     engine: &JobEngine,
@@ -582,6 +611,7 @@ async fn produce_chapter(
     confirm_overwrite: bool,
     fresh_rebuild: bool,
     previous_step: &str,
+    uploads: bool,
     progress: &mut Progress<'_>,
 ) -> Result<String> {
     let pool = progress.pool;
@@ -674,7 +704,7 @@ async fn produce_chapter(
         }
     }
 
-    if project.automation.upload_drive {
+    if uploads && project.automation.upload_drive {
         let drive = get_google_drive_status(pool, ws).await?;
         if drive.enabled && drive.configured {
             if drive.auto_upload_1080p {
@@ -708,6 +738,182 @@ async fn produce_chapter(
     }
 
     Ok(video)
+}
+
+/// What `produce_chapter_now` did.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AgentProduction {
+    pub run_id: String,
+    /// Whether an earlier agent run of the chapter was continued rather than a new one started.
+    pub resumed: bool,
+    pub video_path: String,
+    pub warnings: Vec<String>,
+}
+
+/// Produces a chapter in this process from its saved project settings, exactly as the app's
+/// queue would, for the command-line agent workflow (`pipeline-cli produce`).
+///
+/// The run is recorded in `auto_runs`, so the library and compilations see it, but it is never
+/// queued: the app's queue cannot take it, and the app does not resume it after a crash (see
+/// `recover_interrupted_runs`). Without `fresh_rebuild`, the newest run of the chapter is
+/// continued from where it stopped when it is an agent run that did not succeed. Google Drive
+/// uploads run only when `uploads` is set; Ctrl+C cancels the run.
+pub async fn produce_chapter_now(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    confirm_overwrite: bool,
+    fresh_rebuild: bool,
+    uploads: bool,
+) -> Result<AgentProduction> {
+    db::get_chapter_by_id(pool, chapter_id)
+        .await?
+        .context("Không tìm thấy chương.")?;
+    let _operation = engine.try_begin_chapter_operation(chapter_id, "tạo video bằng agent")?;
+
+    // (id, status, confirm_overwrite, fresh_rebuild, step, made by the agent)
+    let latest: Option<(String, String, bool, bool, String, bool)> = sqlx::query_as(
+        "SELECT r.id, r.status, r.confirm_overwrite, r.fresh_rebuild, r.step,
+                EXISTS (SELECT 1 FROM settings s WHERE s.key = ? || r.id)
+         FROM auto_runs r WHERE r.chapter_id = ? ORDER BY r.rowid DESC LIMIT 1",
+    )
+    .bind(AGENT_RUN_KEY)
+    .bind(chapter_id)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((_, status, _, _, _, by_agent)) = &latest {
+        match (status.as_str(), *by_agent) {
+            ("queued", _) => anyhow::bail!(
+                "Chương đang chờ trong hàng đợi tự động của app. Hủy nó trong app trước, nếu không app sẽ gọi provider AI."
+            ),
+            ("running", false) => {
+                anyhow::bail!("App đang tạo video cho chương này. Chờ app làm xong hoặc hủy trong app.")
+            }
+            ("running", true) => anyhow::bail!(
+                "Một lần chạy bằng agent khác đang làm chương này. Nếu nó đã bị tắt ngang, chạy `pipeline-cli recover-agent-runs` rồi chạy lại."
+            ),
+            _ => {}
+        }
+    }
+
+    let resume = latest.filter(|(_, status, _, _, _, by_agent)| {
+        !fresh_rebuild && *by_agent && matches!(status.as_str(), "failed" | "cancelled")
+    });
+    let (run_id, confirm_overwrite, fresh_rebuild, previous_step) = match &resume {
+        Some((id, _, confirm, fresh, step, _)) => {
+            let confirm = *confirm || confirm_overwrite;
+            let claimed = sqlx::query(
+                "UPDATE auto_runs SET status = 'running', confirm_overwrite = ?, started_at = datetime('now'),
+                        finished_at = NULL, error = NULL, warnings_json = '[]'
+                 WHERE id = ? AND status IN ('failed', 'cancelled')",
+            )
+            .bind(confirm)
+            .bind(id)
+            .execute(pool)
+            .await?;
+            ensure!(
+                claimed.rows_affected() > 0,
+                "Lần chạy trước của chương vừa bị thay đổi. Chạy lại lệnh."
+            );
+            (id.clone(), confirm, *fresh, step.clone())
+        }
+        None => {
+            let id = uuid::Uuid::new_v4().to_string();
+            let confirm = confirm_overwrite || fresh_rebuild;
+            let mut tx = pool.begin().await?;
+            sqlx::query(
+                "INSERT INTO auto_runs (id, chapter_id, source, status, confirm_overwrite, fresh_rebuild, started_at)
+                 VALUES (?, ?, ?, 'running', ?, ?, datetime('now'))",
+            )
+            .bind(&id)
+            .bind(chapter_id)
+            .bind(SOURCE_QUICK)
+            .bind(confirm)
+            .bind(fresh_rebuild)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO settings (key, value) VALUES (? || ?, datetime('now'))")
+                .bind(AGENT_RUN_KEY)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            (id, confirm, fresh_rebuild, String::new())
+        }
+    };
+
+    let token = CancellationToken::new();
+    let mut progress = Progress {
+        pool,
+        run_id: &run_id,
+        cancel: &token,
+        warnings: Vec::new(),
+    };
+    let result = {
+        let work = produce_chapter(
+            ws,
+            engine,
+            chapter_id,
+            confirm_overwrite,
+            fresh_rebuild,
+            &previous_step,
+            uploads,
+            &mut progress,
+        );
+        tokio::pin!(work);
+        tokio::select! {
+            result = &mut work => result,
+            _ = tokio::signal::ctrl_c() => {
+                token.cancel();
+                Err(anyhow!("Đã hủy."))
+            },
+        }
+    };
+    if token.is_cancelled() {
+        // As in the app: stop the jobs still running so no further request is sent.
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM jobs WHERE chapter_id = ? AND status IN ('queued', 'running')",
+        )
+        .bind(chapter_id)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        for id in ids {
+            if let Err(error) = engine.cancel_job(&id).await {
+                tracing::warn!("Could not cancel job {id}: {error}");
+            }
+        }
+    }
+    let warnings = progress.warnings;
+    let (status, error) = match &result {
+        Ok(_) => (JobStatus::Succeeded, None),
+        Err(_) if token.is_cancelled() => (JobStatus::Cancelled, None),
+        Err(error) => (
+            JobStatus::Failed,
+            Some(redact_secrets(&format!("{error:#}"))),
+        ),
+    };
+    sqlx::query("UPDATE auto_runs SET status = ?, error = ?, finished_at = datetime('now') WHERE id = ?")
+        .bind(status.as_str())
+        .bind(error)
+        .bind(&run_id)
+        .execute(pool)
+        .await?;
+    if result.is_ok() {
+        // A finished run is never continued, so its mark is no longer needed.
+        sqlx::query("DELETE FROM settings WHERE key = ? || ?")
+            .bind(AGENT_RUN_KEY)
+            .bind(&run_id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(AgentProduction {
+        run_id,
+        resumed: resume.is_some(),
+        video_path: result?,
+        warnings,
+    })
 }
 
 /// Owns the production queue and the new-chapter schedule. Both only advance while the app runs.
@@ -1019,6 +1225,7 @@ impl Automation {
                 run.confirm_overwrite,
                 run.fresh_rebuild,
                 &run.previous_step,
+                true,
                 &mut progress,
             );
             tokio::pin!(work);
