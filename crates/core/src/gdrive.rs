@@ -887,7 +887,11 @@ pub async fn upload_chapter_render_to_drive_with(
         .and_then(|n| n.to_str())
         .map(|n| n.contains("540p"))
         .unwrap_or(preview_540p);
-    let quality_tag = if is_540 { "540p" } else { "1080p" };
+    let quality_tag = if is_540 {
+        "540p".to_string()
+    } else {
+        crate::video_merge::quality_tag(&video_path, "1080p").await
+    };
     let base_stem = format!("{}_chap_{}", series.slug, slugify(&chapter.number));
     let remote_video_name = format!("{base_stem}_{quality_tag}.mp4");
     let (file_size_snap, file_mtime_snap) = file_size_and_mtime(&video_path)

@@ -404,6 +404,8 @@ export interface ChapterOverview {
   segments_with_audio: number;
   video_1080p: string | null;
   video_540p: string | null;
+  /** Final video resolution label ("4K", "2K", "1080p"); null when unknown. */
+  video_final_label?: string | null;
 }
 
 export interface PageItem {

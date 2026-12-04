@@ -138,17 +138,18 @@ function VideoModal({ row, onClose, onChanged, onError }: {
 }) {
   const [preview, setPreview] = useState(!row.video_1080p);
   const path = preview ? row.video_540p : row.video_1080p;
+  const finalLabel = row.video_final_label ?? "1080p";
   const remove = async () => {
     // Closing first releases the file that the player holds open.
     onClose();
-    const quality = preview ? "540p" : "1080p";
+    const quality = preview ? "540p" : finalLabel;
     if (!await confirmDialog({ title: `Xóa video ${quality}`, message: `Xóa video ${quality} của chương ${row.chapter.number}? Kịch bản và giọng đọc được giữ, có thể xuất lại.`, confirmLabel: "Xóa video", danger: true })) return;
     try { await tauriApi.deleteChapterVideo(row.chapter.id, preview); onChanged(); }
     catch (err) { onError(String(err)); }
   };
   return <Modal wide title={`Video chương ${row.chapter.number}`} onClose={onClose}>
     {row.video_1080p && row.video_540p && <div className="mb-3 flex gap-2">
-      {[false, true].map(value => <button key={String(value)} type="button" className={value === preview ? buttonClass : secondaryButtonClass} onClick={() => setPreview(value)}>{value ? "Bản 540p" : "Bản 1080p"}</button>)}
+      {[false, true].map(value => <button key={String(value)} type="button" className={value === preview ? buttonClass : secondaryButtonClass} onClick={() => setPreview(value)}>{value ? "Bản 540p" : `Bản ${finalLabel}`}</button>)}
     </div>}
     {path ? <>
       <video key={path} controls autoPlay className="aspect-video w-full rounded-lg bg-black" src={toAssetUrl(path)} />
@@ -280,7 +281,7 @@ export function LibraryView() {
                   <Progress label="Kịch bản" done={row.segments} total={row.segments} />
                   <Progress label="Giọng đọc" done={row.segments_with_audio} total={row.segments} />
                   <span className={`rounded-full border px-2.5 py-0.5 text-xs ${hasVideo ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300" : "border-zinc-700 text-zinc-500"}`}>
-                    Video {hasVideo ? [row.video_1080p && "1080p", row.video_540p && "540p"].filter(Boolean).join(" + ") : "—"}
+                    Video {hasVideo ? [row.video_1080p && (row.video_final_label ?? "1080p"), row.video_540p && "540p"].filter(Boolean).join(" + ") : "—"}
                   </span>
                 </div>
               </div>

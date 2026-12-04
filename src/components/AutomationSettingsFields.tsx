@@ -50,7 +50,7 @@ export function AutomationSettingsFields({ value, onChange }: {
       {toggle("upload_drive", "Đẩy Google Drive (khi tự động tải lên đã bật ở Cài đặt)")}
     </div>
     <div className="grid gap-4 sm:grid-cols-2">
-      <label className="space-y-1 text-xs text-zinc-400">Thời lượng mục tiêu (phút, chế độ kể chuyện)<input type="number" min={1} max={30} step={0.5} className={inputClass} value={value.target_minutes} onChange={e => update({ target_minutes: Number(e.target.value) })} /></label>
+      <label className="space-y-1 text-xs text-zinc-400">Thời lượng mục tiêu (phút, chế độ kể chuyện)<input type="number" min={1} max={30} step={0.5} className={inputClass} value={value.target_minutes} onChange={e => update({ target_minutes: Number(e.target.value) })} /><span className="block text-[11px] text-zinc-500">Áp dụng cho chương chưa có kịch bản. Chương đã tạo kịch bản giữ độ dài riêng; đổi ở Bước 7 rồi tạo lại kịch bản.</span></label>
       <label className="space-y-1 text-xs text-zinc-400">Độ phân giải xuất video<select className={inputClass} value={value.resolution ?? "uhd4k"} onChange={e => update({ resolution: e.target.value as VideoResolution })}>
         {RESOLUTIONS.map(r => <option key={r.value} value={r.value}>{r.label}</option>)}
       </select></label>

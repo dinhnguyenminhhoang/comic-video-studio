@@ -63,6 +63,10 @@ function ScriptChapterView() {
   const targetMinutes = (chosenMinutes?.chapterId === selectedChapterId ? chosenMinutes?.value : null)
     ?? currentChapter?.target_minutes ?? currentSeries?.project_settings.automation.target_minutes ?? 5;
   const minuteChoices = [...new Set([3, 5, 8, 12, targetMinutes])].sort((a, b) => a - b);
+  // A chapter keeps the length it was last written with, also in automatic runs.
+  const projectMinutes = currentSeries?.project_settings.automation.target_minutes;
+  const chapterMinutes = currentChapter?.target_minutes ?? null;
+  const ownLength = chapterMinutes != null && projectMinutes != null && chapterMinutes !== projectMinutes;
   const unsaved = Object.values(dirtyIds).some(Boolean);
   const missingAudioCount = segments.filter(s => !s.audio_file).length;
   useEffect(() => {
@@ -433,6 +437,12 @@ function ScriptChapterView() {
             </button>
           </div>
         </div>
+        {audioMode === "narration" && ownLength && <p className="w-full text-xs text-amber-300">
+          Chương này giữ độ dài riêng {chapterMinutes} phút, khác cài đặt dự án ({projectMinutes} phút). Chạy tự động cũng dùng {chapterMinutes} phút cho chương này.
+          {targetMinutes !== projectMinutes
+            ? <> <button type="button" disabled={busy} onClick={() => selectedChapterId && projectMinutes != null && setChosenMinutes({ chapterId: selectedChapterId, value: projectMinutes })} className="text-indigo-300 underline hover:text-indigo-200 disabled:opacity-40">Chọn {projectMinutes} phút theo dự án</button>, rồi bấm “Tạo lại kịch bản” để áp dụng.</>
+            : " Bấm “Tạo lại kịch bản” để áp dụng độ dài đang chọn."}
+        </p>}
       </div>
 
       <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">

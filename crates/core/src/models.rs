@@ -232,6 +232,9 @@ pub struct ChapterOverview {
     /// Absolute paths of the rendered videos that exist.
     pub video_1080p: Option<String>,
     pub video_540p: Option<String>,
+    /// Label of the final video's resolution ("4K", "2K", "1080p"), from the chapter timeline.
+    #[serde(default)]
+    pub video_final_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -815,6 +815,27 @@ async fn output_path(pool: &SqlitePool, ws: &Workspace, item: &Compilation) -> R
         .join(format!("{}_chap_{range}_1080p.mp4", series.slug)))
 }
 
+/// Renames `…_1080p.mp4` after the joined video's real height (e.g. `…_2160p.mp4` for 4K).
+/// Keeps the original name when the height cannot be read or the rename fails.
+async fn name_by_resolution(joined: &Path) -> PathBuf {
+    let Some(stem) = joined
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix("_1080p.mp4"))
+    else {
+        return joined.to_path_buf();
+    };
+    let tag = crate::video_merge::quality_tag(joined, "1080p").await;
+    if tag == "1080p" {
+        return joined.to_path_buf();
+    }
+    let renamed = joined.with_file_name(format!("{stem}_{tag}.mp4"));
+    match std::fs::rename(joined, &renamed) {
+        Ok(()) => renamed,
+        Err(_) => joined.to_path_buf(),
+    }
+}
+
 /// Joins a claimed group and records the video.
 pub(crate) async fn merge(
     pool: &SqlitePool,
@@ -822,8 +843,17 @@ pub(crate) async fn merge(
     item: &Compilation,
     parts: &[MergePart],
 ) -> Result<()> {
-    let output = output_path(pool, ws, item).await?;
-    crate::video_merge::merge_videos(parts, &output).await?;
+    let joined = output_path(pool, ws, item).await?;
+    crate::video_merge::merge_videos(parts, &joined).await?;
+    let output = name_by_resolution(&joined).await;
+    // A join from an earlier run at another resolution would be left behind under its old name.
+    if let Some(previous) = item.video_path.as_deref().map(PathBuf::from)
+        && previous != output
+        && previous.parent() == output.parent()
+        && previous.is_file()
+    {
+        let _ = std::fs::remove_file(&previous);
+    }
     sqlx::query("UPDATE compilations SET status = 'succeeded', video_path = ?, retries = 0, finished_at = datetime('now') WHERE id = ? AND status = 'merging'")
         .bind(output.display().to_string())
         .bind(&item.id)

@@ -15,6 +15,18 @@ fn existing_file(path: PathBuf) -> Option<String> {
     path.is_file().then(|| path.display().to_string())
 }
 
+/// Resolution label of the final video, read from the timeline it was rendered with.
+fn final_video_label(render: &Path) -> Option<String> {
+    let raw = std::fs::read(render.join("timeline.json")).ok()?;
+    let doc: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let height = doc["height"].as_u64()?;
+    Some(match height {
+        2160 => "4K".to_string(),
+        1440 => "2K".to_string(),
+        h => format!("{h}p"),
+    })
+}
+
 /// Every chapter of a series with how far it has got, newest first.
 pub async fn series_overview(
     pool: &SqlitePool,
@@ -50,12 +62,16 @@ pub async fn series_overview(
                 lines.get(&chapter.id).copied().unwrap_or_default();
             let (segments, segments_with_audio) =
                 segments.get(&chapter.id).copied().unwrap_or_default();
+            let video_1080p = existing_file(render.join(FINAL_VIDEO));
             ChapterOverview {
                 lines_total,
                 lines_translated,
                 segments,
                 segments_with_audio,
-                video_1080p: existing_file(render.join(FINAL_VIDEO)),
+                video_final_label: video_1080p
+                    .as_ref()
+                    .and_then(|_| final_video_label(&render)),
+                video_1080p,
                 video_540p: existing_file(render.join(PREVIEW_VIDEO)),
                 chapter,
             }
