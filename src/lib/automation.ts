@@ -24,7 +24,7 @@ export function defaultAutomationSettings(): AutomationSettings {
   return {
     split_panels: true, clean_text: true, local_ocr: true, target_minutes: 5, resolution: "uhd4k", motion: "static",
     burn_subtitles: true, bgm_path: null, bgm_volume: 0.12, logo_path: null,
-    logo_position: "top_right", logo_opacity: 0.85, upload_drive: true,
+    logo_position: "top_right", logo_opacity: 0.85, upload_drive: true, overlap_chapters: false,
   };
 }
 

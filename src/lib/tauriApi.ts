@@ -110,6 +110,7 @@ export interface AutomationSettings {
   logo_position: LogoPosition;
   logo_opacity: number;
   upload_drive: boolean;
+  overlap_chapters?: boolean;
 }
 export type TriggerMode = "list" | "template";
 export interface SeriesTriggerConfig {

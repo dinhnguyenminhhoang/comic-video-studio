@@ -702,6 +702,9 @@ pub struct AutomationSettings {
     pub logo_opacity: f32,
     /// Upload the final video when Google Drive auto upload is also enabled in Settings.
     pub upload_drive: bool,
+    /// Start the next queued chapter of the series once the previous one has its story memory
+    /// and moved on to script/voice/render. AI steps stay one chapter at a time, in order.
+    pub overlap_chapters: bool,
 }
 
 impl Default for AutomationSettings {
@@ -720,6 +723,7 @@ impl Default for AutomationSettings {
             logo_position: LogoPosition::TopRight,
             logo_opacity: 0.85,
             upload_drive: true,
+            overlap_chapters: false,
         }
     }
 }

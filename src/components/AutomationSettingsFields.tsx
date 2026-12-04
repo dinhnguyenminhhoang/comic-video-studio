@@ -23,9 +23,9 @@ export function AutomationSettingsFields({ value, onChange }: {
   value: AutomationSettings; onChange: (value: AutomationSettings) => void;
 }) {
   const update = (patch: Partial<AutomationSettings>) => onChange({ ...value, ...patch });
-  const toggle = (key: "split_panels" | "clean_text" | "local_ocr" | "burn_subtitles" | "upload_drive", label: string, disabled = false) =>
+  const toggle = (key: "split_panels" | "clean_text" | "local_ocr" | "burn_subtitles" | "upload_drive" | "overlap_chapters", label: string, disabled = false) =>
     <label className={`flex items-center gap-2 text-sm text-zinc-300 ${disabled ? "opacity-40" : ""}`}>
-      <input type="checkbox" disabled={disabled} checked={value[key]} onChange={e => update({ [key]: e.target.checked })} />{label}
+      <input type="checkbox" disabled={disabled} checked={Boolean(value[key])} onChange={e => update({ [key]: e.target.checked })} />{label}
     </label>;
   const pickFile = async (key: "bgm_path" | "logo_path", name: string, extensions: string[]) => {
     if (!isTauriRuntime()) return;
@@ -48,6 +48,7 @@ export function AutomationSettingsFields({ value, onChange }: {
       {toggle("local_ocr", "Đọc chữ bằng OCR local (tắt: AI Vision đọc)", !value.clean_text)}
       {toggle("burn_subtitles", "Gắn phụ đề vào video")}
       {toggle("upload_drive", "Đẩy Google Drive (khi tự động tải lên đã bật ở Cài đặt)")}
+      {toggle("overlap_chapters", "Chạy gối đầu: chương sau bắt đầu khi chương trước đã có Cốt truyện và sang bước kịch bản/render")}
     </div>
     <div className="grid gap-4 sm:grid-cols-2">
       <label className="space-y-1 text-xs text-zinc-400">Thời lượng mục tiêu (phút, chế độ kể chuyện)<input type="number" min={1} max={30} step={0.5} className={inputClass} value={value.target_minutes} onChange={e => update({ target_minutes: Number(e.target.value) })} /><span className="block text-[11px] text-zinc-500">Áp dụng cho chương chưa có kịch bản. Chương đã tạo kịch bản giữ độ dài riêng; đổi ở Bước 7 rồi tạo lại kịch bản.</span></label>

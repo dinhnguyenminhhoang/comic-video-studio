@@ -38,6 +38,30 @@ pub const SOURCE_TRIGGER: &str = "trigger";
 const IDLE_WAIT: Duration = Duration::from_secs(5);
 const SCHEDULER_TICK: Duration = Duration::from_secs(30);
 const INPAINT_TILE: u32 = 1024;
+/// Run steps after the story memory of a chapter is written (`produce_chapter` sets "script"
+/// only once `run_vision_translate_chapter` has returned). With `overlap_chapters`, the next
+/// chapter of the series may start while a run is in one of these.
+const AFTER_MEMORY_STEPS: &str = "'script', 'tts', 'timeline', 'render', 'shorts', 'upload'";
+
+/// SQL condition: the series of `series_id` has no running chapter that blocks a queued one.
+/// Without overlap nothing may be running. With `overlap_chapters` (project automation
+/// settings), a running chapter that has finished its AI steps and has a current story memory
+/// does not block, and at most one chapter is in that later phase, so two run at most.
+fn series_free(series_id: &str) -> String {
+    let overlap = format!(
+        "COALESCE((SELECT json_extract(project_settings_json, '$.automation.overlap_chapters') FROM series WHERE id = {series_id}), 0) = 1"
+    );
+    format!(
+        "NOT EXISTS (
+           SELECT 1 FROM auto_runs busy JOIN chapters bc ON bc.id = busy.chapter_id
+           WHERE busy.status = 'running' AND bc.series_id = {series_id}
+             AND NOT ({overlap} AND busy.step IN ({AFTER_MEMORY_STEPS})
+                      AND EXISTS (SELECT 1 FROM story_memories m WHERE m.chapter_id = busy.chapter_id AND m.stale = 0))
+         )
+         AND (SELECT COUNT(*) FROM auto_runs busy JOIN chapters bc ON bc.id = busy.chapter_id
+              WHERE busy.status = 'running' AND bc.series_id = {series_id}) < CASE WHEN {overlap} THEN 2 ELSE 1 END"
+    )
+}
 const AGENT_RUN_INTERRUPTED: &str =
     "Lần chạy bằng agent bị ngắt giữa chừng. Chạy lại `pipeline-cli produce` để làm tiếp.";
 /// `settings` key prefix, followed by a run ID, that marks a run made by `produce_chapter_now`.
@@ -1036,23 +1060,21 @@ impl Automation {
         let _dispatch = self.dispatch_lock.lock().await;
         // Only the head of each series can start. A busy/manual chapter must not hold up
         // unrelated series, nor let later chapters of its own series overtake it.
-        let candidates: Vec<(String, String, bool, bool, String, String)> = sqlx::query_as(
+        let candidates: Vec<(String, String, bool, bool, String, String)> = sqlx::query_as(&format!(
             "SELECT r.id, r.chapter_id, r.confirm_overwrite, r.fresh_rebuild, r.step, c.series_id
              FROM auto_runs r JOIN chapters c ON c.id = r.chapter_id
              WHERE r.status = 'queued'
-               AND NOT EXISTS (
-                 SELECT 1 FROM auto_runs busy JOIN chapters bc ON bc.id = busy.chapter_id
-                 WHERE busy.status = 'running' AND bc.series_id = c.series_id
-               )
+               AND {}
                AND NOT EXISTS (
                  SELECT 1 FROM auto_runs earlier JOIN chapters ec ON ec.id = earlier.chapter_id
                  WHERE earlier.status = 'queued' AND ec.series_id = c.series_id AND earlier.rowid < r.rowid
                )
              ORDER BY r.rowid",
-        )
+            series_free("c.series_id")
+        ))
         .fetch_all(&self.pool)
         .await?;
-        for (run_id, chapter_id, confirm_overwrite, fresh_rebuild, previous_step, series_id) in candidates {
+        for (run_id, chapter_id, confirm_overwrite, fresh_rebuild, previous_step, _series_id) in candidates {
             let Ok(operation) = self
                 .engine
                 .try_begin_chapter_operation(&chapter_id, "tạo video tự động")
@@ -1071,16 +1093,15 @@ impl Automation {
                 wake: self.wake.clone(),
                 merge_wake: self.merge_wake.clone(),
             };
-            let claimed = sqlx::query(
-                "UPDATE auto_runs SET status = 'running', started_at = datetime('now'), finished_at = NULL, error = NULL, warnings_json = '[]'
+            // `step` restarts at the first step: a re-queued run still names the step it died in,
+            // which must not pass for a chapter that is already past its story memory.
+            let claimed = sqlx::query(&format!(
+                "UPDATE auto_runs SET status = 'running', step = 'preflight', started_at = datetime('now'), finished_at = NULL, error = NULL, warnings_json = '[]'
                  WHERE id = ? AND status = 'queued'
-                   AND NOT EXISTS (
-                     SELECT 1 FROM auto_runs busy JOIN chapters bc ON bc.id = busy.chapter_id
-                     WHERE busy.status = 'running' AND bc.series_id = ?
-                   )",
-            )
+                   AND {}",
+                series_free("(SELECT series_id FROM chapters WHERE id = auto_runs.chapter_id)")
+            ))
             .bind(&run_id)
-            .bind(&series_id)
             .execute(&self.pool)
             .await?;
             if claimed.rows_affected() > 0 {
@@ -1380,6 +1401,155 @@ impl Automation {
                 tracing::warn!("Trigger scheduler error: {error:#}");
             }
             tokio::time::sleep(SCHEDULER_TICK).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture {
+        automation: Automation,
+        pool: SqlitePool,
+        chapters: Vec<String>,
+        runs: Vec<String>,
+    }
+
+    async fn fixture(source_lang: &str, overlap: bool) -> Fixture {
+        let dir = std::env::temp_dir().join(format!("overlap-test-{}", uuid::Uuid::new_v4()));
+        let pool = db::connect_and_migrate(&dir.join("app.db")).await.unwrap();
+        let series = db::create_series(&pool, "Truyen", source_lang, ReadingDirection::Ltr, "")
+            .await
+            .unwrap();
+        let mut project = ProjectSettings::default();
+        project.automation.overlap_chapters = overlap;
+        sqlx::query("UPDATE series SET project_settings_json = ? WHERE id = ?")
+            .bind(serde_json::to_string(&project).unwrap())
+            .bind(&series.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut chapters = Vec::new();
+        let mut runs = Vec::new();
+        for number in ["1", "2", "3"] {
+            let chapter_id = uuid::Uuid::new_v4().to_string();
+            sqlx::query("INSERT INTO chapters (id, series_id, number, title, status) VALUES (?, ?, ?, ?, 'imported')")
+                .bind(&chapter_id)
+                .bind(&series.id)
+                .bind(number)
+                .bind(number)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let run_id = uuid::Uuid::new_v4().to_string();
+            sqlx::query("INSERT INTO auto_runs (id, chapter_id, source) VALUES (?, ?, 'quick')")
+                .bind(&run_id)
+                .bind(&chapter_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            chapters.push(chapter_id);
+            runs.push(run_id);
+        }
+        let engine = JobEngine::new(pool.clone(), crate::job::ResourceLimits::default());
+        let automation = Automation::new(pool.clone(), Workspace::new(dir), engine);
+        Fixture { automation, pool, chapters, runs }
+    }
+
+    impl Fixture {
+        async fn set_run(&self, index: usize, status: &str, step: &str) {
+            sqlx::query("UPDATE auto_runs SET status = ?, step = ? WHERE id = ?")
+                .bind(status)
+                .bind(step)
+                .bind(&self.runs[index])
+                .execute(&self.pool)
+                .await
+                .unwrap();
+        }
+
+        async fn add_memory(&self, index: usize) {
+            sqlx::query("INSERT INTO story_memories (chapter_id, document_json) VALUES (?, '{}')")
+                .bind(&self.chapters[index])
+                .execute(&self.pool)
+                .await
+                .unwrap();
+        }
+
+        async fn claim(&self) -> Option<String> {
+            self.automation
+                .claim_next_production()
+                .await
+                .unwrap()
+                .map(|run| run.run_id)
+        }
+    }
+
+    /// The gate does not depend on the language of the pages, so both are checked.
+    const LANGS: [&str; 2] = ["en", "vi"];
+
+    #[tokio::test]
+    async fn without_overlap_a_running_chapter_blocks_the_next() {
+        for lang in LANGS {
+            let f = fixture(lang, false).await;
+            f.set_run(0, "running", "script").await;
+            f.add_memory(0).await;
+            assert_eq!(f.claim().await, None, "{lang}");
+        }
+    }
+
+    #[tokio::test]
+    async fn overlap_waits_for_the_story_memory_and_the_script_step() {
+        for lang in LANGS {
+            let f = fixture(lang, true).await;
+            f.set_run(0, "running", "vision").await;
+            f.add_memory(0).await;
+            assert_eq!(f.claim().await, None, "AI steps still running ({lang})");
+
+            f.set_run(0, "running", "script").await;
+            sqlx::query("UPDATE story_memories SET stale = 1").execute(&f.pool).await.unwrap();
+            assert_eq!(f.claim().await, None, "stale memory ({lang})");
+
+            sqlx::query("DELETE FROM story_memories").execute(&f.pool).await.unwrap();
+            assert_eq!(f.claim().await, None, "no memory ({lang})");
+        }
+    }
+
+    #[tokio::test]
+    async fn overlap_starts_the_next_chapter_once_memory_exists() {
+        for lang in LANGS {
+            let f = fixture(lang, true).await;
+            f.set_run(0, "running", "script").await;
+            f.add_memory(0).await;
+            assert_eq!(f.claim().await, Some(f.runs[1].clone()), "{lang}");
+            let step: String = sqlx::query_scalar("SELECT step FROM auto_runs WHERE id = ?")
+                .bind(&f.runs[1])
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+            assert_eq!(step, "preflight");
+
+            // The new chapter is in its AI steps, so the third waits.
+            assert_eq!(f.claim().await, None, "{lang}");
+
+            // Even once it has its memory, only one earlier chapter may still be rendering.
+            f.set_run(1, "running", "script").await;
+            f.add_memory(1).await;
+            f.set_run(0, "running", "render").await;
+            assert_eq!(f.claim().await, None, "two chapters already past AI ({lang})");
+
+            f.set_run(0, "succeeded", "upload").await;
+            assert_eq!(f.claim().await, Some(f.runs[2].clone()), "{lang}");
+        }
+    }
+
+    #[tokio::test]
+    async fn queue_order_is_kept_within_the_series() {
+        for lang in LANGS {
+            let f = fixture(lang, true).await;
+            assert_eq!(f.claim().await, Some(f.runs[0].clone()), "{lang}");
+            // The first is in its AI steps now: nothing may overtake or join it.
+            assert_eq!(f.claim().await, None, "{lang}");
         }
     }
 }
