@@ -18,7 +18,7 @@ anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
-dirs = "6"
+dirs = "7"
 futures-util = "0.3"
 httpdate = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
