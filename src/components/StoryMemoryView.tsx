@@ -147,7 +147,7 @@ function MemoryWorkspace({ series, chapter }: { series: Series; chapter: Chapter
     </div> : <fieldset disabled={busy || !ready} className="space-y-4 disabled:opacity-60">
       {tab === "summary" && <>
         <label className="block space-y-2 text-sm text-zinc-300">Tóm tắt chương {chapter.number}<textarea className={inputClass} rows={5} maxLength={1800} value={draft.summary} onChange={e => update({ summary: e.target.value })} /><span className="block text-xs text-zinc-500">{draft.summary.length}/1800 ký tự · Diễn biến riêng của chương này</span></label>
-        <label className="block space-y-2 text-sm text-zinc-300">Mạch truyện từ đầu đến hết chương {chapter.number}<textarea className={inputClass} rows={9} maxLength={4000} value={draft.rolling_summary} onChange={e => update({ rolling_summary: e.target.value })} /><span className="block text-xs text-zinc-500">{draft.rolling_summary.length}/4000 ký tự · Giữ các bước ngoặt cũ, mục tiêu và thông tin đã được xác nhận</span></label>
+        <label className="block space-y-2 text-sm text-zinc-300">Mạch truyện từ đầu đến hết chương {chapter.number}<textarea className={inputClass} rows={9} maxLength={8000} value={draft.rolling_summary} onChange={e => update({ rolling_summary: e.target.value })} /><span className="block text-xs text-zinc-500">{draft.rolling_summary.length}/8000 ký tự · Giữ các bước ngoặt cũ, mục tiêu và thông tin đã được xác nhận</span></label>
       </>}
       {tab === "characters" && <>
         <p className="text-sm text-zinc-400">Thông tin mới được xác nhận trong chương này. Chỉ thêm bí danh khi chắc chắn đó là cùng một người.</p>

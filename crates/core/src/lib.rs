@@ -9,6 +9,7 @@ pub mod importer;
 pub mod job;
 pub mod language;
 pub mod library;
+pub mod logging;
 pub mod models;
 pub mod process_group;
 pub mod project;
@@ -28,5 +29,7 @@ pub mod worker;
 pub mod workspace;
 pub mod youtube;
 
-pub use models::{JobStatus, PipelineStep, ProviderId, ReadingDirection};
+pub use models::{
+    JobStatus, PipelineStep, ProviderId, ReadingDirection, RunnerOrigin, RuntimeLogSnapshot,
+};
 pub use workspace::Workspace;

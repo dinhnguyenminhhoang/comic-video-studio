@@ -121,6 +121,44 @@ fn check_strings(value: &Value) -> bool {
     }
 }
 
+pub fn validate_rolling_summary_integrity(rolling_summary: &str) -> std::result::Result<(), String> {
+    let s = rolling_summary.trim();
+    if s.is_empty() {
+        return Err("rolling_summary không được để trống.".into());
+    }
+    let char_len = s.chars().count();
+    if char_len > 8000 {
+        return Err(format!(
+            "rolling_summary dài {char_len} ký tự (tối đa 8000). Hãy nén gọn các arc cũ theo cấu trúc 3 tầng để nằm trong khoảng 3.000–5.800 ký tự."
+        ));
+    }
+    if let Some(first) = s.chars().next()
+        && (first.is_lowercase()
+            || matches!(
+                first,
+                ',' | '.' | ';' | ':' | '—' | '–' | '-' | ')' | ']' | '}' | '/' | '|'
+            ))
+    {
+        return Err(
+            "rolling_summary có dấu hiệu bị cắt cụt ở đầu câu (bắt đầu bằng chữ thường hoặc dấu câu giữa chừng). Tuyệt đối không cắt ký tự đầu chuỗi; hãy giữ câu mở đầu và nén gọn các arc cũ."
+                .into(),
+        );
+    }
+    if char_len >= 120
+        && let Some(last) = s.chars().last()
+        && !matches!(
+            last,
+            '.' | '!' | '?' | '"' | '\'' | '”' | '’' | ')' | ']' | '…'
+        )
+    {
+        return Err(
+            "rolling_summary có dấu hiệu bị cắt cụt ở cuối câu (phải kết thúc trọn câu bằng dấu `.`, `!`, `?`, `\"` hoặc `)`). Hãy nén gọn các arc cũ dưới 5.800 ký tự thay vì cắt cụt phần cuối."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 pub fn validate_document(doc: &MemoryDocument) -> Result<()> {
     ensure!(!doc.summary.trim().is_empty(), "Điền tóm tắt chương.");
     ensure!(
@@ -128,9 +166,10 @@ pub fn validate_document(doc: &MemoryDocument) -> Result<()> {
         "Điền mạch truyện đến cuối chương."
     );
     ensure!(
-        doc.summary.chars().count() <= 1800 && doc.rolling_summary.chars().count() <= 4000,
-        "Tóm tắt tối đa 1800 ký tự; mạch truyện tối đa 4000 ký tự."
+        doc.summary.chars().count() <= 1800 && doc.rolling_summary.chars().count() <= 8000,
+        "Tóm tắt tối đa 1800 ký tự; mạch truyện tối đa 8000 ký tự."
     );
+    validate_rolling_summary_integrity(&doc.rolling_summary).map_err(|e| anyhow::anyhow!(e))?;
     ensure!(
         doc.characters.len() <= 24
             && doc.relationships.len() <= 32
@@ -206,7 +245,16 @@ async fn persist_memory(
     edited: bool,
     expected_revision: Option<i64>,
 ) -> Result<ChapterMemory> {
-    validate_document(doc)?;
+    let mut clean_doc = doc.clone();
+    if !edited {
+        clean_doc
+            .characters
+            .retain(|c| !is_unnamed_generic_speaker(&c.name));
+        clean_doc.relationships.retain(|r| {
+            !is_unnamed_generic_speaker(&r.from) && !is_unnamed_generic_speaker(&r.to)
+        });
+    }
+    validate_document(&clean_doc)?;
     let chapter = db::get_chapter_by_id(pool, chapter_id)
         .await?
         .context("Không tìm thấy chương.")?;
@@ -226,16 +274,16 @@ async fn persist_memory(
     );
     invalidate_later(&mut tx, &chapter.series_id, &chapter.number).await?;
     sqlx::query("INSERT INTO story_memories (chapter_id, document_json, input_hash, edited, stale) VALUES (?, ?, ?, ?, 0) ON CONFLICT(chapter_id) DO UPDATE SET document_json = excluded.document_json, input_hash = excluded.input_hash, edited = excluded.edited, stale = 0, updated_at = datetime('now')")
-        .bind(chapter_id).bind(serde_json::to_string(doc)?).bind(input_hash).bind(edited).execute(&mut *tx).await?;
+        .bind(chapter_id).bind(serde_json::to_string(&clean_doc)?).bind(input_hash).bind(edited).execute(&mut *tx).await?;
     sqlx::query("UPDATE chapters SET summary = ?, updated_at = datetime('now') WHERE id = ?")
-        .bind(doc.summary.trim())
+        .bind(clean_doc.summary.trim())
         .bind(chapter_id)
         .execute(&mut *tx)
         .await?;
     // Register names for voice assignment/merging, while keeping inferred aliases/status
     // in their chapter document. Do not overwrite user-authored global profiles.
     let chap_num = chapter_number(&chapter.number);
-    for character in &doc.characters {
+    for character in &clean_doc.characters {
         db::ensure_ai_speaker_bounded(
             &mut tx,
             &chapter.series_id,
@@ -529,7 +577,41 @@ pub async fn merge_characters(
 }
 
 fn short(s: &str, max: usize) -> String {
-    s.chars().take(max).collect()
+    if max == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let prefix: String = s.chars().take(max).collect();
+    let chars: Vec<(usize, char)> = prefix.char_indices().collect();
+    let min_sentence_idx = max / 2;
+    for idx in (min_sentence_idx..chars.len()).rev() {
+        let (_, ch) = chars[idx];
+        if matches!(ch, '.' | '!' | '?' | '…') {
+            let mut end_idx = idx;
+            if idx + 1 < chars.len()
+                && matches!(chars[idx + 1].1, '"' | '”' | '\'' | '’' | ')' | ']')
+            {
+                end_idx = idx + 1;
+            }
+            if end_idx + 1 == chars.len() || chars[end_idx + 1].1.is_whitespace() {
+                let cut_byte = if end_idx + 1 < chars.len() {
+                    chars[end_idx + 1].0
+                } else {
+                    prefix.len()
+                };
+                return prefix[..cut_byte].trim_end().to_string();
+            }
+        }
+    }
+    let min_word_idx = (max * 3) / 4;
+    for idx in (min_word_idx..chars.len()).rev() {
+        if chars[idx].1.is_whitespace() {
+            return prefix[..chars[idx].0].trim_end().to_string();
+        }
+    }
+    prefix
 }
 fn key(s: &str) -> String {
     s.trim().to_lowercase()
@@ -557,6 +639,23 @@ pub(crate) fn is_generic_appearance_name(name: &str) -> bool {
         "nhóm người ",
         "người ",
         "cường giả ",
+        "thanh niên ",
+        "young man ",
+        "young woman ",
+        "old man ",
+        "old woman ",
+        "girl ",
+        "boy ",
+        "man ",
+        "woman ",
+        "child ",
+        "group of ",
+        "powerhouse ",
+        "character ",
+        "person ",
+        "mysterious ",
+        "horned ",
+        "masked ",
     ];
     let markers = [
         "tóc",
@@ -577,8 +676,130 @@ pub(crate) fn is_generic_appearance_name(name: &str) -> bool {
         "bị thương",
         "phẫn nộ",
         "cầm ",
+        "hair",
+        "haired",
+        "robe",
+        "armor",
+        "dress",
+        "eyes",
+        "beard",
+        "scar",
+        "mask",
+        "horn",
+        "cloak",
+        "sword",
+        "wearing",
+        "with ",
+        "in black",
+        "in white",
+        "in red",
+        "in blue",
+        "in green",
+        "in gold",
+        "warrior",
+        "figure",
+        "man",
+        "woman",
+        "girl",
+        "boy",
+        "elder",
     ];
     prefixes.iter().any(|p| norm.starts_with(p)) && markers.iter().any(|m| norm.contains(m))
+}
+
+pub(crate) fn is_unnamed_generic_speaker(name: &str) -> bool {
+    if is_generic_appearance_name(name) {
+        return true;
+    }
+    let norm = name
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    const EN_GENERIC_ROLES: &[&str] = &[
+        "array master",
+        "array masters",
+        "formation master",
+        "formation masters",
+        "guard",
+        "guards",
+        "soldier",
+        "soldiers",
+        "bystander",
+        "bystanders",
+        "onlooker",
+        "onlookers",
+        "spectator",
+        "spectators",
+        "passerby",
+        "crowd",
+        "mob",
+        "servant",
+        "servants",
+        "maid",
+        "maids",
+        "bandit",
+        "bandits",
+        "thug",
+        "thugs",
+        "messenger",
+        "scout",
+        "waiter",
+        "innkeeper",
+        "shopkeeper",
+        "subordinate",
+        "subordinates",
+        "henchman",
+        "henchmen",
+        "disciple",
+        "disciples",
+        "clansman",
+        "clansmen",
+        "clan member",
+        "clan members",
+        "clan elder",
+        "clan elders",
+        "three venerables",
+    ];
+    if EN_GENERIC_ROLES
+        .iter()
+        .any(|role| norm == *role || norm.ends_with(&format!(" {role}")))
+    {
+        return true;
+    }
+    if norm == "tiểu nhị" || norm.starts_with("tiểu nhị ") {
+        return true;
+    }
+    const VN_GENERIC_ROLES: &[&str] = &[
+        "trận pháp sư",
+        "các trận pháp sư",
+        "lính gác",
+        "lính canh",
+        "thị vệ",
+        "hộ vệ",
+        "gia đinh",
+        "nha hoàn",
+        "tạp binh",
+        "người vây xem",
+        "khán giả",
+        "đám người",
+        "tên cướp",
+        "thuộc hạ",
+        "đệ tử",
+        "các đệ tử",
+        "tộc nhân",
+        "các tộc nhân",
+        "các trưởng lão",
+        "tam đại cung phụng",
+    ];
+    VN_GENERIC_ROLES.iter().any(|role| {
+        norm == *role
+            || norm.ends_with(&format!(" {role}"))
+            || norm.starts_with(&format!("{role} "))
+    })
 }
 fn name_match_terms(name: &str) -> Vec<String> {
     let norm = crate::ai::character_guard::normalize_name(name);
@@ -960,7 +1181,7 @@ pub async fn retrieve_context(
         .collect::<Vec<_>>();
     let mut context = json!({
         "before_chapter": chapter.number,
-        "rolling_summary": usable.last().map(|m| short(&m.document.rolling_summary, 4000)).unwrap_or_default(),
+        "rolling_summary": usable.last().map(|m| short(&m.document.rolling_summary, 8000)).unwrap_or_default(),
         "recent_chapters": recent.iter().rev().map(|(n,s)| json!({"number":n,"summary":short(s,1000)})).collect::<Vec<_>>(),
         "characters": selected_characters, "known_cast": known_cast,
         "relationships": selected_relations, "glossary": selected_terms,
@@ -1366,7 +1587,7 @@ pub fn memory_schema() -> Value {
     let string = json!({"type":"string","maxLength":500});
     let array = |properties: Value, required: Vec<&str>, max: usize| json!({"type":"array","maxItems":max,"items":{"type":"object","additionalProperties":false,"properties":properties,"required":required}});
     json!({"type":"object","additionalProperties":false,"properties":{
-        "summary":{"type":"string","minLength":1,"maxLength":1800}, "rolling_summary":{"type":"string","minLength":1,"maxLength":4000},
+        "summary":{"type":"string","minLength":1,"maxLength":1800}, "rolling_summary":{"type":"string","minLength":1,"maxLength":8000},
         "characters":array(json!({"name":string,"aliases":{"type":"array","maxItems":16,"items":string},"faction":string,"status":string,"personality":string,"speech_style":string,"appearance":string}),vec!["name","aliases","faction","status","personality","speech_style","appearance"],24),
         "relationships":array(json!({"from":string,"to":string,"relation":string,"self_pronoun":string,"other_pronoun":string}),vec!["from","to","relation","self_pronoun","other_pronoun"],32),
         "glossary":array(json!({"term":string,"translation":string,"kind":string}),vec!["term","translation","kind"],40),
@@ -1381,6 +1602,7 @@ pub async fn extract_memory(
     let (doc, _) = generate_validated_json_with_check::<MemoryDocument, _>(provider, request, |d| {
         validate_vietnamese_text(&d.summary)?;
         validate_vietnamese_text(&d.rolling_summary)?;
+        validate_document(d).map_err(|e| e.to_string())?;
         Ok(())
     })
     .await?;
@@ -1397,6 +1619,7 @@ async fn extract_memory_checked(
     let (doc, _) = generate_validated_json_with_check::<MemoryDocument, _>(provider, request, |d| {
         validate_vietnamese_text(&d.summary)?;
         validate_vietnamese_text(&d.rolling_summary)?;
+        validate_document(d).map_err(|e| e.to_string())?;
         crate::ai::character_guard::validate_memory_document_characters(bible, d, speaker_counts)?;
         Ok(())
     })
@@ -1652,5 +1875,72 @@ pub async fn update_after_translation(
 ) {
     if let Err(error) = generate_memory(pool, ws, engine, chapter_id, false).await {
         tracing::warn!(%chapter_id, %error, "Không cập nhật được bộ nhớ truyện");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rolling_summary_integrity_rejects_left_and_right_slicing() {
+        let left_sliced =
+            "l of the Sacred Domain's former Demon Emperor Zhuo Yifan after his disciple betrayed him.";
+        assert!(validate_rolling_summary_integrity(left_sliced).is_err());
+
+        let right_sliced = "Trác Phàm — kiếp trước là Ma Hoàng Trác Nhất Phàm của Thánh Vực — đã đưa Lạc gia lên đỉnh cao Đế quốc Thiên Vũ rồi thoát khỏi thành Phi Vân bằng Thất Tinh Bắc Đẩu Trận trước khi";
+        assert!(right_sliced.chars().count() >= 120);
+        assert!(validate_rolling_summary_integrity(right_sliced).is_err());
+
+        let valid = format!(
+            "Trác Phàm — kiếp trước là Ma Hoàng Trác Nhất Phàm của Thánh Vực — {} Hiện hắn đã tới bên ngoài hồ nước có kết giới bảo vệ Thượng Quan gia.",
+            "Hắn vượt qua hàng loạt đại chiến tại Thiên Vũ đế quốc và Tây Châu. ".repeat(38)
+        );
+        assert!(valid.chars().count() > 2500 && valid.chars().count() < 3500);
+        assert!(validate_rolling_summary_integrity(&valid).is_ok());
+    }
+
+    #[test]
+    fn short_truncates_on_sentence_boundary() {
+        let s = "Câu thứ nhất đã trọn vẹn. Câu thứ hai cũng rất gọn gàng. Câu thứ ba sẽ bị cắt sạch ở ranh giới câu.";
+        assert_eq!(short(s, 200), s);
+        let cut = short(s, 70);
+        assert!(cut.chars().count() <= 70);
+        assert_eq!(cut, "Câu thứ nhất đã trọn vẹn. Câu thứ hai cũng rất gọn gàng.");
+    }
+
+    #[test]
+    fn unnamed_generic_speaker_filters_extras_without_blocking_titled_canon() {
+        for generic in [
+            "Sword Star Empire Array Master",
+            "Shangguan Clan Disciple",
+            "Three Venerables",
+            "Imperial Guard",
+            "Young man in black robe",
+            "Trận pháp sư Đế quốc Kiếm Tinh",
+            "Đệ tử Thượng Quan gia",
+            "Tam Đại Cung Phụng",
+            "Thanh niên tóc nâu, áo cổ cao màu đen",
+        ] {
+            assert!(
+                is_unnamed_generic_speaker(generic),
+                "expected generic speaker to be blocked: {generic}"
+            );
+        }
+        for named in [
+            "Zhuo Fan",
+            "Baili Jingwei",
+            "Sixth Elder",
+            "Grand Elder",
+            "Sect Master",
+            "High Priest",
+            "Đan Thanh Sinh",
+            "Lục trưởng lão",
+        ] {
+            assert!(
+                !is_unnamed_generic_speaker(named),
+                "expected canon character to be allowed: {named}"
+            );
+        }
     }
 }

@@ -68,7 +68,7 @@ const STEPS: NavItem[] = [
 
 const SYSTEM: NavItem[] = [
   { id: "settings", label: "Cài đặt AI & API", icon: Settings, help: "Khóa API, model, giới hạn chi phí, Google Drive và kênh YouTube." },
-  { id: "jobs", label: "Nhật ký tác vụ", icon: Activity, help: "Chi tiết từng tác vụ nhỏ và lỗi kỹ thuật." },
+  { id: "jobs", label: "Nhật ký tác vụ", icon: Activity, help: "Nhật ký hệ thống và tác vụ tách riêng giữa App và Chat / Agent CLI." },
 ];
 
 const NAV_GROUPS = [

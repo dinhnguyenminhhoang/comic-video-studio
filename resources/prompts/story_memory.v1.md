@@ -5,8 +5,12 @@ Chỉ ghi sự kiện được xác nhận; không suy đoán thân phận, quan
 - Giữ nhất quán tên và thuật ngữ đã biết. Bắt buộc viết `summary`, `rolling_summary`, `characters[].name`, `faction`, `status`, `personality`, `speech_style`, `appearance`, `relationships`, `glossary[].translation`, `events` và `open_threads` hoàn toàn bằng **tiếng Việt có dấu chuẩn Hán-Việt** (KHÔNG lẫn chữ Hán); chữ gốc chỉ đặt trong `aliases` và `glossary[].term`. Thông tin mới chỉ thuộc chương đang xử lý.
 Trả JSON đúng schema, đầy đủ các trường:
 - summary: tóm tắt chương hiện tại, 3–6 câu, tối đa 1800 ký tự.
-- rolling_summary: nén mạch truyện đã biết từ đầu đến hết chương này, tối đa 4000 ký tự. Giữ các bước ngoặt cũ, mục tiêu và trạng thái quan trọng; không chỉ kể chương mới. Nếu thiếu chương trước, nói rõ phạm vi đã biết, không tự điền chỗ trống.
-- characters: tối đa 24 nhân vật có thông tin được xác nhận ở chương này. Mỗi mục có:
+- rolling_summary: nén mạch truyện đã biết từ đầu đến hết chương này. Mục tiêu **3.000–5.800 ký tự** (trần cứng 8.000 ký tự; khi mạch truyện tích lũy vượt ~3.500 ký tự, BẮT BUỘC viết lại và nén gọn các arc cũ thay vì nối đuôi vô hạn). Áp dụng **cấu trúc nén 3 tầng**:
+  1. *Gốc truyện & các Đại Arc đã khép lại (~1.800–3.000 ký tự)*: bảo toàn thân thế nhân vật chính, gia tộc/thê tử/đồng minh cốt lõi, bước ngoặt cảnh giới và kết quả các Đại Arc cũ nén ở **cấp độ Arc** (không liệt kê lẻ từng `[Ch X]` cho arc cũ).
+  2. *Arc hiện tại đang diễn ra (~1.000–1.800 ký tự)*: gộp gọn các chương cũ hơn 2–3 chương thành đoạn văn xuôi liền mạch thay vì giữ nhiều đoạn lẻ từng chương.
+  3. *1–2 chương gần nhất (~400–800 ký tự)*: diễn biến và trạng thái dẫn trực tiếp sang chương kế tiếp.
+  TUYỆT ĐỐI KHÔNG cắt chuỗi cơ học ở đầu hoặc cuối (`[-8000:]` hay `[:8000]`). `rolling_summary` BẮT BUỘC mở đầu trọn câu bằng chữ hoa nêu nhân vật chính/tiền đề và kết thúc trọn câu bằng dấu kết câu (`.`, `!`, `?`, `"` hoặc `)`). Nếu thiếu chương trước, nói rõ phạm vi đã biết, không tự điền chỗ trống.
+- characters: tối đa 24 nhân vật có thông tin được xác nhận ở chương này. Chỉ ghi cá nhân có tên riêng hoặc danh hiệu định danh xuyên suốt — KHÔNG ghi vai phụ quần chúng vô danh, nhóm tập thể hoặc mô tả ngoại hình (như `"Trận pháp sư..."`, `"Đệ tử Thượng Quan gia"`, `"Tam Đại Cung Phụng"`, `"Các trưởng lão"`, `"Lính gác..."`, `"Thị vệ..."`, `"Thanh niên tóc..."`). Mỗi mục có:
   - `name`: tên chuẩn tiếng Việt (tuyệt đối không ghi `ai-...` hay UUID).
   - `aliases`: mảng biệt danh, tên gọi tắt và tên gốc (`src`) khi truyện xác nhận cùng một người.
   - `faction`, `status`: thế lực và trạng thái tính đến hết chương này.

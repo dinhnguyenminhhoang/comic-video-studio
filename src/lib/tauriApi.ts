@@ -193,6 +193,19 @@ export interface TriggerCheckResult {
   message: string;
   error: string | null;
 }
+export type RunnerOrigin = "app" | "agent";
+
+export interface RuntimeLogSnapshot {
+  runner: RunnerOrigin;
+  log_path: string;
+  size_bytes: number;
+  lines: string[];
+}
+
+export function isHandoffPendingError(error: string | null | undefined): boolean {
+  return Boolean(error && error.includes("Agent handoff pending:"));
+}
+
 export interface AutoRun {
   id: string;
   chapter_id: string;
@@ -200,6 +213,7 @@ export interface AutoRun {
   series_id: string;
   series_name: string;
   source: "quick" | "trigger";
+  runner?: RunnerOrigin;
   status: JobStatus;
   step: string;
   detail: string;
@@ -857,6 +871,7 @@ export interface JobRecord {
   chapter_id: string;
   step: string;
   item_key: string;
+  runner?: RunnerOrigin;
   status: JobStatus;
   attempts: number;
   input_hash: string;
@@ -1245,7 +1260,8 @@ export const tauriApi = {
   deleteSeries: (seriesId: string) => invoke<string[]>("delete_series", { seriesId }),
   deleteChapterVideo: (chapterId: string, preview540p: boolean) =>
     invoke<void>("delete_chapter_video", { chapterId, preview540p }),
-  deleteAutoRuns: (runId: string | null) => invoke<number>("delete_auto_runs", { runId }),
+  deleteAutoRuns: (runId: string | null, runner?: RunnerOrigin) =>
+    invoke<number>("delete_auto_runs", { runId, runner: runner ?? null }),
   getSeriesGrouping: (seriesId: string) =>
     invoke<SeriesGrouping>("get_series_grouping", { seriesId }),
   listCompilations: () => invoke<Compilation[]>("list_compilations"),
@@ -1256,8 +1272,13 @@ export const tauriApi = {
   deleteCompilation: (id: string) => invoke<string | null>("delete_compilation", { id }),
   deleteSeriesTrigger: (seriesId: string) =>
     invoke<void>("delete_series_trigger", { seriesId }),
-  listJobs: (chapterId?: string) =>
-    invoke<JobRecord[]>("list_jobs", { chapterId: chapterId ?? null }),
+  listJobs: (chapterId?: string, runner?: RunnerOrigin) =>
+    invoke<JobRecord[]>("list_jobs", { chapterId: chapterId ?? null, runner: runner ?? null }),
+  readRuntimeLog: (runner: RunnerOrigin, maxLines = 400) =>
+    invoke<RuntimeLogSnapshot>("read_runtime_log", { runner, maxLines }),
+  clearRuntimeLog: (runner: RunnerOrigin) =>
+    invoke<void>("clear_runtime_log", { runner }),
+  getAgentActivity: () => invoke<boolean>("get_agent_activity"),
   getYoutubeStatus: () => invoke<YoutubeStatus>("get_youtube_status"),
   saveYoutubeClient: (clientId: string, clientSecret: string) =>
     invoke<YoutubeStatus>("save_youtube_client", { clientId, clientSecret }),

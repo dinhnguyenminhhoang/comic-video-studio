@@ -44,7 +44,13 @@ const INPAINT_TILE: u32 = 1024;
 const AFTER_MEMORY_STEPS: &str =
     "'script', 'tts', 'timeline', 'render', 'shorts', 'upload', 'youtube'";
 
-/// SQL condition: the series of `series_id` has no running chapter that blocks a queued one.
+/// Returns true when an error string represents a normal Agent Handoff pause rather than a crash.
+pub fn is_handoff_pending_error(err: Option<&str>) -> bool {
+    err.is_some_and(|e| e.contains("Agent handoff pending:"))
+}
+
+/// SQL condition: the series of `series_id` has no running chapter (or active Agent Handoff
+/// session waiting between rounds) that blocks a queued one.
 /// Without overlap nothing may be running. With `overlap_chapters` (project automation
 /// settings), a running chapter that has finished its AI steps and has a current story memory
 /// does not block, and at most one chapter is in that later phase, so two run at most.
@@ -52,25 +58,25 @@ fn series_free(series_id: &str) -> String {
     let overlap = format!(
         "COALESCE((SELECT json_extract(project_settings_json, '$.automation.overlap_chapters') FROM series WHERE id = {series_id}), 0) = 1"
     );
+    let active_busy = "(busy.status = 'running' OR (busy.runner = 'agent' AND busy.status = 'failed' AND COALESCE(busy.error, '') LIKE '%Agent handoff pending:%'))";
     format!(
         "NOT EXISTS (
            SELECT 1 FROM auto_runs busy JOIN chapters bc ON bc.id = busy.chapter_id
-           WHERE busy.status = 'running' AND bc.series_id = {series_id}
-             AND NOT ({overlap} AND busy.step IN ({AFTER_MEMORY_STEPS})
+           WHERE {active_busy} AND bc.series_id = {series_id}
+             AND NOT ({overlap} AND busy.status = 'running' AND busy.step IN ({AFTER_MEMORY_STEPS})
                       AND EXISTS (SELECT 1 FROM story_memories m WHERE m.chapter_id = busy.chapter_id AND m.stale = 0))
          )
          AND (SELECT COUNT(*) FROM auto_runs busy JOIN chapters bc ON bc.id = busy.chapter_id
-              WHERE busy.status = 'running' AND bc.series_id = {series_id}) < CASE WHEN {overlap} THEN 2 ELSE 1 END"
+              WHERE {active_busy} AND bc.series_id = {series_id}) < CASE WHEN {overlap} THEN 2 ELSE 1 END"
     )
 }
 const AGENT_RUN_INTERRUPTED: &str =
     "Lần chạy bằng agent bị ngắt giữa chừng. Chạy lại `pipeline-cli produce` để làm tiếp.";
 /// `settings` key prefix, followed by a run ID, that marks a run made by `produce_chapter_now`.
-/// A key rather than a column or table: a schema change would stop app builds that predate it
-/// from opening the database.
+/// Retained alongside `auto_runs.runner = 'agent'` for compatibility with older rows.
 const AGENT_RUN_KEY: &str = "agent_run:";
 
-const SELECT_RUNS: &str = "SELECT r.id, r.chapter_id, r.source, r.status, r.step, r.detail, r.fresh_rebuild, r.error, r.warnings_json, r.video_path, r.created_at, r.started_at, r.finished_at, c.number AS chapter_number, s.id AS series_id, s.name AS series_name FROM auto_runs r JOIN chapters c ON c.id = r.chapter_id JOIN series s ON s.id = c.series_id";
+const SELECT_RUNS: &str = "SELECT r.id, r.chapter_id, r.source, r.runner, r.status, r.step, r.detail, r.fresh_rebuild, r.error, r.warnings_json, r.video_path, r.created_at, r.started_at, r.finished_at, c.number AS chapter_number, s.id AS series_id, s.name AS series_name FROM auto_runs r JOIN chapters c ON c.id = r.chapter_id JOIN series s ON s.id = c.series_id";
 
 fn run_from_row(row: &SqliteRow) -> AutoRun {
     AutoRun {
@@ -80,6 +86,7 @@ fn run_from_row(row: &SqliteRow) -> AutoRun {
         series_id: row.get("series_id"),
         series_name: row.get("series_name"),
         source: row.get("source"),
+        runner: RunnerOrigin::from_db(&row.get::<String, _>("runner")),
         status: JobStatus::from_db(&row.get::<String, _>("status")),
         step: row.get("step"),
         detail: row.get("detail"),
@@ -170,7 +177,20 @@ pub(crate) async fn insert_run_with_options(
     confirm_overwrite: bool,
     fresh_rebuild: bool,
 ) -> Result<()> {
-    sqlx::query("INSERT OR IGNORE INTO auto_runs (id, chapter_id, source, confirm_overwrite, fresh_rebuild) VALUES (?, ?, ?, ?, ?)")
+    if source == SOURCE_TRIGGER {
+        let handoff_active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM auto_runs
+             WHERE chapter_id = ? AND runner = 'agent'
+               AND (status = 'running' OR (status = 'failed' AND COALESCE(error, '') LIKE '%Agent handoff pending:%'))",
+        )
+        .bind(chapter_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if handoff_active > 0 {
+            return Ok(());
+        }
+    }
+    sqlx::query("INSERT OR IGNORE INTO auto_runs (id, chapter_id, source, runner, confirm_overwrite, fresh_rebuild) VALUES (?, ?, ?, 'app', ?, ?)")
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(chapter_id)
         .bind(source)
@@ -181,13 +201,15 @@ pub(crate) async fn insert_run_with_options(
     Ok(())
 }
 
-/// Puts runs interrupted by closing the app back in the queue; finished steps are not redone.
-/// An interrupted agent run is marked failed instead: queued, the app would send its AI
-/// requests to the provider. `pipeline-cli produce` resumes it.
-pub async fn recover_interrupted_runs(pool: &SqlitePool) -> Result<u64> {
-    recover_interrupted_agent_runs(pool).await?;
+/// Puts app runs interrupted by closing the app back in the queue; finished steps are not redone.
+/// Live CLI/Agent runs are left untouched while an agent process holds `agent_processes.lock`;
+/// only dead agent runs (when no CLI process is active) are marked failed so `pipeline-cli produce` can resume them.
+pub async fn recover_interrupted_runs(pool: &SqlitePool, ws: &Workspace) -> Result<u64> {
+    if !ws.has_active_agent_process() {
+        recover_interrupted_agent_runs(pool).await?;
+    }
     let result = sqlx::query(
-        "UPDATE auto_runs SET status = 'queued', started_at = NULL WHERE status = 'running'",
+        "UPDATE auto_runs SET status = 'queued', started_at = NULL WHERE runner = 'app' AND status = 'running'",
     )
     .execute(pool)
     .await?;
@@ -200,7 +222,7 @@ pub async fn recover_interrupted_agent_runs(pool: &SqlitePool) -> Result<u64> {
     let result = sqlx::query(
         "UPDATE auto_runs SET status = 'failed', error = ?, finished_at = datetime('now')
          WHERE status = 'running'
-           AND EXISTS (SELECT 1 FROM settings s WHERE s.key = ? || auto_runs.id)",
+           AND (runner = 'agent' OR EXISTS (SELECT 1 FROM settings s WHERE s.key = ? || auto_runs.id))",
     )
     .bind(AGENT_RUN_INTERRUPTED)
     .bind(AGENT_RUN_KEY)
@@ -1196,9 +1218,9 @@ pub async fn produce_chapter_now(
         .context("Không tìm thấy chương.")?;
     let _operation = engine.try_begin_chapter_operation(chapter_id, "tạo video bằng agent")?;
 
-    // (id, status, confirm_overwrite, fresh_rebuild, step, made by the agent)
-    let latest: Option<(String, String, bool, bool, String, bool)> = sqlx::query_as(
-        "SELECT r.id, r.status, r.confirm_overwrite, r.fresh_rebuild, r.step,
+    // (id, status, confirm_overwrite, fresh_rebuild, step, runner, made by legacy agent key)
+    let mut latest: Option<(String, String, bool, bool, String, String, bool)> = sqlx::query_as(
+        "SELECT r.id, r.status, r.confirm_overwrite, r.fresh_rebuild, r.step, r.runner,
                 EXISTS (SELECT 1 FROM settings s WHERE s.key = ? || r.id)
          FROM auto_runs r WHERE r.chapter_id = ? ORDER BY r.rowid DESC LIMIT 1",
     )
@@ -1206,29 +1228,41 @@ pub async fn produce_chapter_now(
     .bind(chapter_id)
     .fetch_optional(pool)
     .await?;
-    if let Some((_, status, _, _, _, by_agent)) = &latest {
-        match (status.as_str(), *by_agent) {
+    if let Some((id, status, _, _, _, runner, by_agent)) = &mut latest {
+        let is_agent = *by_agent || runner == RunnerOrigin::Agent.as_str();
+        match (status.as_str(), is_agent) {
             ("queued", _) => anyhow::bail!(
                 "Chương đang chờ trong hàng đợi tự động của app. Hủy nó trong app trước, nếu không app sẽ gọi provider AI."
             ),
             ("running", false) => {
                 anyhow::bail!("App đang tạo video cho chương này. Chờ app làm xong hoặc hủy trong app.")
             }
-            ("running", true) => anyhow::bail!(
-                "Một lần chạy bằng agent khác đang làm chương này. Nếu nó đã bị tắt ngang, chạy `pipeline-cli recover-agent-runs` rồi chạy lại."
-            ),
+            ("running", true) => {
+                // We already hold `_operation` (the exclusive cross-process chapter lock), so a
+                // `running` agent row for this same chapter can only come from an earlier dead CLI.
+                sqlx::query(
+                    "UPDATE auto_runs SET status = 'failed', error = ?, finished_at = datetime('now')
+                     WHERE id = ? AND status = 'running'",
+                )
+                .bind(AGENT_RUN_INTERRUPTED)
+                .bind(&*id)
+                .execute(pool)
+                .await?;
+                *status = "failed".to_string();
+            }
             _ => {}
         }
     }
 
-    let resume = latest.filter(|(_, status, _, _, _, by_agent)| {
-        !fresh_rebuild && *by_agent && matches!(status.as_str(), "failed" | "cancelled")
+    let resume = latest.filter(|(_, status, _, _, _, runner, by_agent)| {
+        let is_agent = *by_agent || runner == RunnerOrigin::Agent.as_str();
+        !fresh_rebuild && is_agent && matches!(status.as_str(), "failed" | "cancelled")
     });
     let (run_id, confirm_overwrite, fresh_rebuild, previous_step) = match &resume {
-        Some((id, _, confirm, fresh, step, _)) => {
+        Some((id, _, confirm, fresh, step, _, _)) => {
             let confirm = *confirm || confirm_overwrite;
             let claimed = sqlx::query(
-                "UPDATE auto_runs SET status = 'running', confirm_overwrite = ?, started_at = datetime('now'),
+                "UPDATE auto_runs SET status = 'running', runner = 'agent', confirm_overwrite = ?, started_at = datetime('now'),
                         finished_at = NULL, error = NULL, warnings_json = '[]'
                  WHERE id = ? AND status IN ('failed', 'cancelled')",
             )
@@ -1247,8 +1281,8 @@ pub async fn produce_chapter_now(
             let confirm = confirm_overwrite || fresh_rebuild;
             let mut tx = pool.begin().await?;
             sqlx::query(
-                "INSERT INTO auto_runs (id, chapter_id, source, status, confirm_overwrite, fresh_rebuild, started_at)
-                 VALUES (?, ?, ?, 'running', ?, ?, datetime('now'))",
+                "INSERT INTO auto_runs (id, chapter_id, source, runner, status, confirm_overwrite, fresh_rebuild, started_at)
+                 VALUES (?, ?, ?, 'agent', 'running', ?, ?, datetime('now'))",
             )
             .bind(&id)
             .bind(chapter_id)
@@ -1411,6 +1445,10 @@ impl Automation {
         confirm_overwrite: bool,
         fresh_rebuild: bool,
     ) -> Result<AutoRun> {
+        ensure!(
+            !self.ws.is_chapter_locked_cross_process(chapter_id),
+            "Chương này đang được xử lý bên Chat / CLI. Vui lòng chờ lệnh hiện tại hoàn tất."
+        );
         let run = enqueue_run_with_options(
             &self.pool,
             chapter_id,
@@ -1781,7 +1819,7 @@ impl Automation {
 
     /// Runs different series concurrently, with at most one automatic chapter per series.
     pub async fn run_queue_forever(&self) {
-        if let Err(error) = recover_interrupted_runs(&self.pool).await {
+        if let Err(error) = recover_interrupted_runs(&self.pool, &self.ws).await {
             tracing::warn!("Could not recover interrupted runs: {error}");
         }
         if let Err(error) = compilation::recover_interrupted(&self.pool).await {
@@ -1991,5 +2029,195 @@ mod tests {
             // The first is in its AI steps now: nothing may overtake or join it.
             assert_eq!(f.claim().await, None, "{lang}");
         }
+    }
+
+    #[tokio::test]
+    async fn app_startup_preserves_live_agent_jobs_runs_and_tmp() {
+        let dir = std::env::temp_dir().join(format!("agent-iso-test-{}", uuid::Uuid::new_v4()));
+        let ws = Workspace::new(&dir);
+        ws.ensure_initialized().unwrap();
+        let pool = db::connect_and_migrate(&ws.db_path()).await.unwrap();
+        let series = db::create_series(&pool, "SeriesIso", "en", ReadingDirection::Ltr, "")
+            .await
+            .unwrap();
+        let ch_agent = uuid::Uuid::new_v4().to_string();
+        let ch_app = uuid::Uuid::new_v4().to_string();
+        for (cid, num) in [(&ch_agent, "1"), (&ch_app, "2")] {
+            sqlx::query("INSERT INTO chapters (id, series_id, number, title, status) VALUES (?, ?, ?, ?, 'imported')")
+                .bind(cid).bind(&series.id).bind(num).bind(num)
+                .execute(&pool).await.unwrap();
+        }
+
+        // Simulate a live CLI/Agent process holding the shared process lock, writing a .tmp file,
+        // and having both a running job and a running auto_run.
+        let agent_lock = ws.acquire_agent_process_lock().unwrap();
+        assert!(ws.has_active_agent_process());
+
+        let fresh_tmp = ws.cache_dir().join("live_write.part.tmp");
+        std::fs::write(&fresh_tmp, b"in-progress").unwrap();
+
+        let agent_job = uuid::Uuid::new_v4().to_string();
+        let app_job = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO jobs (id, chapter_id, step, item_key, runner, status, attempts, input_hash) VALUES (?, ?, 'tts', 'seg-0', 'agent', 'running', 1, 'h1')")
+            .bind(&agent_job).bind(&ch_agent).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO jobs (id, chapter_id, step, item_key, runner, status, attempts, input_hash) VALUES (?, ?, 'tts', 'seg-0', 'app', 'running', 1, 'h2')")
+            .bind(&app_job).bind(&ch_app).execute(&pool).await.unwrap();
+
+        let agent_run = uuid::Uuid::new_v4().to_string();
+        let app_run = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO auto_runs (id, chapter_id, source, runner, status, step) VALUES (?, ?, 'quick', 'agent', 'running', 'tts')")
+            .bind(&agent_run).bind(&ch_agent).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO auto_runs (id, chapter_id, source, runner, status, step) VALUES (?, ?, 'quick', 'app', 'running', 'tts')")
+            .bind(&app_run).bind(&ch_app).execute(&pool).await.unwrap();
+
+        // Run App startup recovery sequence while CLI lock is held.
+        let cleaned = ws.cleanup_stale_tmp_files().unwrap();
+        assert_eq!(cleaned, 0);
+        assert!(fresh_tmp.exists(), "fresh tmp file must not be deleted while CLI is active");
+
+        let recovered_app_jobs = db::recover_interrupted_jobs_for(&pool, RunnerOrigin::App).await.unwrap();
+        assert_eq!(recovered_app_jobs, 1);
+        let recovered_app_runs = recover_interrupted_runs(&pool, &ws).await.unwrap();
+        assert_eq!(recovered_app_runs, 1);
+
+        let agent_job_status: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?")
+            .bind(&agent_job).fetch_one(&pool).await.unwrap();
+        let app_job_status: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?")
+            .bind(&app_job).fetch_one(&pool).await.unwrap();
+        let agent_run_status: String = sqlx::query_scalar("SELECT status FROM auto_runs WHERE id = ?")
+            .bind(&agent_run).fetch_one(&pool).await.unwrap();
+        let app_run_status: String = sqlx::query_scalar("SELECT status FROM auto_runs WHERE id = ?")
+            .bind(&app_run).fetch_one(&pool).await.unwrap();
+
+        assert_eq!(agent_job_status, "running", "live agent job must stay running");
+        assert_eq!(agent_run_status, "running", "live agent run must stay running");
+        assert_eq!(app_job_status, "cancelled", "crashed app job must be recovered");
+        assert_eq!(app_run_status, "queued", "crashed app run must be re-queued");
+
+        // Now drop the CLI process lock (simulating a dead CLI process) and verify dead agent work recovers.
+        drop(agent_lock);
+        assert!(!ws.has_active_agent_process());
+
+        recover_interrupted_runs(&pool, &ws).await.unwrap();
+        let recovered_agent_jobs = db::recover_interrupted_jobs_for(&pool, RunnerOrigin::Agent).await.unwrap();
+        assert_eq!(recovered_agent_jobs, 1);
+
+        let agent_job_after: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?")
+            .bind(&agent_job).fetch_one(&pool).await.unwrap();
+        let agent_run_after: String = sqlx::query_scalar("SELECT status FROM auto_runs WHERE id = ?")
+            .bind(&agent_run).fetch_one(&pool).await.unwrap();
+        assert_eq!(agent_job_after, "cancelled");
+        assert_eq!(agent_run_after, "failed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cross_process_chapter_lock_handoff_protection_and_isolated_cleanup() {
+        let dir = std::env::temp_dir().join(format!("chapter-lock-test-{}", uuid::Uuid::new_v4()));
+        let ws = Workspace::new(&dir);
+        ws.ensure_initialized().unwrap();
+        let pool = db::connect_and_migrate(&ws.db_path()).await.unwrap();
+        let series = db::create_series(&pool, "SeriesLock", "en", ReadingDirection::Ltr, "")
+            .await
+            .unwrap();
+        let ch0 = uuid::Uuid::new_v4().to_string();
+        let ch1 = uuid::Uuid::new_v4().to_string();
+        for (cid, num) in [(&ch0, "1"), (&ch1, "2")] {
+            sqlx::query("INSERT INTO chapters (id, series_id, number, title, status) VALUES (?, ?, ?, ?, 'imported')")
+                .bind(cid).bind(&series.id).bind(num).bind(num)
+                .execute(&pool).await.unwrap();
+        }
+
+        // Two separate JobEngine instances simulating separate OS processes sharing the same workspace.
+        let agent_engine = JobEngine::new(pool.clone(), crate::job::ResourceLimits::default())
+            .with_runner(RunnerOrigin::Agent)
+            .with_workspace(ws.clone());
+        let app_engine = JobEngine::new(pool.clone(), crate::job::ResourceLimits::default())
+            .with_runner(RunnerOrigin::App)
+            .with_workspace(ws.clone());
+
+        let guard0 = agent_engine.try_begin_chapter_operation(&ch0, "agent produce").unwrap();
+        assert!(
+            app_engine.try_begin_chapter_operation(&ch0, "app edit").is_err(),
+            "same chapter must be blocked across engines via OS lock"
+        );
+        let guard1 = app_engine
+            .try_begin_chapter_operation(&ch1, "app edit")
+            .expect("different chapters must run concurrently");
+        drop(guard1);
+        drop(guard0);
+
+        // Handoff pause on ch0 must block App queue from overtaking with ch1 before ch0's memory exists.
+        let handoff_run = uuid::Uuid::new_v4().to_string();
+        let done_agent_run = uuid::Uuid::new_v4().to_string();
+        let done_app_run = uuid::Uuid::new_v4().to_string();
+        let queued_app_ch1 = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO auto_runs (id, chapter_id, source, runner, status, step, error) VALUES (?, ?, 'quick', 'agent', 'failed', 'vision', 'permanent error: Agent handoff pending: req1')")
+            .bind(&handoff_run).bind(&ch0).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO auto_runs (id, chapter_id, source, runner, status, step) VALUES (?, ?, 'quick', 'agent', 'succeeded', 'render')")
+            .bind(&done_agent_run).bind(&ch0).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO auto_runs (id, chapter_id, source, runner, status, step) VALUES (?, ?, 'quick', 'app', 'succeeded', 'render')")
+            .bind(&done_app_run).bind(&ch1).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO auto_runs (id, chapter_id, source, runner, status, step) VALUES (?, ?, 'quick', 'app', 'queued', '')")
+            .bind(&queued_app_ch1).bind(&ch1).execute(&pool).await.unwrap();
+
+        let automation = Automation::new(pool.clone(), ws.clone(), app_engine);
+        assert!(
+            automation.claim_next_production().await.unwrap().is_none(),
+            "queued app chapter in same series must wait for active agent handoff chapter"
+        );
+
+        // Bulk cleaning App history must NOT delete Agent runs; bulk cleaning Agent history must preserve Handoff pause.
+        let deleted_app = crate::library::delete_finished_runs(&pool, None, Some(RunnerOrigin::App))
+            .await
+            .unwrap();
+        assert_eq!(deleted_app, 1);
+
+        let deleted_agent = crate::library::delete_finished_runs(&pool, None, Some(RunnerOrigin::Agent))
+            .await
+            .unwrap();
+        assert_eq!(deleted_agent, 1);
+
+        let remaining_handoff: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auto_runs WHERE id = ?")
+            .bind(&handoff_run).fetch_one(&pool).await.unwrap();
+        assert_eq!(remaining_handoff, 1, "active handoff run must survive bulk history cleanup");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_log_writer_strips_ansi_redacts_and_separates_tabs() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("dual-log-test-{}", uuid::Uuid::new_v4()));
+        let ws = Workspace::new(&dir);
+        ws.ensure_initialized().unwrap();
+
+        let mut app_writer = crate::logging::DualLogWriter::new(false);
+        app_writer.set_log_file(crate::logging::log_file_path(&ws, RunnerOrigin::App));
+        let mut agent_writer = crate::logging::DualLogWriter::new(false);
+        agent_writer.set_log_file(crate::logging::log_file_path(&ws, RunnerOrigin::Agent));
+
+        writeln!(app_writer, "\x1b[32mINFO\x1b[0m app boot key=sk-secret12345678901234567890").unwrap();
+        writeln!(agent_writer, "\x1b[33mWARN\x1b[0m cli produce step=vision").unwrap();
+
+        let app_snap = crate::logging::read_runtime_log(&ws, RunnerOrigin::App, 50).unwrap();
+        let agent_snap = crate::logging::read_runtime_log(&ws, RunnerOrigin::Agent, 50).unwrap();
+
+        assert_eq!(app_snap.lines.len(), 1);
+        assert_eq!(agent_snap.lines.len(), 1);
+        assert!(!app_snap.lines[0].contains('\x1b'), "ANSI codes must be stripped");
+        assert!(!app_snap.lines[0].contains("sk-secret12345678901234567890"), "secrets must be redacted");
+        assert!(app_snap.lines[0].contains("app boot"));
+        assert!(agent_snap.lines[0].contains("cli produce step=vision"));
+
+        // Clearing App log must leave Agent log intact.
+        crate::logging::clear_runtime_log(&ws, RunnerOrigin::App).unwrap();
+        let app_after = crate::logging::read_runtime_log(&ws, RunnerOrigin::App, 50).unwrap();
+        let agent_after = crate::logging::read_runtime_log(&ws, RunnerOrigin::Agent, 50).unwrap();
+        assert!(app_after.lines.is_empty());
+        assert_eq!(agent_after.lines.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

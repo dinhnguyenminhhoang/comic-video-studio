@@ -1,7 +1,12 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::fs::{self, OpenOptions, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// Only delete `*.tmp` files untouched for at least this long so active writes cannot be swept.
+const STALE_TMP_MIN_AGE: Duration = Duration::from_secs(15 * 60);
 
 /// Manages the on-disk project workspace directory layout.
 ///
@@ -56,6 +61,121 @@ impl Workspace {
         self.root.join("logs")
     }
 
+    pub fn locks_dir(&self) -> PathBuf {
+        self.root.join("locks")
+    }
+
+    pub fn chapter_locks_dir(&self) -> PathBuf {
+        self.locks_dir().join("chapters")
+    }
+
+    fn agent_processes_lock_path(&self) -> PathBuf {
+        self.locks_dir().join("agent_processes.lock")
+    }
+
+    /// Shared lock held by every active mutating `pipeline-cli` process so the GUI app never
+    /// mistakes live CLI jobs, runs, or `.tmp` files for crashed leftovers on startup.
+    pub fn acquire_agent_process_lock(&self) -> Result<std::fs::File> {
+        fs::create_dir_all(self.locks_dir())?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.agent_processes_lock_path())
+            .context("Không mở được khóa tiến trình Agent CLI.")?;
+        file.try_lock_shared()
+            .map_err(|e| anyhow::anyhow!("Không thể ghi nhận khóa tiến trình Agent CLI: {e}"))?;
+        Ok(file)
+    }
+
+    /// Returns `true` while at least one `pipeline-cli` process currently holds a shared lock.
+    pub fn has_active_agent_process(&self) -> bool {
+        let path = self.agent_processes_lock_path();
+        let file = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(TryLockError::WouldBlock) => true,
+            Err(_) => true,
+        }
+    }
+
+    fn chapter_lock_path(&self, chapter_id: &str) -> PathBuf {
+        self.chapter_locks_dir()
+            .join(format!("{}.lock", safe_lock_key(chapter_id)))
+    }
+
+    /// Cross-process exclusive lock for a single chapter, preventing GUI and CLI from modifying
+    /// the same chapter concurrently while allowing different chapters to run in parallel.
+    pub fn try_acquire_chapter_lock(&self, chapter_id: &str) -> Result<std::fs::File> {
+        fs::create_dir_all(self.chapter_locks_dir())?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.chapter_lock_path(chapter_id))
+            .context("Không mở được khóa chương.")?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                bail!("Chương này đang được xử lý ở tiến trình khác (App hoặc Chat CLI). Vui lòng chờ tác vụ hiện tại hoàn tất.")
+            }
+            Err(TryLockError::Error(e)) => {
+                Err(anyhow::anyhow!("Không thể khóa chương {chapter_id}: {e}"))
+            }
+        }
+    }
+
+    /// Returns `true` when another process currently holds the exclusive lock for `chapter_id`.
+    pub fn is_chapter_locked_cross_process(&self, chapter_id: &str) -> bool {
+        let path = self.chapter_lock_path(chapter_id);
+        let file = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(TryLockError::WouldBlock) => true,
+            Err(_) => true,
+        }
+    }
+
+    /// Cancellable cross-process exclusive lock for shared workstation hardware (`ffmpeg`, `gpu`).
+    pub async fn acquire_hardware_lock(&self, name: &str) -> Result<std::fs::File> {
+        fs::create_dir_all(self.locks_dir())?;
+        let path = self.locks_dir().join(format!("{}.lock", safe_lock_key(name)));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("Không mở được khóa tài nguyên {name}."))?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(TryLockError::Error(e)) => {
+                    return Err(anyhow::anyhow!("Lỗi khóa tài nguyên {name}: {e}"));
+                }
+            }
+        }
+    }
+
     pub fn cache_dir(&self) -> PathBuf {
         self.root.join("cache")
     }
@@ -72,6 +192,8 @@ impl Workspace {
         fs::create_dir_all(&self.root)?;
         fs::create_dir_all(self.root.join("series"))?;
         fs::create_dir_all(self.logs_dir())?;
+        fs::create_dir_all(self.locks_dir())?;
+        fs::create_dir_all(self.chapter_locks_dir())?;
         fs::create_dir_all(self.cache_dir())?;
         Ok(())
     }
@@ -93,24 +215,49 @@ impl Workspace {
     }
 
     /// Sweeps leftover `*.tmp` files from an unexpected shutdown (Plan Section 5).
+    /// Skips entirely while an Agent CLI process is active and preserves recently touched files.
     pub fn cleanup_stale_tmp_files(&self) -> Result<usize> {
         let mut removed = 0usize;
-        if !self.root.exists() {
+        if !self.root.exists() || self.has_active_agent_process() {
             return Ok(0);
         }
-        cleanup_tmp_recursive(&self.root, &mut removed)?;
+        cleanup_tmp_recursive(&self.root, &self.locks_dir(), &mut removed)?;
         Ok(removed)
     }
 }
 
-fn cleanup_tmp_recursive(dir: &Path, removed: &mut usize) -> Result<()> {
+fn safe_lock_key(id: &str) -> String {
+    let trimmed = id.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 96
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        trimmed.to_string()
+    } else {
+        sha256_hex(id.as_bytes())
+    }
+}
+
+fn cleanup_tmp_recursive(dir: &Path, locks_dir: &Path, removed: &mut usize) -> Result<()> {
+    let now = SystemTime::now();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
+        if path == locks_dir {
+            continue;
+        }
         if path.is_dir() {
-            cleanup_tmp_recursive(&path, removed)?;
+            cleanup_tmp_recursive(&path, locks_dir, removed)?;
         } else if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
-            if fs::remove_file(&path).is_ok() {
+            let is_old = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age >= STALE_TMP_MIN_AGE);
+            if is_old && fs::remove_file(&path).is_ok() {
                 *removed += 1;
             }
         }

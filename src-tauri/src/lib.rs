@@ -18,7 +18,7 @@ use pipeline_core::db::{
     list_characters as db_list_characters, list_jobs as db_list_jobs, list_pages as db_list_pages,
     list_panels as db_list_panels, list_script_segments as db_list_script_segments,
     list_series as db_list_series, list_text_regions as db_list_text_regions,
-    merge_text_regions as db_merge_text_regions, recover_interrupted_jobs,
+    merge_text_regions as db_merge_text_regions, recover_interrupted_jobs_for,
     reorder_pages as db_reorder_pages, reorder_script_segments as db_reorder_script_segments,
     save_page_panels as db_save_page_panels, update_script_segment as db_update_script_segment,
     update_series_config as db_update_series_config,
@@ -59,10 +59,14 @@ use pipeline_core::shorts::{
     save_chapter_shorts_plan as core_save_shorts_plan,
 };
 use pipeline_core::library;
+use pipeline_core::logging::{
+    DualLogWriter, clear_runtime_log as core_clear_runtime_log, log_file_path,
+    read_runtime_log as core_read_runtime_log,
+};
 use pipeline_core::models::{
     AutoRun, BatchImportResult, BatchLocalChapterInput, BatchWebChapterInput, ChapterOverview,
-    DiscoveredLocalChapter, DiscoveredWebChapter, SeriesTrigger, SeriesTriggerConfig,
-    TriggerCheckResult,
+    DiscoveredLocalChapter, DiscoveredWebChapter, RunnerOrigin, RuntimeLogSnapshot, SeriesTrigger,
+    SeriesTriggerConfig, TriggerCheckResult,
 };
 use pipeline_core::render::{
     detect_ffmpeg_capabilities, render_chapter_video as core_render_video,
@@ -98,6 +102,8 @@ use tauri_plugin_opener::OpenerExt;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
+static APP_LOG_WRITER: std::sync::OnceLock<DualLogWriter> = std::sync::OnceLock::new();
+
 #[derive(Clone)]
 pub struct AppContext {
     pub workspace: Workspace,
@@ -130,16 +136,27 @@ impl AppState {
                 let ws = Workspace::new(&root);
                 ws.ensure_initialized().map_err(|e| e.to_string())?;
                 let workspace_lock = Arc::new(ws.acquire_application_lock().map_err(|e| e.to_string())?);
+                if let Some(writer) = APP_LOG_WRITER.get() {
+                    writer.set_log_file(log_file_path(&ws, RunnerOrigin::App));
+                }
+                tracing::info!(workspace = %ws.root().display(), "Comic Video Studio khởi động");
                 let cleaned_tmp_files = ws.cleanup_stale_tmp_files().unwrap_or(0);
                 let pool = connect_and_migrate(&ws.db_path())
                     .await
                     .map_err(|e| e.to_string())?;
-                let recovered_jobs = recover_interrupted_jobs(&pool)
+                let mut recovered_jobs = recover_interrupted_jobs_for(&pool, RunnerOrigin::App)
                     .await
                     .map_err(|e| e.to_string())?;
+                if !ws.has_active_agent_process() {
+                    recovered_jobs += recover_interrupted_jobs_for(&pool, RunnerOrigin::Agent)
+                        .await
+                        .unwrap_or(0);
+                }
                 let settings = load_settings(&pool).await.unwrap_or_default();
                 let limits = ResourceLimits::with_api_concurrency(settings.api_concurrency);
-                let job_engine = JobEngine::new(pool.clone(), limits);
+                let job_engine = JobEngine::new(pool.clone(), limits)
+                    .with_runner(RunnerOrigin::App)
+                    .with_workspace(ws.clone());
 
                 let automation = Automation::new(pool.clone(), ws.clone(), job_engine.clone());
                 // Started here so that they run exactly once, after the database is ready.
@@ -2313,9 +2330,10 @@ async fn delete_chapter_video(
 async fn delete_auto_runs(
     state: State<'_, AppState>,
     run_id: Option<String>,
+    runner: Option<RunnerOrigin>,
 ) -> Result<u64, String> {
     let ctx = state.get_or_init().await?;
-    library::delete_finished_runs(&ctx.pool, run_id.as_deref())
+    library::delete_finished_runs(&ctx.pool, run_id.as_deref(), runner)
         .await
         .map_err(|e| e.to_string())
 }
@@ -2331,17 +2349,44 @@ async fn delete_series_trigger(
         .map_err(|e| e.to_string())
 }
 
-// --- Jobs ---
+// --- Jobs & Logs ---
 
 #[tauri::command]
 async fn list_jobs(
     state: State<'_, AppState>,
     chapter_id: Option<String>,
+    runner: Option<RunnerOrigin>,
 ) -> Result<Vec<JobRecord>, String> {
     let ctx = state.get_or_init().await?;
-    db_list_jobs(&ctx.pool, chapter_id.as_deref())
+    db_list_jobs(&ctx.pool, chapter_id.as_deref(), runner)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn read_runtime_log(
+    state: State<'_, AppState>,
+    runner: RunnerOrigin,
+    max_lines: Option<usize>,
+) -> Result<RuntimeLogSnapshot, String> {
+    let ctx = state.get_or_init().await?;
+    core_read_runtime_log(&ctx.workspace, runner, max_lines.unwrap_or(300))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_runtime_log(
+    state: State<'_, AppState>,
+    runner: RunnerOrigin,
+) -> Result<(), String> {
+    let ctx = state.get_or_init().await?;
+    core_clear_runtime_log(&ctx.workspace, runner).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_agent_activity(state: State<'_, AppState>) -> Result<bool, String> {
+    let ctx = state.get_or_init().await?;
+    Ok(ctx.workspace.has_active_agent_process())
 }
 
 #[tauri::command]
@@ -2388,11 +2433,15 @@ async fn subscribe_jobs(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let log_writer = APP_LOG_WRITER
+        .get_or_init(|| DualLogWriter::new(cfg!(debug_assertions)))
+        .clone();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
+        .with_writer(move || log_writer.clone())
         .try_init();
 
     tauri::Builder::default()
@@ -2535,6 +2584,9 @@ pub fn run() {
             create_youtube_playlist,
             add_youtube_video_to_playlist,
             list_jobs,
+            read_runtime_log,
+            clear_runtime_log,
+            get_agent_activity,
             cancel_job,
             retry_job,
             subscribe_jobs,
