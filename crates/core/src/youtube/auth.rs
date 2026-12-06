@@ -17,6 +17,8 @@ use url::Url;
 pub const SCOPE_UPLOAD: &str = "https://www.googleapis.com/auth/youtube.upload";
 /// Needed to show which channel receives the videos.
 pub const SCOPE_READONLY: &str = "https://www.googleapis.com/auth/youtube.readonly";
+/// Needed to list/create playlists and insert uploaded videos into playlists.
+pub const SCOPE_MANAGE: &str = "https://www.googleapis.com/auth/youtube";
 
 pub const SESSION_EXPIRED_MESSAGE: &str =
     "Phiên đăng nhập YouTube đã hết hạn hoặc bị thu hồi. Vào Cài đặt để kết nối lại kênh.";
@@ -294,7 +296,7 @@ where
     let redirect_uri = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     let verifier = random_token();
     let state = random_token();
-    let scope = format!("{SCOPE_UPLOAD} {SCOPE_READONLY}");
+    let scope = format!("{SCOPE_UPLOAD} {SCOPE_READONLY} {SCOPE_MANAGE}");
     let challenge = pkce_challenge(&verifier);
     let consent_url = Url::parse_with_params(
         &config.auth_url,
@@ -335,9 +337,11 @@ where
         )
         .await?;
         let granted: Vec<&str> = token.scope.split_whitespace().collect();
+        let has_upload = granted.contains(&SCOPE_UPLOAD) || granted.contains(&SCOPE_MANAGE);
+        let has_manage = granted.contains(&SCOPE_MANAGE);
         ensure!(
-            granted.contains(&SCOPE_UPLOAD) && granted.contains(&SCOPE_READONLY),
-            "Bạn chưa cấp đủ quyền. Kết nối lại và tích cả quyền xem kênh lẫn quyền tải video."
+            has_upload && has_manage,
+            "Bạn chưa cấp đủ quyền xem kênh, tải video và quản lý danh sách phát. Kết nối lại và tích đủ các quyền YouTube."
         );
         let refresh_token = token
             .refresh_token

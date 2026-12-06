@@ -89,6 +89,30 @@ pub async fn restore_visual(
     list_visual_decisions(pool, chapter_id).await
 }
 
+pub async fn exclude_visual(
+    pool: &SqlitePool,
+    chapter_id: &str,
+    page_id: &str,
+    panel_id: Option<&str>,
+    reason: &str,
+) -> Result<Vec<VisualDecision>> {
+    let visual_id = panel_id.unwrap_or(page_id).to_string();
+    let decision = VisualDecision {
+        visual_id,
+        page_id: page_id.to_string(),
+        panel_id: panel_id.map(str::to_string),
+        excluded: true,
+        manual: true,
+        reason: if reason.trim().is_empty() {
+            "Người dùng bỏ khỏi nội dung và video".into()
+        } else {
+            reason.trim().to_string()
+        },
+    };
+    save_visual_decisions(pool, chapter_id, std::slice::from_ref(&decision)).await?;
+    list_visual_decisions(pool, chapter_id).await
+}
+
 pub async fn load_story_material(
     pool: &SqlitePool,
     ws: &Workspace,

@@ -1715,6 +1715,10 @@ pub async fn import_chapter_from_url(
     .execute(pool)
     .await?;
 
+    if imported_count > 0 {
+        let _ = crate::image_ops::apply_series_auto_crop(pool, ws, &series.id, &chapter.id).await;
+    }
+
     let updated_chapter = get_chapter_by_id(pool, &chapter.id)
         .await?
         .unwrap_or(chapter);
@@ -1726,5 +1730,119 @@ pub async fn import_chapter_from_url(
         skipped_duplicates,
         failed_downloads,
         pages,
+    })
+}
+
+/// Scans a series table-of-contents webpage and extracts ordered chapter links.
+pub async fn discover_web_chapters(
+    series_url_raw: &str,
+    link_filter: Option<&str>,
+) -> Result<Vec<crate::models::DiscoveredWebChapter>> {
+    let trimmed = series_url_raw.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "Hãy dán đường dẫn trang mục lục bộ truyện.");
+    let parsed = Url::parse(trimmed).context("Đường dẫn trang mục lục không hợp lệ.")?;
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https"),
+        "Đường dẫn phải bắt đầu bằng http:// hoặc https://."
+    );
+    let client = build_http_client()?;
+    let page = fetch_page(&client, &parsed).await?;
+    anyhow::ensure!(
+        (200..300).contains(&page.status),
+        "Không mở được trang mục lục (HTTP {}).",
+        page.status
+    );
+    let links = crate::trigger::extract_chapter_links(
+        &page.html,
+        &page.url,
+        link_filter.unwrap_or(""),
+    );
+    anyhow::ensure!(
+        !links.is_empty(),
+        "Không tìm thấy danh sách chương trên trang này. Thử nhập từ khóa “Lọc link chương” (vd: chuong-) hoặc trang này tải danh sách bằng JavaScript động."
+    );
+    Ok(links
+        .into_iter()
+        .map(|l| crate::models::DiscoveredWebChapter {
+            number: l.number,
+            number_text: crate::trigger::format_chapter_number(l.number),
+            url: l.url,
+        })
+        .collect())
+}
+
+pub async fn batch_import_web_chapters(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    series_id: &str,
+    items: &[crate::models::BatchWebChapterInput],
+    url_filter: Option<&str>,
+    min_dimension: u32,
+) -> Result<crate::models::BatchImportResult> {
+    anyhow::ensure!(
+        !items.is_empty(),
+        "Chưa chọn chương nào để tải hàng loạt từ web."
+    );
+    let mut outcomes = Vec::with_capacity(items.len());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        }
+        let num = item.number.trim();
+        let url = item.url.trim();
+        if num.is_empty() || url.is_empty() {
+            failed += 1;
+            outcomes.push(crate::models::BatchImportChapterOutcome {
+                number: if num.is_empty() { "(trống)".into() } else { num.into() },
+                ok: false,
+                page_count: 0,
+                error: Some("Thiếu số chương hoặc URL.".into()),
+            });
+            continue;
+        }
+        match import_chapter_from_url(
+            pool,
+            ws,
+            series_id,
+            num,
+            "",
+            url,
+            url_filter,
+            min_dimension,
+        )
+        .await
+        {
+            Ok(res) => {
+                succeeded += 1;
+                outcomes.push(crate::models::BatchImportChapterOutcome {
+                    number: res.chapter.number,
+                    ok: true,
+                    page_count: res.pages.len(),
+                    error: if res.failed_downloads > 0 {
+                        Some(format!("{} ảnh tải lỗi", res.failed_downloads))
+                    } else {
+                        None
+                    },
+                });
+            }
+            Err(err) => {
+                failed += 1;
+                outcomes.push(crate::models::BatchImportChapterOutcome {
+                    number: num.to_string(),
+                    ok: false,
+                    page_count: 0,
+                    error: Some(format!("{err:#}")),
+                });
+            }
+        }
+    }
+
+    Ok(crate::models::BatchImportResult {
+        succeeded,
+        failed,
+        items: outcomes,
     })
 }

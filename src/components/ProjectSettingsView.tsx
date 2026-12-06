@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { isTauriRuntime, tauriApi, type AudioMode, type Series } from "../lib/tauriApi";
+import { defaultAutomationSettings } from "../lib/automation";
 import { defaultProjectSettings, defaultShortsSettings, defaultVideoCard, inputClass, buttonClass } from "../lib/projectSettings";
 import { useAppStore } from "../store/useAppStore";
 import { CharactersEditor } from "./CharactersEditor";
@@ -28,6 +29,10 @@ export function ProjectSettingsView() {
       project_settings: {
         ...defaultProjectSettings(),
         ...current.project_settings,
+        automation: {
+          ...defaultAutomationSettings(),
+          ...current.project_settings?.automation,
+        },
         intro: { ...defaultVideoCard(), ...current.project_settings?.intro },
         outro: { ...defaultVideoCard(), ...current.project_settings?.outro },
         shorts: {
@@ -134,7 +139,7 @@ export function ProjectSettingsView() {
               onChange={(shorts) => updateSettings({ shorts })}
             />
           )}
-          {tab === "automation" && <AutomationSettingsFields value={settings.automation} onChange={automation => updateSettings({ automation })} />}
+          {tab === "automation" && <AutomationSettingsFields value={settings.automation} seriesName={draft.name} onChange={automation => updateSettings({ automation })} />}
           {tab === "voice" && <>
             <TtsSettingsFields value={settings.tts} onChange={tts => updateSettings({ tts })} />
             <div className="space-y-2 border-t border-zinc-800 pt-4">

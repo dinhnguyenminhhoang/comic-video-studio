@@ -4,7 +4,7 @@ use super::auth::{
     refresh_access_token, saved_connection,
 };
 use super::{
-    PublishDocument, THUMBNAIL_FILE, VIDEO_FILE, api_error_message,
+    Privacy, PublishDocument, THUMBNAIL_FILE, VIDEO_FILE, YoutubePlaylist, api_error_message,
     load_compilation_publish_document, load_publish_document, load_short_publish_document,
     short_owner_key, validate_for_upload,
 };
@@ -40,6 +40,9 @@ pub struct YoutubeUploadResult {
     /// The privacy YouTube applied.
     pub privacy: String,
     pub thumbnail_set: bool,
+    /// True when the video was added to `document.playlist_id` (or was already inside it).
+    #[serde(default)]
+    pub playlist_added: bool,
     /// The video is online, but something about it needs the user's attention.
     pub warnings: Vec<String>,
     /// An earlier interrupted upload was continued.
@@ -800,6 +803,22 @@ impl Upload<'_> {
                 Err(error) => warnings.push(format!("Chưa đặt được thumbnail: {error:#}")),
             }
         }
+        let mut playlist_added = false;
+        if let Some(playlist_id) = self
+            .document
+            .playlist_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.progress(98, "Đang thêm video vào danh sách phát".into());
+            match add_video_to_playlist_api(&mut api, playlist_id, &video.id).await {
+                Ok(()) => playlist_added = true,
+                Err(error) => {
+                    warnings.push(format!("Chưa thêm được vào danh sách phát: {error:#}"));
+                }
+            }
+        }
         let watch_url = match self.target {
             UploadTarget::Short { .. } => format!("https://www.youtube.com/shorts/{}", video.id),
             _ => format!("https://www.youtube.com/watch?v={}", video.id),
@@ -810,6 +829,7 @@ impl Upload<'_> {
             privacy: video.status.privacy_status,
             video_id: video.id,
             thumbnail_set,
+            playlist_added,
             warnings,
             resumed,
         })
@@ -1459,5 +1479,260 @@ pub async fn set_compilation_thumbnail(
         &credentials,
     )
     .await;
+    drop_rejected_token(pool, &credentials, result).await
+}
+
+async fn list_playlists_api(api: &mut Api<'_>) -> Result<Vec<YoutubePlaylist>> {
+    let url = format!("{}/playlists", api.config.api_url);
+    let mut playlists = Vec::new();
+    let mut page_token: Option<String> = None;
+
+    for _ in 0..4 {
+        let mut failures = 0;
+        let response = loop {
+            let token_ref = page_token.as_deref();
+            let sent = api
+                .send(|client| {
+                    let mut req = client.get(&url).query(&[
+                        ("part", "snippet,status,contentDetails"),
+                        ("mine", "true"),
+                        ("maxResults", "50"),
+                    ]);
+                    if let Some(pt) = token_ref {
+                        req = req.query(&[("pageToken", pt)]);
+                    }
+                    req
+                })
+                .await;
+            match sent {
+                Ok(res) => break res,
+                Err(ApiError::Transient { retry_after, .. }) if failures < MAX_RETRIES => {
+                    failures += 1;
+                    tokio::time::sleep(backoff(api.config, failures, retry_after)).await;
+                }
+                Err(err) => return Err(err.into_error()),
+            }
+        };
+
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        ensure!(
+            status.is_success(),
+            "{}",
+            api_error_message(status.as_u16(), &body)
+        );
+        let parsed: Value =
+            serde_json::from_str(&body).context("Phản hồi danh sách phát YouTube không hợp lệ.")?;
+
+        if let Some(items) = parsed["items"].as_array() {
+            for item in items {
+                let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let title = item["snippet"]["title"]
+                    .as_str()
+                    .unwrap_or(id)
+                    .to_string();
+                let privacy = item["status"]["privacyStatus"]
+                    .as_str()
+                    .unwrap_or("private")
+                    .to_string();
+                let item_count = item["contentDetails"]["itemCount"]
+                    .as_u64()
+                    .unwrap_or(0) as u32;
+                playlists.push(YoutubePlaylist {
+                    id: id.to_string(),
+                    title,
+                    privacy,
+                    item_count,
+                });
+            }
+        }
+
+        page_token = parsed["nextPageToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if page_token.is_none() {
+            break;
+        }
+    }
+
+    Ok(playlists)
+}
+
+pub async fn list_playlists(pool: &SqlitePool) -> Result<Vec<YoutubePlaylist>> {
+    let (credentials, _) = saved_connection(pool).await?;
+    let config = ApiConfig::default();
+    let mut api = Api::new(&config, &credentials)?;
+    let result = list_playlists_api(&mut api).await;
+    drop_rejected_token(pool, &credentials, result).await
+}
+
+async fn create_playlist_api(
+    api: &mut Api<'_>,
+    title: &str,
+    description: &str,
+    privacy: Privacy,
+) -> Result<YoutubePlaylist> {
+    let trimmed_title = title.trim();
+    ensure!(!trimmed_title.is_empty(), "Hãy nhập tên danh sách phát (Playlist).");
+    ensure!(
+        trimmed_title.chars().count() <= 150,
+        "Tên danh sách phát tối đa 150 ký tự."
+    );
+    ensure!(
+        !trimmed_title.contains(['<', '>']) && !description.contains(['<', '>']),
+        "YouTube không cho phép ký tự < hoặc > trong tên/mô tả danh sách phát."
+    );
+
+    let url = format!("{}/playlists", api.config.api_url);
+    let payload = json!({
+        "snippet": {
+            "title": trimmed_title,
+            "description": description.trim(),
+            "defaultLanguage": "vi",
+        },
+        "status": {
+            "privacyStatus": privacy.as_str(),
+        },
+    });
+
+    let mut failures = 0;
+    let response = loop {
+        let sent = api
+            .send(|client| {
+                client
+                    .post(&url)
+                    .query(&[("part", "snippet,status")])
+                    .json(&payload)
+            })
+            .await;
+        match sent {
+            Ok(res) => break res,
+            Err(ApiError::Transient { retry_after, .. }) if failures < MAX_RETRIES => {
+                failures += 1;
+                tokio::time::sleep(backoff(api.config, failures, retry_after)).await;
+            }
+            Err(err) => return Err(err.into_error()),
+        }
+    };
+
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    ensure!(
+        status.is_success(),
+        "{}",
+        api_error_message(status.as_u16(), &body)
+    );
+    let parsed: Value =
+        serde_json::from_str(&body).context("Phản hồi tạo danh sách phát không hợp lệ.")?;
+    let id = parsed["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .context("YouTube không trả về ID danh sách phát vừa tạo.")?;
+    Ok(YoutubePlaylist {
+        id: id.to_string(),
+        title: parsed["snippet"]["title"]
+            .as_str()
+            .unwrap_or(trimmed_title)
+            .to_string(),
+        privacy: parsed["status"]["privacyStatus"]
+            .as_str()
+            .unwrap_or_else(|| privacy.as_str())
+            .to_string(),
+        item_count: 0,
+    })
+}
+
+pub async fn create_playlist(
+    pool: &SqlitePool,
+    title: &str,
+    description: &str,
+    privacy: Privacy,
+) -> Result<YoutubePlaylist> {
+    let (credentials, _) = saved_connection(pool).await?;
+    let config = ApiConfig::default();
+    let mut api = Api::new(&config, &credentials)?;
+    let result = create_playlist_api(&mut api, title, description, privacy).await;
+    drop_rejected_token(pool, &credentials, result).await
+}
+
+async fn add_video_to_playlist_api(
+    api: &mut Api<'_>,
+    playlist_id: &str,
+    video_id: &str,
+) -> Result<()> {
+    let pid = playlist_id.trim();
+    let vid = video_id.trim();
+    ensure!(!pid.is_empty() && !vid.is_empty(), "Thiếu mã danh sách phát hoặc mã video.");
+
+    // Idempotent check (costs 1 quota unit vs 50 for insert): avoid duplicate entries in playlist.
+    let check_url = format!("{}/playlistItems", api.config.api_url);
+    if let Ok(check_res) = api
+        .send(|client| {
+            client.get(&check_url).query(&[
+                ("part", "id"),
+                ("playlistId", pid),
+                ("videoId", vid),
+                ("maxResults", "1"),
+            ])
+        })
+        .await
+        && check_res.status().is_success()
+        && let Ok(text) = check_res.text().await
+        && let Ok(val) = serde_json::from_str::<Value>(&text)
+        && val["items"].as_array().is_some_and(|arr| !arr.is_empty())
+    {
+        return Ok(());
+    }
+
+    let payload = json!({
+        "snippet": {
+            "playlistId": pid,
+            "resourceId": {
+                "kind": "youtube#video",
+                "videoId": vid,
+            },
+        },
+    });
+
+    let mut failures = 0;
+    let response = loop {
+        let sent = api
+            .send(|client| {
+                client
+                    .post(&check_url)
+                    .query(&[("part", "snippet")])
+                    .json(&payload)
+            })
+            .await;
+        match sent {
+            Ok(res) => break res,
+            Err(ApiError::Transient { retry_after, .. }) if failures < MAX_RETRIES => {
+                failures += 1;
+                tokio::time::sleep(backoff(api.config, failures, retry_after)).await;
+            }
+            Err(err) => return Err(err.into_error()),
+        }
+    };
+
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let body = response.text().await.unwrap_or_default();
+    bail!(api_error_message(status.as_u16(), &body))
+}
+
+pub async fn add_video_to_playlist(
+    pool: &SqlitePool,
+    playlist_id: &str,
+    video_id: &str,
+) -> Result<()> {
+    let (credentials, _) = saved_connection(pool).await?;
+    let config = ApiConfig::default();
+    let mut api = Api::new(&config, &credentials)?;
+    let result = add_video_to_playlist_api(&mut api, playlist_id, video_id).await;
     drop_rejected_token(pool, &credentials, result).await
 }

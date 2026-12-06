@@ -12,13 +12,21 @@ use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-/// Panels (images) per vision request. A panel costs roughly 650 output tokens, but reasoning
-/// models also count their thinking against the limit, which varies widely between runs.
-pub const VISION_PANELS_PER_REQUEST: usize = 6;
+/// Panels (images) per vision request when calling HTTP proxies. Kept at <= 4 because many
+/// OpenAI-compatible / Codex vision proxies silently drop the oldest image (`[image omitted]`)
+/// once a message exceeds 5 images.
+pub const VISION_PANELS_PER_REQUEST: usize = 4;
+/// Panels (images) per vision request in local Agent Handoff mode: 8 panels keeps razor-sharp
+/// visual attention on every speech bubble and facial expression while parallel subagents handle throughput.
+pub const HANDOFF_VISION_PANELS_PER_REQUEST: usize = 8;
 /// Panels per narration request: a whole page in practice.
 pub const SCRIPT_PANELS_PER_REQUEST: usize = 12;
+/// Panels per narration request in local Agent Handoff mode (rich literary pacing per part).
+pub const HANDOFF_SCRIPT_PANELS_PER_REQUEST: usize = 24;
 /// Dialogue lines per translation request.
 pub const TRANSLATE_LINES_PER_REQUEST: usize = 30;
+/// Dialogue lines per translation request in local Agent Handoff mode.
+pub const HANDOFF_TRANSLATE_LINES_PER_REQUEST: usize = 50;
 pub const MAX_OUTPUT_TOKENS: u32 = 16_384;
 
 /// A bounded request covering one page shard or a few adjacent pages.

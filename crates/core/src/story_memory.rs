@@ -1564,6 +1564,7 @@ pub async fn generate_memory(
         json_schema: Some(memory_schema()),
         temperature: Some(0.1),
         max_tokens: Some(8192),
+        handoff_key: Some(format!("story_memory_{}", &input_hash[..10])),
     };
     engine
         .check_api_budget(chapter_id, &settings.budgets)

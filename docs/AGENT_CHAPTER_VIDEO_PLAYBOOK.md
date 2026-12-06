@@ -22,8 +22,9 @@ tự động trong app**: cùng config của truyện, cùng prompt, cùng cách
    `--target-minutes`, `--lang` hay engine TTS, trừ khi người dùng yêu cầu rõ.
 2. **KHÔNG ĐƯỢC** ghi tay vào SQLite, sửa file trong `requests/`, xoá request, hay sửa
    `resources/prompts/*`. Mọi kết quả AI chỉ đi vào qua file `answers/<key>.json`.
-3. **KHÔNG ĐƯỢC** gọi provider AI qua mạng (Antigravity, OpenAI, Gemini, OpenRouter…).
-   Không bỏ biến `CVS_AGENT_HANDOFF_DIR` để "chạy cho nhanh".
+3. **KHÔNG ĐƯỢC** gọi provider AI ngoài qua HTTP (OpenAI, Gemini API, OpenRouter…).
+   Không bỏ biến `CVS_AGENT_HANDOFF_DIR`. **ĐƯỢC PHÉP VÀ BẮT BUỘC dùng Subagent song song (`self`)**
+   ngay trong phiên chat để chia tải xử lý đồng thời mọi request trong `pending` (xem mục 6b).
 4. **KHÔNG ĐƯỢC** sửa code sản phẩm trong Goal B hoặc Goal C. Thiếu lệnh nào thì dừng lại
    và báo người dùng chạy Goal A2.
 5. **PHẢI** đóng app GUI trước khi chạy. Nếu app đang mở, hàng đợi tự động của nó có thể
@@ -109,13 +110,12 @@ yêu cầu.
    - Mỗi lần chạy lại tự **làm tiếp** lần chạy dở trước đó (`result.resumed: true`) và
      giữ phần đã xong. **KHÔNG ĐƯỢC** thêm `--fresh` khi chạy lại: `--fresh` xoá sạch dữ
      liệu chương, kể cả phần vừa làm. Chỉ dùng khi người dùng yêu cầu, và chỉ ở lần đầu.
-   - Thứ tự request tự nhiên sẽ là: hiểu ảnh và dịch (nhiều lô), rồi kịch bản (nhiều lô),
-     cuối cùng là kế hoạch Video Short nếu config bật shorts. Không cần tự chia bước.
-   - Nếu request của shorts xuất hiện **sau** khi video chính đã render, lệnh vẫn thoát
-     mã 3 (kèm `result`). Trả lời rồi chạy lại: video chính sẽ được render lại một lần,
-     việc này bình thường.
-   - `cli handoff-status --dir <handoff>` phải ra `pending_count: 0` trước mỗi lần chạy
-     lại.
+   - Thứ tự các vòng (tổng cộng chỉ **3 vòng AI** nhờ khóa ổn định `handoff_key` + cỡ lô chuẩn chất lượng cao):
+     - **Vòng 1 (`vision_*` — tối đa 8 khung/request)**: cỡ lô 8 khung giúp mỗi Subagent soi sắc nét từng bong bóng chữ nhỏ, vi biểu cảm, thần thái và phục trang nhân vật (tránh loãng sự chú ý khi nhồi quá nhiều ảnh) mà vẫn chạy **song song toàn chương trong 1 lượt (~60–90s)**.
+     - **Vòng 2 (`translate_*` — tối đa 50 câu / 5 trang mỗi request)**: trước khi gọi Subagent song song, Coordinator lập **Bảng Khóa Nhân Vật & Xưng Hô Toàn Chương** từ kết quả Vision Vòng 1 (khóa cứng 100% tên Hán-Việt, `id: ai-...`, cặp đại từ xưng hô và chiêu thức mới) gửi kèm mọi Subagent; đồng thời Rust đã tự nhúng ngữ cảnh câu cuối trang trước từ Vision nên các lô dịch song song khớp xưng hô tuyệt đối ngay từ lần đầu.
+     - **Vòng 3 (`story_memory_*` + `script_*` — tối đa 24 khung / 6 trang mỗi request)**: Coordinator lập **Bản Thiết Kế Cao Trào & Điểm Nối Mạch** rồi giao Subagent viết song song; ngay khi các Subagent trả kết quả, **Coordinator BẮT BUỘC đọc thông toàn bộ `answers/script_*.json` từ đầu tới cuối chương để chuốt lại câu nối giữa các phần, nhịp đọc TTS và chất văn điện ảnh** trước khi gọi lại `cli produce`!
+     - **Vòng 4 (TTS + `shorts_plan_*` nếu bật + Render 4K)**: tạo giọng đọc, nếu bật AI Shorts thì xuất `shorts_plan_*` ngay **trước khi** render 4K (trả lời xong mới render 4K đúng 1 lần duy nhất tới mã thoát `0`).
+   - `cli handoff-status --dir <handoff>` phải ra `pending_count: 0` trước mỗi lần chạy lại.
 4. **Metadata YouTube**: `cli metadata --chapter-id C`, trả lời request mới, chạy lại tới
    khi lệnh in ra JSON.
 5. **Kiểm tra** theo mục 9, rồi báo cáo bằng mẫu ở mục 9. Chỉ chạy lại có upload (bỏ
@@ -149,33 +149,28 @@ và outro, giữ intro của chương đầu và outro của chương cuối. Th
 
 ---
 
-## 6. Cách trả lời MỘT request (làm đủ, không bỏ bước)
+## 6. Cách trả lời NHANH một vòng `pending` bằng Subagent song song (`Fan-Out`)
 
-Mỗi request nằm ở `<handoff>/requests/<key>/` và gồm `prompt.md`, `request.json`,
-`img_01.jpg`…
+Mỗi request nằm ở `<handoff>/requests/<key>/` gồm:
+- `prompt.md` **siêu gọn (~2–5 KB)** đã tích hợp sẵn đường dẫn file answer, `# system`, `# json_schema`, và dữ liệu riêng của lô đó (ngữ cảnh chung của cả chương đã được tách tự động ra `<handoff>/shared_context/ctx_<hash>.json`).
+- `img_01.jpg` … `img_16.jpg` (chỉ có ở bước `vision_*`).
 
-1. Mở `prompt.md`. Dòng đầu là **đường dẫn tuyệt đối** phải ghi câu trả lời vào. Chép
-   đúng đường dẫn đó.
-2. Đọc **toàn bộ** phần `# system`. Đó là prompt chuẩn của app (vision_scene, translate,
-   script, metadata hoặc shorts_plan), và nó là luật cho câu trả lời.
-3. Đọc `json_schema` trong `request.json`. Ghi ra các trường bắt buộc và kiểu dữ liệu
-   của chúng.
-4. Đọc phần `# user` theo đúng thứ tự. Mỗi dòng `[ảnh] <path>` thì **mở và xem ảnh
-   đó**. Không được bỏ ảnh nào, kể cả khi có hàng chục ảnh.
-5. Lập danh sách mọi ID có trong request (`panel_id`, `region_id`, ID trong
-   `Panel IDs`…). Câu trả lời **PHẢI** có đúng một phần tử cho mỗi ID, chép nguyên văn
-   ID, không thêm ID lạ.
-6. Viết câu trả lời theo mục 7.
-7. Ghi file: **chỉ một object JSON**, UTF-8, không có ```` ``` ````, không lời dẫn.
-   Ghi xong thì đọc lại file và kiểm tra:
-   - JSON hợp lệ (parse thử bằng `python -c "import json,sys;json.load(open(sys.argv[1],encoding='utf-8'))" <file>`).
-   - Đủ trường bắt buộc của schema.
-   - Số phần tử khớp với danh sách ID ở bước 5.
-8. Ghi vào nhật ký: `<key>` đã xong, loại task, số ID.
+### 6a. Quy trình 3 Tầng của Coordinator (Nhanh Gấp Bội + Chất Lượng Cao Hơn Cả Làm Đơn Lẻ)
+1. **Tầng 1 — Lập Bảng Khóa Chuẩn Toàn Chương (`Master Sheet`) trước mỗi vòng Fan-Out**:
+   - Đọc 1 lần file `<handoff>/shared_context/ctx_*.json` để trích bảng nhân vật chủ chốt (`canonical_name` ↔ `id: ai-...`, đặc điểm nhận dạng ngoại hình, phe phái, tính cách).
+   - Trước Vòng 2 (`translate_*`): quét nhanh kết quả Vision Vòng 1 để **khóa cứng 100% bảng đại từ xưng hô giữa từng cặp nhân vật trong chương** (ví dụ *sư phụ ↔ đồ đệ*, *bổn tọa ↔ ngươi*, *viện trưởng ↔ lão hữu*) và **khóa cứng bản dịch Hán-Việt duy nhất** cho mọi chiêu thức/pháp bảo/địa danh mới xuất hiện → truyền nguyên văn bảng khóa này vào prompt của mọi Subagent Dịch.
+   - Trước Vòng 3 (`script_*`): thiết kế sẵn **Hook mở đầu kịch tính**, nhịp cảm xúc từng chặng, và **câu khóa cuối Phần `K` ↔ câu mở đầu Phần `K+1`** truyền vào từng Subagent Kịch bản.
+2. **Tầng 2 — Gọi `invoke_subagent` (`TypeName: "self"`) SONG SONG trong CÙNG MỘT LƯỢT**:
+   - Chia đều các request `pending` (mỗi subagent 1–2 request để giữ độ tập trung tối đa trên từng khung tranh và từng câu thoại).
+3. **Tầng 3 — Khâu Biên Tập Thống Nhất Cuối Vòng của Coordinator (`Unified Quality Gate` — BẮT BUỘC)**:
+   - Sau Vòng 2 (`translate_*`): kiểm tra chéo toàn bộ `answers/translate_*.json` đảm bảo không lệch xưng hô hay thuật ngữ ở ranh giới giữa các lô.
+   - Sau Vòng 3 (`script_*`): **Coordinator BẮT BUỘC đọc liền mạch toàn bộ `segments` của tất cả các file `answers/script_*.json` theo đúng thứ tự từ Phần 1 đến Phần cuối như một bài thuyết minh hoàn chỉnh**, trực tiếp biên tập mượt mọi điểm chuyển đoạn (không lặp ý, không đứt mạch, cấm tuyệt đối từ ngữ tả tranh máy móc kiểu *"khung hình này"*, câu văn giàu hình ảnh điện ảnh, ngắt nhịp thở tự nhiên cho TTS, tổng số từ đạt chuẩn `93–107%` ngân sách).
+   - Xác nhận `cli handoff-status` = `0` rồi mới gọi lại `cli produce`.
 
-Làm xong và ghi file cho từng request **trước** khi mở request tiếp theo, để không mất
-việc khi hết bộ nhớ hội thoại. Không trả lời trước cho request chưa xuất hiện. Không chép
-câu trả lời từ chương khác.
+### 6b. Quy trình bên trong mỗi Subagent (tối giản số lượt tool call)
+1. Gọi `read_file` **SONG SONG trong 1 lượt duy nhất** để mở `prompt.md` + **toàn bộ** `img_01.jpg .. img_XX.jpg` của request được giao (không cần chạy Python bóc `prompt.md` vì `prompt.md` đã gọn sẵn và có đủ `# json_schema`).
+2. Đối chiếu mọi `panel_id` / `region_id` và viết trực tiếp JSON UTF-8 chuẩn vào đúng đường dẫn `answers/<key>.json` bằng `write_file`.
+3. Kiểm tra nhanh bằng 1 lệnh Python một dòng (JSON hợp lệ, khớp 100% số lượng & thứ tự ID, tiếng Việt có dấu, không rò `ai-...`), báo cáo ngắn gọn về cho Coordinator.
 
 ---
 
@@ -272,85 +267,135 @@ Lưu ý: app đã cài từ bản build **cũ hơn** chưa có cơ chế bảo v
 lúc `produce` đang chạy hoặc vừa bị tắt ngang, nó có thể tự chạy lại chương đó bằng
 provider. Build lại app, hoặc luôn đóng app khi dùng CLI.
 
-### Goal B: làm video một chương
+### Goal B: làm video một chương tốc độ cao với Subagent song song (cập nhật 2026-12-06)
+Prompt tự đủ thông tin: Coordinator điều phối các subagent `self` chạy song song từng vòng `pending`.
 ```
-Bạn làm video MỘT chương truyện trong repo này, không qua AI proxy. Trước khi chạy bất kỳ
-lệnh nào, đọc HẾT docs/AGENT_CHAPTER_VIDEO_PLAYBOOK.md, rồi làm đúng mục 2, 3, 4, 6, 7, 9.
-Mọi chữ PHẢI / KHÔNG ĐƯỢC trong đó là luật cứng.
+Làm video MỘT chương truyện trong repo này bằng Agent Handoff tốc độ cao (Parallel Subagents).
+KHÔNG đọc hay sửa code sản phẩm: mọi thứ cần biết đã nằm trong prompt này.
+Chỉ mở docs/AGENT_CHAPTER_VIDEO_PLAYBOOK.md mục 8 khi gặp lỗi lạ.
 
-Repo: C:\workspace\personal\translate_end_to_end  (bản tiếng Việt, thư viện Documents\ComicVideoStudio)
-Bước 0: cd vào đúng repo trên rồi mới làm; mọi lệnh chạy từ thư mục đó. Chạy
-`pipeline-cli doctor`: Workspace root PHẢI là ...\ComicVideoStudio. Sai repo hoặc sai thư viện thì
-dừng lại và báo tôi, không tự đổi sang repo khác.
-
-Truyện: <tên hoặc slug>
+Truyện: <tên truyện>
 Chương: <số>
 Nguồn ảnh: <thư mục / zip / URL, hoặc "đã có trong thư viện">
 
-Luật bắt buộc:
-1. Tôi đã đóng app GUI. Nếu gặp "database is locked" thì dừng lại và báo tôi.
-2. Làm chương bằng `pipeline-cli produce --chapter-id <id> --no-upload`. Không dùng lệnh
-   lẻ, không truyền tham số ghi đè config (thời lượng, OCR, TTS, render theo app).
-3. Không gọi provider AI nào qua mạng. Mọi bước AI làm qua Agent Handoff:
-   - Đặt CVS_AGENT_HANDOFF_DIR là đường dẫn tuyệt đối <WS>/agent_handoff/<chapter_id>.
-   - Lệnh thoát mã 3 thì trả lời TỪNG request trong `pending` theo mục 6: xem mọi ảnh,
-     làm đúng system prompt và json_schema, đủ mọi ID. Ghi xong request nào thì ghi file
-     answer của request đó ngay, rồi chạy lại đúng lệnh produce.
-   - Lặp lại cho tới khi mã thoát là 0.
-4. KHÔNG thêm --fresh, kể cả khi chạy lại. Không sửa code, không ghi tay vào DB, không
-   sửa hay xoá file trong requests/, không upload.
-5. Xong video thì làm metadata: `pipeline-cli metadata --chapter-id <id>`, cùng vòng lặp
-   mã 3 như trên.
-6. Chương có page_count 0 mà chưa có nguồn ảnh, thiếu lệnh trong bảng ở mục 2, hoặc gặp
-   lỗi lạ hay lỗi lặp lại 2 lần: nói MỘT LẦN cần gì rồi dừng hẳn.
-7. Ghi nhật ký vào <WS>/agent_handoff/AGENT_LOG.md trong suốt quá trình.
+## Luật cứng
+1. KHÔNG gọi provider AI ngoài qua HTTP. Mọi bước AI đi qua thư mục handoff (`CVS_AGENT_HANDOFF_DIR`).
+   BẮT BUỘC dùng Subagent song song (`invoke_subagent` với `TypeName: "self"`) khi một vòng có >= 2 request
+   trong `pending`: gọi tất cả subagent trong CÙNG MỘT LƯỢT để xử lý đồng thời tối đa tốc độ!
+2. Tôi đã đóng app GUI. Gặp "database is locked" hoặc "Chương đang chờ trong hàng đợi tự động" thì dừng lại và báo tôi.
+3. KHÔNG --fresh, KHÔNG upload (luôn dùng --no-upload), KHÔNG ghi tay vào DB, KHÔNG sửa hay xoá file trong requests/,
+   KHÔNG xoá thư mục nào. Không truyền tham số ghi đè cấu hình (thời lượng, TTS, render đều lấy từ app).
+4. Lỗi lạ, hoặc cùng một lỗi lặp lại 2 lần: báo nguyên văn MỘT lần rồi dừng.
 
-Xong thì kiểm tra theo checklist mục 9 và báo cáo theo mẫu ở mục 9.
+## Chuẩn bị (làm gọn trong 1–2 lệnh, KHÔNG tự chạy cargo build nếu target\release\pipeline-cli.exe đã có sẵn)
+- Kiểm tra `C:\workspace\personal\translate_end_to_end\target\release\pipeline-cli.exe` (chỉ build `cargo build -p pipeline-cli --release` khi chưa có file `.exe` hoặc tôi yêu cầu).
+- CLI doctor: Workspace root PHẢI là C:\Users\detdev\Documents\ComicVideoStudio (không có -EN).
+- CLI list-series & list-chapters --series-slug <slug> để lấy `chapter_id`. `page_count` phải > 0 (nếu = 0 thì import từ nguồn ảnh).
+- Đặt biến môi trường BẰNG PowerShell:
+  $env:CVS_AGENT_HANDOFF_DIR = "C:\Users\detdev\Documents\ComicVideoStudio\agent_handoff\<chapter_id>"
+
+## Vòng lặp tốc độ cao & kiểm định chất lượng 3 tầng (chỉ ~3 vòng AI + 1 vòng TTS/Render)
+Chạy: `$env:CVS_AGENT_HANDOFF_DIR = "..."; .\target\release\pipeline-cli.exe produce --chapter-id <id> --no-upload`
+- Thoát mã 3 ("handoff_pending"):
+  1. **Tầng 1 (Khóa Master Sheet toàn chương)**: đọc 1 lần `shared_context/ctx_*.json` (và kết quả Vision sau Vòng 1) để khóa cứng bảng nhân vật (`canonical_name` <-> `id: ai-...`, ngoại hình), ma trận đại từ xưng hô từng cặp đối thoại, và bảng thuật ngữ Hán-Việt thống nhất cho toàn chương.
+  2. **Tầng 2 (Fan-out Subagents song song)**: gọi NGAY các `self` subagent SONG SONG trong cùng 1 lượt (mỗi subagent 1–2 requests; đính kèm bảng Master Sheet vào brief). Mỗi subagent mở trực tiếp `prompt.md` + toàn bộ `img_*.jpg` bằng `read_file` song song trong 1 lượt, soi kỹ từng chi tiết biểu cảm/thoại, ghi JSON vào `answers/<key>.json` và kiểm tra schema/ID.
+  3. **Tầng 3 (Biên tập thống nhất bắt buộc của Coordinator)**: ở vòng `translate_*`, kiểm tra đồng nhất xưng hô/thuật ngữ giữa các lô; ở vòng `script_*`, **Coordinator BẮT BUỘC đọc liền mạch toàn bộ các file `answers/script_*.json` từ đầu đến cuối chương**, chuốt mượt câu chuyển tiếp giữa các phần, xóa sạch mọi từ tả tranh máy móc ("khung hình này", "ở khung tiếp theo"), gọt câu giàu nhịp điệu điện ảnh cho TTS đọc cuốn hút trước khi qua bước TTS.
+  4. Kiểm tra `handoff-status` ra `pending_count: 0` rồi chạy lại `CLI produce`.
+- Thoát mã 0 ("succeeded"): xong video! Chạy tiếp `CLI metadata --chapter-id <id>` (trả lời 1 request ngay tại chỗ rồi chạy lại lấy JSON).
+
+## Kiểm tra mỗi câu trả lời (bằng script python, chạy với -I)
+- Mọi loại: JSON hợp lệ, đúng khóa trong json_schema, không thừa khóa, không có mã "ai-..." hay UUID
+  trong chữ hiển thị.
+- vision: panels đúng thứ tự, đủ đúng các panel_id trong prompt; sfx và narration thì speaker = null.
+- translate: đủ mọi region_id trong items, không thiếu, không thừa, không trùng; câu có translation_edited
+  thì giữ nguyên current_translation.
+- script: panel_ids phủ đủ và đúng thứ tự danh sách trong prompt; emotion thuộc {trung tính, hồi hộp, giận,
+  buồn, vui, dịu dàng, kinh ngạc}; số từ trong khoảng 90–110% "Độ dài mục tiêu"; không kể sự việc ngoài
+  scenes và thoại.
+- bộ nhớ truyện: đúng maxLength và maxItems của schema; tên chuẩn giữ nguyên; viết trung tính, không tiếng lóng.
+- metadata: title ≤ 100 ký tự, description ≤ 1500 ký tự, 8–15 thẻ, mỗi thẻ < 30 ký tự, không có < >, # hay dấu phẩy.
+- Trước mỗi lần chạy lại: CLI handoff-status --dir "$env:CVS_AGENT_HANDOFF_DIR" phải ra pending_count: 0.
+
+## Kiểm tra cuối và báo cáo
+- ffprobe file video: thời lượng và độ phân giải. So với target_minutes của chương (đọc read-only từ
+  C:\Users\detdev\Documents\ComicVideoStudio\library.db, bảng chapters).
+- CLI jobs --chapter <id>: các job "failed" có lỗi "Agent handoff pending" là bình thường, miễn bước đó
+  có lần chạy succeeded sau đó. Lỗi khác thì báo.
+- Báo cáo:
+  Chương / chapter_id
+  Video: <đường dẫn> (mm:ss, độ phân giải, mục tiêu theo cấu hình)
+  Request đã trả lời: vision …, translate …, script …, bộ nhớ truyện …, metadata …
+  Cần người xem lại: nhân vật nhận diện chỉ dựa vào ngoại hình, thuật ngữ mới tự đặt
+  Chưa làm: upload (chờ tôi đồng ý)
 ```
 
-### Goal C: gộp nhiều chương thành một video
+### Goal C: gộp nhiều chương thành một video (bản chuẩn tốc độ cao với Subagent song song, cập nhật 2026-12-06)
+Dùng chung quy trình Subagent song song của Goal B ở trên cho từng chương.
+
+Ví dụ điền nhanh:
+- Gộp 2 chương thành 1 video: `Gộp từ chương 945 đến chương 946`, `Chia nhỏ: để trống`.
+- Làm cả khoảng, mỗi video 2 chương: `Gộp từ chương 945 đến chương 950`, `Chia nhỏ: mỗi video 2 chương`.
 ```
-Bạn làm video GỘP nhiều chương truyện trong repo này, không qua AI proxy. Trước khi chạy
-bất kỳ lệnh nào, đọc HẾT docs/AGENT_CHAPTER_VIDEO_PLAYBOOK.md, rồi làm đúng mục 2, 3, 5
-(dùng mục 4, 6, 7 cho từng chương) và 9. Mọi chữ PHẢI / KHÔNG ĐƯỢC là luật cứng.
+Làm video GỘP nhiều chương truyện trong repo này bằng Agent Handoff tốc độ cao (Parallel Subagents).
+KHÔNG đọc hay sửa code sản phẩm. Đọc khối "Goal B" trong docs/AGENT_CHAPTER_VIDEO_PLAYBOOK.md mục 10 để áp dụng
+quy trình fan-out Subagent song song cho từng chương.
 
-Repo: C:\workspace\personal\translate_end_to_end  (bản tiếng Việt, thư viện Documents\ComicVideoStudio)
-Bước 0: cd vào đúng repo trên rồi mới làm; mọi lệnh chạy từ thư mục đó. Chạy
-`pipeline-cli doctor`: Workspace root PHẢI là ...\ComicVideoStudio. Sai repo hoặc sai thư viện thì
-dừng lại và báo tôi, không tự đổi sang repo khác.
-
-Truyện: <tên hoặc slug>
+Truyện: <tên truyện>
 Gộp từ chương <A> đến chương <B>
 Chia nhỏ: <để trống = gộp cả khoảng thành 1 video; hoặc "mỗi video N chương">
-Nguồn ảnh các chương chưa có: <thư mục cha / URL, hoặc "đều đã có trong thư viện">
+Nguồn ảnh các chương chưa có: <thư mục cha / URL từng chương, hoặc "đều đã có trong thư viện">
 
-Luật bắt buộc:
-1. Tôi đã đóng app GUI. Nếu gặp "database is locked" thì dừng lại và báo tôi.
-2. Dùng `pipeline-cli list-chapters` để lấy các chương trong khoảng. Chương nào chưa có
-   video render/final_1080p.mp4 thì làm lần lượt theo thứ tự tăng dần, mỗi chương:
-   - Đặt CVS_AGENT_HANDOFF_DIR là đường dẫn tuyệt đối riêng
-     <WS>/agent_handoff/<chapter_id>.
-   - Chạy `pipeline-cli produce --chapter-id <id> --no-upload`. Mã thoát 3 thì trả lời
-     TỪNG request trong `pending` theo mục 6 (xem mọi ảnh, đúng system prompt và
-     json_schema, đủ mọi ID), ghi answer ngay sau mỗi request, rồi chạy lại đúng lệnh đó
-     cho tới khi mã thoát là 0.
-   Chương đã có video thì bỏ qua và ghi vào nhật ký.
-3. Chỉ khi mọi chương đã có video mới chạy
-   `pipeline-cli compile --series-slug <slug> --from <A> --to <B>`. Chỉ thêm --step N
-   nếu ở trên tôi ghi "mỗi video N chương".
-4. Metadata của từng tập gộp: đặt CVS_AGENT_HANDOFF_DIR=<WS>/agent_handoff/compilation-<id>,
-   rồi chạy `pipeline-cli compilation-metadata --compilation-id <id>`, cùng vòng lặp mã 3.
-5. Không gọi provider AI nào qua mạng. KHÔNG thêm --fresh. Không sửa code, không ghi tay
-   vào DB, không sửa hay xoá file trong requests/, không upload.
-6. Chương có page_count 0 mà chưa có nguồn ảnh, thiếu lệnh trong bảng ở mục 2, hoặc gặp
-   lỗi lạ hay lỗi lặp lại 2 lần: nói MỘT LẦN cần gì rồi dừng hẳn. Ghi nhật ký vào
-   <WS>/agent_handoff/AGENT_LOG.md.
+## Luật cứng (thêm vào luật của Goal B)
+1. BẮT BUỘC dùng Subagent `self` chạy song song bên trong từng vòng `pending` của mỗi chương để tăng tốc tối đa.
+   KHÔNG gọi provider AI ngoài qua HTTP.
+2. KHÔNG --fresh, KHÔNG upload, KHÔNG xoá gì. Chỉ thêm --step khi tôi ghi "mỗi video N chương".
+3. Xử lý xong chương N (tới mã thoát 0, nhưng bên trong mỗi vòng của chương N thì fan-out subagents song song!)
+   rồi mới sang chương N+1 để bộ nhớ truyện chương N truyền sang chương N+1 chuẩn xác.
 
-Xong thì báo cáo theo mẫu ở mục 9 cho từng video gộp, kèm danh sách chương và thời lượng
-từng chương.
+## Bước 1: lập danh sách chương
+- CLI list-chapters --series-slug <slug> > file, dùng python lọc các chương có number trong [A, B].
+- Chương nào thiếu trong danh sách, hoặc có page_count = 0: import từ nguồn ảnh tôi đưa
+  (import-chapter / import-url); chưa có nguồn thì hỏi tôi MỘT lần rồi dừng.
+- Chương đã có video thì BỎ QUA và ghi vào nhật ký. "Có video" nghĩa là file sau tồn tại và lớn hơn 0 byte:
+  C:\Users\detdev\Documents\ComicVideoStudio\series\<slug>\chapters\<số chương>\render\final_1080p.mp4
+
+## Bước 2: làm từng chương còn thiếu video (theo thứ tự tăng dần)
+- Mỗi chương một thư mục handoff riêng, đặt bằng PowerShell:
+  $env:CVS_AGENT_HANDOFF_DIR = "C:\Users\detdev\Documents\ComicVideoStudio\agent_handoff\<chapter_id>"
+- Chạy vòng lặp CLI produce --chapter-id <id> --no-upload đúng như Goal B, cho tới khi mã thoát là 0.
+- KHÔNG cần chạy metadata riêng cho từng chương (tập gộp có metadata riêng ở bước 4), trừ khi tôi yêu cầu.
+- Sang chương mới thì đổi CVS_AGENT_HANDOFF_DIR, tuyệt đối không dùng chung thư mục giữa các chương.
+
+## Bước 3: gộp
+- Khi MỌI chương trong khoảng đã có video:
+  CLI compile --series-slug <slug> --from <A> --to <B>        (thêm --step N nếu tôi yêu cầu chia nhỏ)
+- Lệnh không gọi AI và không upload. Nó in JSON danh sách tập gộp, mỗi tập có id (compilation_id)
+  và video_path. Lưu kết quả này ra file và ghi vào nhật ký.
+- Nếu lệnh báo "Các chương chưa có video 1080p: …" thì quay lại bước 2 cho đúng các chương đó.
+
+## Bước 4: metadata cho từng tập gộp
+- $env:CVS_AGENT_HANDOFF_DIR = "C:\Users\detdev\Documents\ComicVideoStudio\agent_handoff\compilation-<compilation_id>"
+- Vòng lặp CLI compilation-metadata --compilation-id <compilation_id>: mã 3 thì trả lời request rồi chạy lại,
+  cho tới khi lệnh in ra JSON. Kiểm tra: title ≤ 100 ký tự, có tên truyện và khoảng chương; description
+  ≤ 1500 ký tự; 8–15 thẻ, mỗi thẻ < 30 ký tự; không có < >, # hay dấu phẩy trong thẻ.
+
+## Kiểm tra cuối và báo cáo
+- ffprobe từng video gộp: thời lượng và độ phân giải. Thời lượng xấp xỉ tổng các chương thành phần,
+  trừ đi phần mở đầu và kết thúc đã bị cắt ở các chương giữa (giữ mở đầu của chương đầu và kết thúc
+  của chương cuối).
+- handoff-status của mọi thư mục handoff đã dùng phải ra pending_count: 0.
+- Báo cáo cho từng tập gộp:
+  Tập gộp: chương A–B   compilation_id: …
+  Video: <đường dẫn> (mm:ss, độ phân giải)
+  Chương thành phần: <số chương> — mới làm / đã có sẵn — thời lượng từng chương
+  Request đã trả lời: (theo từng chương) vision …, translate …, script …, bộ nhớ truyện …; metadata tập gộp …
+  Cần người xem lại: nhân vật nhận diện chỉ dựa vào ngoại hình, thuật ngữ mới tự đặt
+  Chưa làm: upload (chờ tôi đồng ý)
 ```
 
 ### Goal B (English): one chapter
+Bản cũ, chưa có các rút kinh nghiệm ở Goal B tiếng Việt phía trên (request bị tạo lại, script kiểm tra,
+cấm Codex/subagent). Nên dùng bản tiếng Việt.
 ```
 Make the video for ONE comic chapter in this repo (Vietnamese edition) without going
 through the AI proxy.
@@ -392,6 +437,7 @@ When done, run the section 9 checklist and report with the section 9 template.
 ```
 
 ### Goal C (English): several chapters joined into one video
+Bản cũ; nên dùng Goal C tiếng Việt bản chuẩn ở trên.
 ```
 Make a JOINED video of several comic chapters in this repo (Vietnamese edition) without
 going through the AI proxy. Before running any command, read ALL of docs/AGENT_CHAPTER_VIDEO_PLAYBOOK.md, then

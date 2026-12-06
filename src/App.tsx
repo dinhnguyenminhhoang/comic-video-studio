@@ -4,6 +4,7 @@ import {
   Activity,
   ArrowLeft,
   ArrowRight,
+  ArrowUpDown,
   Eraser,
   Film,
   FolderInput,
@@ -80,7 +81,16 @@ const selectClass = "max-w-64 rounded-md border border-zinc-700 bg-zinc-900 px-2
 
 /** Which series and chapter the current screen is working on. */
 function ContextBar({ showChapter }: { showChapter: boolean }) {
-  const { seriesList, selectedSeriesId, setSelectedSeriesId, chapters, selectedChapterId, setSelectedChapterId } = useAppStore();
+  const {
+    seriesList,
+    selectedSeriesId,
+    setSelectedSeriesId,
+    chapters,
+    selectedChapterId,
+    setSelectedChapterId,
+    chapterSortOrder,
+    toggleChapterSortOrder,
+  } = useAppStore();
   return <div className="flex flex-wrap items-center gap-3">
     <label className="flex items-center gap-2 text-xs text-zinc-400">Bộ truyện
       <select className={selectClass} value={selectedSeriesId ?? ""} onChange={(e) => setSelectedSeriesId(e.target.value || null)}>
@@ -88,12 +98,25 @@ function ContextBar({ showChapter }: { showChapter: boolean }) {
         {seriesList.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
       </select>
     </label>
-    {showChapter && <label className="flex items-center gap-2 text-xs text-zinc-400">Chương
-      <select className={selectClass} value={selectedChapterId ?? ""} onChange={(e) => setSelectedChapterId(e.target.value || null)}>
-        {chapters.length === 0 && <option value="">Chưa có chương</option>}
-        {chapters.map((c) => <option key={c.id} value={c.id}>Chương {c.number}{c.title ? ` — ${c.title}` : ""}</option>)}
-      </select>
-    </label>}
+    {showChapter && <div className="flex items-center gap-1.5">
+      <label className="flex items-center gap-2 text-xs text-zinc-400">Chương
+        <select className={selectClass} value={selectedChapterId ?? ""} onChange={(e) => setSelectedChapterId(e.target.value || null)}>
+          {chapters.length === 0 && <option value="">Chưa có chương</option>}
+          {chapters.map((c) => <option key={c.id} value={c.id}>{c.youtube_uploaded ? "✓ [YT] " : ""}Chương {c.number}{c.title ? ` — ${c.title}` : ""}</option>)}
+        </select>
+      </label>
+      {chapters.length > 1 && (
+        <button
+          type="button"
+          onClick={toggleChapterSortOrder}
+          title={chapterSortOrder === "desc" ? "Đang xếp mới nhất ở đầu — bấm để xếp từ Chương 1" : "Đang xếp Chương 1 ở đầu — bấm để xếp mới nhất ở đầu"}
+          className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 hover:text-white"
+        >
+          <ArrowUpDown className="h-3.5 w-3.5" />
+          <span>{chapterSortOrder === "desc" ? "Mới nhất" : "1 → N"}</span>
+        </button>
+      )}
+    </div>}
   </div>;
 }
 

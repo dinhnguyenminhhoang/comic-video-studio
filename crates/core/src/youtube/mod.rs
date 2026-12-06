@@ -4,7 +4,7 @@
 pub mod auth;
 pub mod upload;
 
-use crate::db::{SqlitePool, get_chapter_by_id, get_series_by_id};
+use crate::db::{SqlitePool, get_chapter_by_id, get_series_by_id, get_setting, set_setting};
 use crate::models::{ChapterMetadataSuggestion, ShortClipSpec};
 use crate::secrets::redact_secrets;
 use crate::shorts::{chapter_shorts_dir, load_chapter_shorts_plan};
@@ -43,6 +43,14 @@ impl Privacy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YoutubePlaylist {
+    pub id: String,
+    pub title: String,
+    pub privacy: String,
+    pub item_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PublishDocument {
     pub title: String,
@@ -58,6 +66,8 @@ pub struct PublishDocument {
     pub contains_synthetic_media: bool,
     pub notify_subscribers: bool,
     pub upload_thumbnail: bool,
+    /// Optional YouTube playlist ID to add the video into right after upload.
+    pub playlist_id: Option<String>,
 }
 
 impl Default for PublishDocument {
@@ -74,6 +84,7 @@ impl Default for PublishDocument {
             contains_synthetic_media: true,
             notify_subscribers: true,
             upload_thumbnail: true,
+            playlist_id: None,
         }
     }
 }
@@ -154,6 +165,37 @@ fn truncate_bytes(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
+/// Appends YouTube Chapter time markers (`00:00 Chương ...`) while guaranteeing the 5000-byte limit.
+pub fn inject_compilation_timestamps(description: &str, markers: &str) -> String {
+    let clean_markers = strip_angle_brackets(markers.trim());
+    if clean_markers.lines().count() < 2 {
+        return description.to_string();
+    }
+    let already_has_markers = description.lines().any(|line| {
+        let t = line.trim();
+        t.starts_with("00:00 ") || t.starts_with("0:00 ") || t.starts_with("00:00:00 ")
+    });
+    if already_has_markers {
+        return description.to_string();
+    }
+    let block = format!("Mốc thời gian:\n{clean_markers}");
+    if block.len() >= MAX_DESCRIPTION_BYTES {
+        return truncate_bytes(&block, MAX_DESCRIPTION_BYTES).to_string();
+    }
+    let trimmed_desc = description.trim();
+    if trimmed_desc.is_empty() {
+        return block;
+    }
+    let sep = "\n\n";
+    let max_body = MAX_DESCRIPTION_BYTES.saturating_sub(sep.len() + block.len());
+    let body = truncate_bytes(trimmed_desc, max_body).trim_end();
+    if body.is_empty() {
+        block
+    } else {
+        format!("{body}{sep}{block}")
+    }
+}
+
 /// Cuts generated metadata down to what YouTube accepts.
 pub fn fit_metadata(meta: ChapterMetadataSuggestion) -> ChapterMetadataSuggestion {
     let title: String = strip_angle_brackets(meta.title.trim())
@@ -215,7 +257,44 @@ fn validate_draft(doc: &PublishDocument) -> Result<()> {
         !doc.category_id.is_empty() && doc.category_id.bytes().all(|c| c.is_ascii_digit()),
         "Danh mục video không hợp lệ."
     );
+    if let Some(pid) = &doc.playlist_id {
+        ensure!(
+            pid.len() <= 128 && !pid.chars().any(char::is_whitespace),
+            "Mã danh sách phát (Playlist ID) không hợp lệ."
+        );
+    }
     Ok(())
+}
+
+fn series_playlist_setting_key(series_id: &str, is_short: bool) -> String {
+    if is_short {
+        format!("youtube_series_shorts_playlist:{series_id}")
+    } else {
+        format!("youtube_series_playlist:{series_id}")
+    }
+}
+
+async fn load_series_default_playlist(
+    pool: &SqlitePool,
+    series_id: &str,
+    is_short: bool,
+) -> Option<String> {
+    get_setting(pool, &series_playlist_setting_key(series_id, is_short))
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+async fn remember_series_default_playlist(
+    pool: &SqlitePool,
+    series_id: &str,
+    is_short: bool,
+    playlist_id: Option<&str>,
+) {
+    let val = playlist_id.unwrap_or("").trim();
+    let _ = set_setting(pool, &series_playlist_setting_key(series_id, is_short), val).await;
 }
 
 /// Everything that must hold before a video is sent.
@@ -272,16 +351,19 @@ async fn default_document(pool: &SqlitePool, chapter_id: &str) -> Result<Publish
         description: chapter.summary,
         tags: vec![series.name],
     });
+    let playlist_id = load_series_default_playlist(pool, &series.id, false).await;
     Ok(PublishDocument {
         title: fitted.title,
         description: fitted.description,
         tags: fitted.tags,
+        playlist_id,
         ..PublishDocument::default()
     })
 }
 
 async fn default_compilation_document(
     pool: &SqlitePool,
+    ws: &Workspace,
     compilation_id: &str,
 ) -> Result<PublishDocument> {
     let compilation = crate::compilation::get_compilation(pool, compilation_id).await?;
@@ -305,15 +387,23 @@ async fn default_compilation_document(
             descriptions.push(format!("Chương {}: {}", chapter.number, summary));
         }
     }
+    let mut raw_desc = descriptions.join("\n\n");
+    if let Some(markers) =
+        crate::compilation::compilation_time_markers(pool, Some(ws), &compilation).await
+    {
+        raw_desc = inject_compilation_timestamps(&raw_desc, &markers);
+    }
     let fitted = fit_metadata(ChapterMetadataSuggestion {
         title: format!("{} - {}", series.name, range_label),
-        description: descriptions.join("\n\n"),
+        description: raw_desc,
         tags: vec![series.name],
     });
+    let playlist_id = load_series_default_playlist(pool, &series.id, false).await;
     Ok(PublishDocument {
         title: fitted.title,
         description: fitted.description,
         tags: fitted.tags,
+        playlist_id,
         ..PublishDocument::default()
     })
 }
@@ -354,8 +444,15 @@ pub async fn load_compilation_publish_document(
         .await?
         .join(PUBLISH_FILE);
     match read_publish_file(&path)? {
-        Some(doc) => Ok(doc),
-        None => default_compilation_document(pool, compilation_id).await,
+        Some(mut doc) => {
+            if let Some(markers) =
+                crate::compilation::compilation_time_markers(pool, Some(ws), &compilation).await
+            {
+                doc.description = inject_compilation_timestamps(&doc.description, &markers);
+            }
+            Ok(doc)
+        }
+        None => default_compilation_document(pool, ws, compilation_id).await,
     }
 }
 
@@ -365,11 +462,26 @@ pub async fn save_publish_document(
     chapter_id: &str,
     document: &PublishDocument,
 ) -> Result<()> {
-    validate_draft(document)?;
+    let mut normalized = document.clone();
+    normalized.playlist_id = normalized
+        .playlist_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    validate_draft(&normalized)?;
     let path = chapter_render_dir(pool, ws, chapter_id)
         .await?
         .join(PUBLISH_FILE);
-    write_atomic(&path, &serde_json::to_vec_pretty(document)?)
+    write_atomic(&path, &serde_json::to_vec_pretty(&normalized)?)?;
+    if let Ok(Some(chapter)) = get_chapter_by_id(pool, chapter_id).await {
+        remember_series_default_playlist(
+            pool,
+            &chapter.series_id,
+            false,
+            normalized.playlist_id.as_deref(),
+        )
+        .await;
+    }
+    Ok(())
 }
 
 pub async fn save_compilation_publish_document(
@@ -378,12 +490,25 @@ pub async fn save_compilation_publish_document(
     compilation_id: &str,
     document: &PublishDocument,
 ) -> Result<()> {
-    validate_draft(document)?;
+    let mut normalized = document.clone();
+    normalized.playlist_id = normalized
+        .playlist_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    validate_draft(&normalized)?;
     let compilation = crate::compilation::get_compilation(pool, compilation_id).await?;
     let path = crate::compilation::compilation_dir(pool, ws, &compilation)
         .await?
         .join(PUBLISH_FILE);
-    write_atomic(&path, &serde_json::to_vec_pretty(document)?)
+    write_atomic(&path, &serde_json::to_vec_pretty(&normalized)?)?;
+    remember_series_default_playlist(
+        pool,
+        &compilation.series_id,
+        false,
+        normalized.playlist_id.as_deref(),
+    )
+    .await;
+    Ok(())
 }
 
 fn non_empty_file(path: &PathBuf) -> Option<u64> {
@@ -545,6 +670,7 @@ async fn default_short_document(
         description: raw_description,
         tags: raw_tags,
     });
+    let playlist_id = load_series_default_playlist(pool, &series.id, true).await;
     Ok(PublishDocument {
         title: fitted.title,
         description: fitted.description,
@@ -556,6 +682,7 @@ async fn default_short_document(
         contains_synthetic_media: true,
         notify_subscribers: false,
         upload_thumbnail: false,
+        playlist_id,
     })
 }
 
@@ -589,11 +716,26 @@ pub async fn save_short_publish_document(
     clip_id: &str,
     document: &PublishDocument,
 ) -> Result<()> {
-    validate_draft(document)?;
+    let mut normalized = document.clone();
+    normalized.playlist_id = normalized
+        .playlist_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    validate_draft(&normalized)?;
     let shorts_dir = chapter_shorts_dir(pool, ws, chapter_id).await?;
     std::fs::create_dir_all(&shorts_dir)?;
     let path = shorts_dir.join(short_publish_file_name(clip_id));
-    write_atomic(&path, &serde_json::to_vec_pretty(document)?)
+    write_atomic(&path, &serde_json::to_vec_pretty(&normalized)?)?;
+    if let Ok(Some(chapter)) = get_chapter_by_id(pool, chapter_id).await {
+        remember_series_default_playlist(
+            pool,
+            &chapter.series_id,
+            true,
+            normalized.playlist_id.as_deref(),
+        )
+        .await;
+    }
+    Ok(())
 }
 
 pub async fn save_chapter_shorts_publish_documents(
@@ -602,14 +744,32 @@ pub async fn save_chapter_shorts_publish_documents(
     chapter_id: &str,
     drafts: &[ShortPublishDraftInput],
 ) -> Result<()> {
+    let mut normalized_list = Vec::with_capacity(drafts.len());
     for d in drafts {
-        validate_draft(&d.document)?;
+        let mut normalized = d.document.clone();
+        normalized.playlist_id = normalized
+            .playlist_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        validate_draft(&normalized)?;
+        normalized_list.push((d.clip_id.as_str(), normalized));
     }
     let shorts_dir = chapter_shorts_dir(pool, ws, chapter_id).await?;
     std::fs::create_dir_all(&shorts_dir)?;
-    for d in drafts {
-        let path = shorts_dir.join(short_publish_file_name(&d.clip_id));
-        write_atomic(&path, &serde_json::to_vec_pretty(&d.document)?)?;
+    for (clip_id, doc) in &normalized_list {
+        let path = shorts_dir.join(short_publish_file_name(clip_id));
+        write_atomic(&path, &serde_json::to_vec_pretty(doc)?)?;
+    }
+    if let Some((_, first_doc)) = normalized_list.first()
+        && let Ok(Some(chapter)) = get_chapter_by_id(pool, chapter_id).await
+    {
+        remember_series_default_playlist(
+            pool,
+            &chapter.series_id,
+            true,
+            first_doc.playlist_id.as_deref(),
+        )
+        .await;
     }
     Ok(())
 }
@@ -703,9 +863,9 @@ pub(crate) fn api_error_message(status: u16, body: &str) -> String {
         Some("accessNotConfigured") => {
             Some("Chưa bật “YouTube Data API v3” cho dự án trong Google Cloud Console.")
         }
-        Some("insufficientPermissions") => {
-            Some("Thiếu quyền. Ngắt kết nối YouTube rồi kết nối lại và cấp đủ quyền.")
-        }
+        Some("insufficientPermissions") => Some(
+            "Thiếu quyền YouTube (ví dụ quyền quản lý Danh sách phát / Playlist). Vào Cài đặt → bấm “Kết nối lại / đổi kênh” và tích đủ quyền.",
+        ),
         _ => None,
     };
     let detail = redact_secrets(&body.chars().take(600).collect::<String>());

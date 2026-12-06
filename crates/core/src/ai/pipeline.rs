@@ -1,8 +1,9 @@
 use crate::ai::batch::{
-    MAX_OUTPUT_TOKENS, PageUnit, RecordingProvider, SCRIPT_PANELS_PER_REQUEST,
-    TRANSLATE_LINES_PER_REQUEST, VISION_PANELS_PER_REQUEST, assign_panel_coverage,
-    assign_region_panel, generate_split_checked, narration_word_budget, pack_missing_units,
-    page_units, proportional_words, relative_box,
+    HANDOFF_SCRIPT_PANELS_PER_REQUEST, HANDOFF_TRANSLATE_LINES_PER_REQUEST,
+    HANDOFF_VISION_PANELS_PER_REQUEST, MAX_OUTPUT_TOKENS, PageUnit, RecordingProvider,
+    SCRIPT_PANELS_PER_REQUEST, TRANSLATE_LINES_PER_REQUEST, VISION_PANELS_PER_REQUEST,
+    assign_panel_coverage, assign_region_panel, generate_split_checked, narration_word_budget,
+    pack_missing_units, page_units, proportional_words, relative_box,
 };
 use crate::ai::pricing::estimate_cost_usd;
 use crate::ai::prompts::load_prompt;
@@ -164,13 +165,36 @@ fn is_usable(region: &TextRegionRecord, item: &TranslateItem) -> bool {
         && has_text(region, item)
 }
 
+fn scene_image_was_omitted(scene_summary: &str, skip_reason: &str) -> bool {
+    let combined = format!(
+        "{} {}",
+        scene_summary.to_lowercase(),
+        skip_reason.to_lowercase()
+    );
+    [
+        "ảnh bị lược bỏ",
+        "ảnh khung bị lược bỏ",
+        "ảnh của khung này bị lược bỏ",
+        "ảnh đã bị lược bỏ",
+        "hình ảnh bị lược bỏ",
+        "không có dữ liệu hình ảnh",
+        "ảnh khung bị thiếu dữ liệu",
+        "không có ảnh hiển thị",
+        "không có ảnh khả dụng",
+    ]
+    .iter()
+    .any(|marker| combined.contains(marker))
+}
+
 fn usable_scene(
+    scene_summary: &str,
     is_story: bool,
     skip_reason: &str,
     emotion: &str,
     dialogues: &[crate::models::SceneDialogue],
 ) -> bool {
-    (is_story || !skip_reason.trim().is_empty())
+    !scene_image_was_omitted(scene_summary, skip_reason)
+        && (is_story || !skip_reason.trim().is_empty())
         && dialogues.iter().all(|d| {
             (!d.emotion.trim().is_empty() || !emotion.trim().is_empty())
                 && ["dialogue", "narration", "sfx"].contains(&d.text_kind.as_str())
@@ -794,7 +818,12 @@ async fn vision_chapter(
         .iter()
         .flat_map(|(_, items)| items.iter().map(|i| i.panel_id.clone()))
         .collect();
-    let units = page_units(page_items, VISION_PANELS_PER_REQUEST);
+    let vision_max = if crate::ai::handoff::is_active() {
+        HANDOFF_VISION_PANELS_PER_REQUEST
+    } else {
+        VISION_PANELS_PER_REQUEST
+    };
+    let units = page_units(page_items, vision_max);
 
     let char_context = continuity.to_string();
     let schema = json!({
@@ -860,7 +889,7 @@ async fn vision_chapter(
         PipelineStep::VisionScene,
         mode,
         units,
-        (VISION_PANELS_PER_REQUEST, 4),
+        (vision_max, if crate::ai::handoff::is_active() { 2 } else { 4 }),
         hash,
     )
     .await?;
@@ -930,6 +959,14 @@ async fn vision_chapter(
                                 image_path: Some(item.crop_path.clone()),
                             });
                         }
+                        let chunk_sig = sha256_hex(
+                            chunk
+                                .iter()
+                                .map(|i| i.panel_id.as_str())
+                                .collect::<Vec<_>>()
+                                .join("|")
+                                .as_bytes(),
+                        );
                         UnifiedRequest {
                             model: profile.model.clone(),
                             system: prompt.text.clone(),
@@ -940,12 +977,17 @@ async fn vision_chapter(
                             json_schema: Some(schema.clone()),
                             temperature: Some(profile.temperature),
                             max_tokens: Some(MAX_OUTPUT_TOKENS),
+                            handoff_key: Some(format!(
+                                "vision_{key}_{}_{}",
+                                &input_hash[..8],
+                                &chunk_sig[..6]
+                            )),
                         }
                     },
                     |chunk, output| {
                         chunk
                             .iter()
-                            .filter(|i| !output.panels.iter().any(|p| p.panel_id == i.panel_id && usable_scene(p.is_story,&p.skip_reason,&p.emotion,&p.dialogues)))
+                            .filter(|i| !output.panels.iter().any(|p| p.panel_id == i.panel_id && usable_scene(&p.scene_summary, p.is_story, &p.skip_reason, &p.emotion, &p.dialogues)))
                             .cloned()
                             .collect()
                     },
@@ -1021,7 +1063,7 @@ async fn vision_chapter(
             Ok((unit_scenes, job_id)) => {
                 let unit_scenes = unit_scenes
                     .into_iter()
-                    .filter(|p| usable_scene(p.is_story, &p.skip_reason, &p.emotion, &p.dialogues))
+                    .filter(|p| usable_scene(&p.scene_summary, p.is_story, &p.skip_reason, &p.emotion, &p.dialogues))
                     .collect::<Vec<_>>();
                 let complete = unit.items.iter().all(|item| {
                     unit_scenes
@@ -1205,6 +1247,24 @@ pub async fn run_vision_translate_chapter(
     chapter_id: &str,
     mode: RunMode,
 ) -> Result<Vec<TextRegionRecord>> {
+    // In Agent Handoff mode, finish Vision completely first so all visual exclusions and
+    // chapter_confirmed_characters are settled before emitting a single clean round of Translate requests.
+    if crate::ai::handoff::is_active() {
+        vision_chapter(pool, ws, engine, chapter_id, mode, None).await?;
+        translate_chapter(pool, ws, engine, chapter_id, mode, None).await?;
+        reconcile_chapter_characters(
+            pool,
+            ws,
+            &updated_series_id(pool, chapter_id).await?,
+            chapter_id,
+        )
+        .await?;
+        let updated = list_chapter_text_regions(pool, chapter_id).await?;
+        save_translation_file(pool, ws, chapter_id, &updated).await?;
+        crate::story_memory::update_after_translation(pool, ws, engine, chapter_id).await;
+        return Ok(updated);
+    }
+
     let apply = Mutex::new(());
     let changed = AtomicBool::new(false);
     let earlier_jobs: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(rowid), 0) FROM jobs")
@@ -1400,7 +1460,12 @@ async fn translate_chapter(
             (pos + 1, lines)
         })
         .collect();
-    let units = page_units(page_lines, TRANSLATE_LINES_PER_REQUEST);
+    let translate_limits = if crate::ai::handoff::is_active() {
+        (HANDOFF_TRANSLATE_LINES_PER_REQUEST, 5)
+    } else {
+        (TRANSLATE_LINES_PER_REQUEST, 4)
+    };
+    let units = page_units(page_lines, translate_limits.0);
     if units.is_empty() && only.is_some() {
         return Ok(Vec::new());
     }
@@ -1456,17 +1521,43 @@ async fn translate_chapter(
                 .filter(|r| &r.page_id == prev_id && !r.src_text.trim().is_empty())
                 .collect();
             for r in prev_lines.iter().rev().take(4).rev() {
-                let speaker_name = r
+                // When translating pages in parallel, fall back to Vision's draft Vietnamese
+                // dialogue + speaker from `scenes` so page boundaries always have full VI context.
+                let vision_draft = scenes
+                    .iter()
+                    .filter(|s| r.panel_id.as_deref() == Some(s.panel_id.as_str()) || s.panel_id == *prev_id)
+                    .flat_map(|s| s.dialogues.iter())
+                    .find(|d| {
+                        d.region_id.as_deref() == Some(r.id.as_str())
+                            || d.text_original.trim() == r.src_text.trim()
+                    });
+                let eff_translation = if !r.translation.trim().is_empty() {
+                    Some(r.translation.as_str())
+                } else {
+                    vision_draft
+                        .map(|d| d.text_vi.as_str())
+                        .filter(|t| !t.trim().is_empty())
+                };
+                let eff_speaker_id = r
                     .speaker_id
                     .as_deref()
-                    .and_then(|id| speaker_names.get(id).cloned());
+                    .or_else(|| vision_draft.and_then(|d| d.speaker.as_deref()));
+                let speaker_name = eff_speaker_id
+                    .and_then(|id| speaker_names.get(id).cloned().or_else(|| Some(id.to_string())));
+                let eff_emotion = if !r.emotion.trim().is_empty() {
+                    Some(r.emotion.as_str())
+                } else {
+                    vision_draft
+                        .map(|d| d.emotion.as_str())
+                        .filter(|e| !e.trim().is_empty())
+                };
                 nearby.push(json!({
                     "region_id": r.id,
                     "source": r.src_text,
-                    "translation": (!r.translation.trim().is_empty()).then_some(&r.translation),
-                    "speaker_id": r.speaker_id,
+                    "translation": eff_translation,
+                    "speaker_id": eff_speaker_id,
                     "speaker_name": speaker_name,
-                    "emotion": (!r.emotion.trim().is_empty()).then_some(&r.emotion),
+                    "emotion": eff_emotion,
                     "previous_page": true
                 }));
             }
@@ -1573,7 +1664,7 @@ async fn translate_chapter(
         PipelineStep::Translate,
         translation_mode,
         units,
-        (TRANSLATE_LINES_PER_REQUEST, 4),
+        translate_limits,
         hash,
     )
     .await?;
@@ -1595,25 +1686,40 @@ async fn translate_chapter(
                 let outputs = generate_split_checked::<TextRegionRecord, TranslateBatchOutput>(
                     &recorder,
                     unit.items.clone(),
-                    |chunk, _done| UnifiedRequest {
-                        model: profile.model.clone(),
-                        system: system.clone(),
-                        messages: vec![ChatMessage {
-                            role: "user".into(),
-                            parts: vec![ContentPart {
-                                text: Some(format!(
-                                    "Bộ truyện: {}\nDịch đúng {} câu trong `items` sang tiếng Việt. Mảng `translations` phải có đúng {} phần tử, mỗi region_id trong `items` xuất hiện một lần. Dữ liệu (JSON):\n{}",
-                                    series.name,
-                                    chunk.len(),
-                                    chunk.len(),
-                                    payload(chunk, false)
-                                )),
-                                image_path: None,
+                    |chunk, _done| {
+                        let chunk_sig = sha256_hex(
+                            chunk
+                                .iter()
+                                .map(|r| r.id.as_str())
+                                .collect::<Vec<_>>()
+                                .join("|")
+                                .as_bytes(),
+                        );
+                        UnifiedRequest {
+                            model: profile.model.clone(),
+                            system: system.clone(),
+                            messages: vec![ChatMessage {
+                                role: "user".into(),
+                                parts: vec![ContentPart {
+                                    text: Some(format!(
+                                        "Bộ truyện: {}\nDịch đúng {} câu trong `items` sang tiếng Việt. Mảng `translations` phải có đúng {} phần tử, mỗi region_id trong `items` xuất hiện một lần. Dữ liệu (JSON):\n{}",
+                                        series.name,
+                                        chunk.len(),
+                                        chunk.len(),
+                                        payload(chunk, false)
+                                    )),
+                                    image_path: None,
+                                }],
                             }],
-                        }],
-                        json_schema: Some(schema.clone()),
-                        temperature: Some(profile.temperature),
-                        max_tokens: Some(MAX_OUTPUT_TOKENS),
+                            json_schema: Some(schema.clone()),
+                            temperature: Some(profile.temperature),
+                            max_tokens: Some(MAX_OUTPUT_TOKENS),
+                            handoff_key: Some(format!(
+                                "translate_{key}_{}_{}",
+                                &input_hash[..8],
+                                &chunk_sig[..6]
+                            )),
+                        }
                     },
                     |chunk, output| {
                         chunk
@@ -1949,7 +2055,12 @@ pub(crate) async fn run_generate_script_configured(
         .iter()
         .flat_map(|(_, ids)| ids.clone())
         .collect();
-    let units = page_units(page_panel_ids, SCRIPT_PANELS_PER_REQUEST);
+    let script_max = if crate::ai::handoff::is_active() {
+        HANDOFF_SCRIPT_PANELS_PER_REQUEST
+    } else {
+        SCRIPT_PANELS_PER_REQUEST
+    };
+    let units = page_units(page_panel_ids, script_max);
     if units.is_empty() {
         return Err(anyhow!("Chương chưa có trang ảnh nào."));
     }
@@ -2146,7 +2257,9 @@ pub(crate) async fn run_generate_script_configured(
             .to_string();
         sha256_hex(identity.as_bytes())
     };
-    let script_limits = if target_minutes <= 8.0 {
+    let script_limits = if crate::ai::handoff::is_active() {
+        (HANDOFF_SCRIPT_PANELS_PER_REQUEST, 6)
+    } else if target_minutes <= 8.0 {
         (24, 8)
     } else {
         (SCRIPT_PANELS_PER_REQUEST, 4)
@@ -2283,6 +2396,7 @@ pub(crate) async fn run_generate_script_configured(
                 &speaker_names,
             );
             let system = &system;
+            let scenes = &scenes;
             async move {
                 let recorder = RecordingProvider {
                     inner: provider,
@@ -2335,8 +2449,29 @@ pub(crate) async fn run_generate_script_configured(
                         } else {
                             "Chương vẫn tiếp tục sau phần này: chưa kết thúc chương."
                         };
+                        let first_idx = chunk
+                            .first()
+                            .and_then(|id| chapter_panel_ids.iter().position(|p| p == id))
+                            .unwrap_or(0);
+                        let last_idx = chunk
+                            .last()
+                            .and_then(|id| chapter_panel_ids.iter().position(|p| p == id))
+                            .unwrap_or(0);
+                        let boundary_before: Vec<serde_json::Value> = chapter_panel_ids
+                            [first_idx.saturating_sub(2)..first_idx]
+                            .iter()
+                            .filter_map(|pid| scenes.iter().find(|s| &s.panel_id == pid))
+                            .map(|s| lean_scene(s, speaker_names))
+                            .collect();
+                        let boundary_after: Vec<serde_json::Value> = chapter_panel_ids
+                            .get(last_idx + 1..(last_idx + 3).min(chapter_panel_ids.len()))
+                            .unwrap_or(&[])
+                            .iter()
+                            .filter_map(|pid| scenes.iter().find(|s| &s.panel_id == pid))
+                            .map(|s| lean_scene(s, speaker_names))
+                            .collect();
                         let payload = format!(
-                            "Bộ truyện: {} (Chương {}). Bạn đang viết lời kể cho trang {}–{} trên tổng {} trang.\n{opening} {ending}\nPhong cách riêng: {}\nĐộ dài mục tiêu cho phần này: khoảng {} từ tiếng Việt. Giữ sát mức độ dài này; gộp các khung liên tiếp vào cùng một đoạn thay vì tách thành nhiều đoạn dài lê thê. Không kéo dài các tình tiết ngắn.\nQUY TẮC PHỦ KHUNG BẮT BUỘC: gán ĐẦY ĐỦ mọi panel_id trong danh sách bên dưới, mỗi ID xuất hiện đúng một lần và đúng thứ tự đọc, xuyên suốt các phần tử `segments` (gộp các panel_id liền nhau khi cần).\n`chapter_summary` chỉ tóm tắt diễn biến của riêng phần này trong 1–2 câu tiếng Việt có dấu đầy đủ.\nToàn cảnh mạch truyện chương này (chỉ dùng để tạo Hook mở đầu trúng cao trào và giữ nhịp — chỉ viết lời kể cho các panel_id của phần này): {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory của các chương trước): {}\nHồ sơ BẮT BUỘC của nhân vật đang xuất hiện trong phần này (active_cast_dossier — dùng đúng tên, bộc lộ chính xác 100% tính cách, khẩu khí và xưng hô): {}\nDanh sách nhân vật đã xác nhận trong cả chương (chapter_confirmed_characters): {}\nLời kể ngay trước phần này (kể nối tiếp, không lặp lại): {}\nDanh sách panel_id của phần này theo thứ tự đọc: {}\nMô tả cảnh (Vision scenes): {}\nThoại đã dịch chuẩn (Translated dialogues): {}",
+                            "Bộ truyện: {} (Chương {}). Bạn đang viết lời kể cho trang {}–{} trên tổng {} trang.\n{opening} {ending}\nPhong cách riêng: {}\nĐộ dài mục tiêu cho phần này: khoảng {} từ tiếng Việt. Giữ sát mức độ dài này; gộp các khung liên tiếp vào cùng một đoạn thay vì tách thành nhiều đoạn dài lê thê. Không kéo dài các tình tiết ngắn.\nQUY TẮC VĂN PHONG ĐIỆN ẢNH BẮT BUỘC: kể chuyện nhập tâm giàu hình ảnh, nhịp điệu cuốn hút; TUYỆT ĐỐI CẤM dùng các cụm từ tả tranh máy móc như 'khung hình này', 'ở khung tiếp theo', 'bức tranh cho thấy', 'hai khung đầu không hiển thị'.\nQUY TẮC PHỦ KHUNG BẮT BUỘC: gán ĐẦY ĐỦ mọi panel_id trong danh sách bên dưới, mỗi ID xuất hiện đúng một lần và đúng thứ tự đọc, xuyên suốt các phần tử `segments` (gộp các panel_id liền nhau khi cần).\n`chapter_summary` chỉ tóm tắt diễn biến của riêng phần này trong 1–2 câu tiếng Việt có dấu đầy đủ.\nToàn cảnh mạch truyện chương này (chỉ dùng để tạo Hook mở đầu trúng cao trào và giữ nhịp — chỉ viết lời kể cho các panel_id của phần này): {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory của các chương trước): {}\nHồ sơ BẮT BUỘC của nhân vật đang xuất hiện trong phần này (active_cast_dossier — dùng đúng tên, bộc lộ chính xác 100% tính cách, khẩu khí và xưng hô): {}\nDanh sách nhân vật đã xác nhận trong cả chương (chapter_confirmed_characters): {}\nLời kể ngay trước phần này (kể nối tiếp, không lặp lại): {}\nCảnh ngay trước phần này (để bắt nhịp chuyển cảnh mượt mà khi viết song song, KHÔNG kể lại): {}\nCảnh ngay sau phần này (để khép phần này tự nhiên hướng tới diễn biến kế tiếp, KHÔNG kể lấn sang): {}\nDanh sách panel_id của phần này theo thứ tự đọc: {}\nMô tả cảnh (Vision scenes): {}\nThoại đã dịch chuẩn (Translated dialogues): {}",
                             series.name,
                             chapter.number,
                             unit.page_no,
@@ -2349,10 +2484,13 @@ pub(crate) async fn run_generate_script_configured(
                             json!(active_cast_dossier),
                             json!(chapter_confirmed_cast),
                             narrated,
+                            json!(boundary_before),
+                            json!(boundary_after),
                             json!(chunk),
                             json!(chunk_scenes),
                             json!(chunk_lines.iter().map(|(_, l)| l).collect::<Vec<_>>()),
                         );
+                        let chunk_sig = sha256_hex(chunk.join("|").as_bytes());
                         UnifiedRequest {
                             model: profile.model.clone(),
                             system: system.clone(),
@@ -2366,6 +2504,11 @@ pub(crate) async fn run_generate_script_configured(
                             json_schema: Some(schema.clone()),
                             temperature: Some(profile.temperature),
                             max_tokens: Some(MAX_OUTPUT_TOKENS),
+                            handoff_key: Some(format!(
+                                "script_{key}_{}_{}",
+                                &input_hash[..8],
+                                &chunk_sig[..6]
+                            )),
                         }
                     },
                     |chunk, output| {
@@ -2379,6 +2522,21 @@ pub(crate) async fn run_generate_script_configured(
                         validate_vietnamese_text(&output.chapter_summary)?;
                         for seg in &output.segments {
                             validate_vietnamese_text(&seg.text)?;
+                            let lower = seg.text.to_lowercase();
+                            for banned in [
+                                "khung hình này",
+                                "ở khung tiếp theo",
+                                "khung tranh tiếp theo",
+                                "bức tranh cho thấy",
+                                "hai khung đầu không hiển thị",
+                                "không hiển thị nội dung",
+                            ] {
+                                if lower.contains(banned) {
+                                    return Err(format!(
+                                        "Lời kể chứa cụm từ tả tranh máy móc `{banned}` — hãy viết lại tự nhiên theo mạch truyện."
+                                    ));
+                                }
+                            }
                         }
                         let raw_segs: Vec<(String, Vec<String>)> = output
                             .segments
@@ -2623,6 +2781,7 @@ pub async fn rewrite_script_segment(
         json_schema: Some(schema),
         temperature: Some(profile.temperature),
         max_tokens: Some(1024),
+        handoff_key: None,
     };
 
     let pool_clone = pool.clone();
@@ -2734,6 +2893,7 @@ async fn generate_metadata_with_context(
         json_schema: Some(schema),
         temperature: Some(profile.temperature),
         max_tokens: Some(1024),
+        handoff_key: Some(format!("metadata_{item_key}_{}", &input_hash[..8])),
     };
 
     let pool_clone = pool.clone();
@@ -2855,7 +3015,7 @@ pub async fn generate_compilation_metadata(
         combined
     );
     let item_key = format!("compilation_metadata:{compilation_id}");
-    generate_metadata_with_context(
+    let mut meta = generate_metadata_with_context(
         pool,
         engine,
         &anchor_chapter_id,
@@ -2863,7 +3023,14 @@ pub async fn generate_compilation_metadata(
         &sha256_hex(combined.as_bytes()),
         user_text,
     )
-    .await
+    .await?;
+    if let Some(markers) =
+        crate::compilation::compilation_time_markers(pool, None, &compilation).await
+    {
+        meta.description =
+            crate::youtube::inject_compilation_timestamps(&meta.description, &markers);
+    }
+    Ok(meta)
 }
 
 /// Reuse the complete Vision pass so non-story cards are found anywhere in a chapter.
@@ -3014,6 +3181,7 @@ pub async fn plan_chapter_shorts_ai(
         json_schema: Some(schema),
         temperature: Some(profile.temperature.max(0.3)),
         max_tokens: Some(4096),
+        handoff_key: Some(format!("shorts_plan_{}", &input_hash[..10])),
     };
 
     let pool_clone = pool.clone();

@@ -41,7 +41,8 @@ const INPAINT_TILE: u32 = 1024;
 /// Run steps after the story memory of a chapter is written (`produce_chapter` sets "script"
 /// only once `run_vision_translate_chapter` has returned). With `overlap_chapters`, the next
 /// chapter of the series may start while a run is in one of these.
-const AFTER_MEMORY_STEPS: &str = "'script', 'tts', 'timeline', 'render', 'shorts', 'upload'";
+const AFTER_MEMORY_STEPS: &str =
+    "'script', 'tts', 'timeline', 'render', 'shorts', 'upload', 'youtube'";
 
 /// SQL condition: the series of `series_id` has no running chapter that blocks a queued one.
 /// Without overlap nothing may be running. With `overlap_chapters` (project automation
@@ -700,6 +701,24 @@ async fn produce_chapter(
     progress.step("timeline", "Dựng timeline").await?;
     prepare_timeline(ws, chapter_id, &project.automation, needs_reset, progress).await?;
 
+    // In Agent Handoff mode, emit any AI `shorts_plan` request BEFORE spending minutes rendering
+    // the 4K main video so `final_1080p.mp4` never has to be re-rendered on a follow-up round.
+    if project.shorts.auto_generate && crate::ai::handoff::is_active() {
+        if let Err(error) =
+            crate::shorts::ensure_chapter_shorts_plan(pool, ws, engine, chapter_id).await
+            && crate::ai::handoff::handoff_dir()
+                .ok()
+                .flatten()
+                .is_some_and(|d| {
+                    !crate::ai::handoff::pending_requests(&d)
+                        .unwrap_or_default()
+                        .is_empty()
+                })
+        {
+            return Err(error);
+        }
+    }
+
     progress.step("render", "Render video 1080p").await?;
     let rendered = render_chapter_video(pool, ws, engine, chapter_id, false).await?;
     if let Some(warning) = rendered.thumbnail_warning {
@@ -761,7 +780,388 @@ async fn produce_chapter(
         }
     }
 
+    if uploads
+        && (project.automation.upload_youtube
+            || (project.shorts.auto_generate && project.automation.upload_youtube_shorts))
+    {
+        auto_publish_chapter_youtube(pool, ws, engine, chapter_id, &series, progress).await?;
+    }
+
     Ok(video)
+}
+
+fn youtube_schedule_key(channel_id: &str) -> String {
+    format!("youtube_last_scheduled_unix:{channel_id}")
+}
+
+fn privacy_from_str(raw: &str) -> crate::youtube::Privacy {
+    match raw.trim() {
+        "private" => crate::youtube::Privacy::Private,
+        "unlisted" => crate::youtube::Privacy::Unlisted,
+        _ => crate::youtube::Privacy::Public,
+    }
+}
+
+/// Computes `(privacy, publish_at_iso, reserved_unix_ts)` for the next automated YouTube upload.
+async fn reserve_next_youtube_schedule(
+    pool: &SqlitePool,
+    channel_id: &str,
+    automation: &AutomationSettings,
+) -> Result<(crate::youtube::Privacy, Option<String>, Option<i64>)> {
+    match automation.youtube_schedule_mode {
+        YoutubeScheduleMode::Immediate => {
+            Ok((privacy_from_str(&automation.youtube_privacy), None, None))
+        }
+        YoutubeScheduleMode::IntervalHours => {
+            let now_unix: i64 =
+                sqlx::query_scalar("SELECT CAST(strftime('%s', 'now') AS INTEGER)")
+                    .fetch_one(pool)
+                    .await?;
+            let last_unix: i64 = db::get_setting(pool, &youtube_schedule_key(channel_id))
+                .await?
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            let interval_secs = ((automation.youtube_schedule_interval_hours as f64) * 3600.0)
+                .round()
+                .max(900.0) as i64;
+            let target_unix = if last_unix > now_unix {
+                last_unix + interval_secs
+            } else {
+                now_unix + interval_secs
+            };
+            let iso: String = sqlx::query_scalar(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', datetime(?, 'unixepoch'))",
+            )
+            .bind(target_unix)
+            .fetch_one(pool)
+            .await?;
+            Ok((
+                crate::youtube::Privacy::Private,
+                Some(iso),
+                Some(target_unix),
+            ))
+        }
+        YoutubeScheduleMode::DailySlots => {
+            let slots = crate::project::parse_daily_slots(&automation.youtube_daily_slots)?;
+            if slots.is_empty() {
+                return Ok((privacy_from_str(&automation.youtube_privacy), None, None));
+            }
+            let now_unix: i64 =
+                sqlx::query_scalar("SELECT CAST(strftime('%s', 'now') AS INTEGER)")
+                    .fetch_one(pool)
+                    .await?;
+            let last_unix: i64 = db::get_setting(pool, &youtube_schedule_key(channel_id))
+                .await?
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            // At least 15 minutes from now and strictly after the previously scheduled slot.
+            let min_unix = (now_unix + 900).max(last_unix + 60);
+
+            for day_offset in 0..=60i64 {
+                for &(hh, mm) in &slots {
+                    let time_str = format!("{hh:02}:{mm:02}:00");
+                    let row: Option<(Option<i64>, Option<String>)> = sqlx::query_as(
+                        "SELECT
+                           CAST(strftime('%s', datetime(date('now', 'localtime', '+' || ? || ' days') || ' ' || ?, 'utc')) AS INTEGER),
+                           strftime('%Y-%m-%dT%H:%M:%SZ', datetime(date('now', 'localtime', '+' || ? || ' days') || ' ' || ?, 'utc'))",
+                    )
+                    .bind(day_offset)
+                    .bind(&time_str)
+                    .bind(day_offset)
+                    .bind(&time_str)
+                    .fetch_optional(pool)
+                    .await?;
+                    if let Some((Some(slot_unix), Some(slot_iso))) = row
+                        && slot_unix >= min_unix
+                    {
+                        return Ok((
+                            crate::youtube::Privacy::Private,
+                            Some(slot_iso),
+                            Some(slot_unix),
+                        ));
+                    }
+                }
+            }
+            Ok((privacy_from_str(&automation.youtube_privacy), None, None))
+        }
+    }
+}
+
+async fn commit_youtube_schedule(pool: &SqlitePool, channel_id: &str, reserved_unix: Option<i64>) {
+    if let Some(ts) = reserved_unix {
+        let _ = db::set_setting(pool, &youtube_schedule_key(channel_id), &ts.to_string()).await;
+    }
+}
+
+async fn chapter_in_pending_compilation(
+    pool: &SqlitePool,
+    series_id: &str,
+    chapter_id: &str,
+) -> Result<bool> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT chapter_ids_json FROM compilations WHERE series_id = ? AND status IN ('waiting', 'merging')",
+    )
+    .bind(series_id)
+    .fetch_all(pool)
+    .await?;
+    for (raw,) in rows {
+        if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw)
+            && ids.iter().any(|id| id == chapter_id)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn auto_publish_chapter_youtube(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    series: &Series,
+    progress: &mut Progress<'_>,
+) -> Result<()> {
+    let automation = &series.project_settings.automation;
+    let yt_status = match crate::youtube::auth::get_youtube_status(pool).await {
+        Ok(st) => st,
+        Err(err) => {
+            progress
+                .warn(format!(
+                    "Bỏ qua tự động đăng YouTube: không kiểm tra được trạng thái kênh ({err})."
+                ))
+                .await?;
+            return Ok(());
+        }
+    };
+    let Some(channel) = yt_status.channel.filter(|_| yt_status.connected) else {
+        progress
+            .warn("Bỏ qua tự động đăng YouTube: chưa kết nối kênh YouTube trong Cài đặt.")
+            .await?;
+        return Ok(());
+    };
+
+    let handoff = crate::ai::handoff::handoff_dir()?.is_some();
+
+    // 1. Main chapter video (skip when chapter is waiting to be merged into a Compilation).
+    if automation.upload_youtube {
+        let in_comp = chapter_in_pending_compilation(pool, &series.id, chapter_id).await?;
+        if !in_comp {
+            progress
+                .step("youtube", "Chuẩn bị thông tin & đăng video lên YouTube")
+                .await?;
+            let _ = crate::thumbnails::ensure_chapter_thumbnails(pool, ws, engine, chapter_id).await;
+            let mut doc = crate::youtube::load_publish_document(pool, ws, chapter_id).await?;
+            if automation.youtube_ai_metadata && !handoff {
+                match crate::ai::pipeline::generate_chapter_metadata(pool, engine, chapter_id).await
+                {
+                    Ok(meta) => {
+                        doc.title = meta.title;
+                        doc.description = meta.description;
+                        doc.tags = meta.tags;
+                    }
+                    Err(err) => {
+                        progress
+                            .warn(format!(
+                                "Không tạo được tiêu đề/mô tả AI cho YouTube, dùng tiêu đề mặc định: {err}"
+                            ))
+                            .await?;
+                    }
+                }
+            }
+            let (privacy, publish_at, reserved_unix) =
+                reserve_next_youtube_schedule(pool, &channel.id, automation).await?;
+            doc.privacy = privacy;
+            doc.publish_at = publish_at;
+            doc.category_id = automation.youtube_category_id.clone();
+            doc.made_for_kids = Some(automation.youtube_made_for_kids);
+            doc.contains_synthetic_media = true;
+            doc.notify_subscribers = automation.youtube_notify_subscribers;
+            doc.upload_thumbnail = true;
+            if let Some(pid) = automation
+                .youtube_playlist_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                doc.playlist_id = Some(pid.to_string());
+            }
+            if let Err(err) = crate::youtube::save_publish_document(pool, ws, chapter_id, &doc).await
+            {
+                progress
+                    .warn(format!("Không lưu được publish.json cho YouTube: {err}"))
+                    .await?;
+            } else {
+                match crate::youtube::upload::publish_chapter(pool, ws, engine, chapter_id, false)
+                    .await
+                {
+                    Ok(res) => {
+                        commit_youtube_schedule(pool, &channel.id, reserved_unix).await;
+                        for w in res.warnings {
+                            progress.warn(format!("YouTube: {w}")).await?;
+                        }
+                    }
+                    Err(err) => {
+                        progress
+                            .warn(format!("Video đã render nhưng tự động đăng YouTube lỗi: {err}"))
+                            .await?;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Generated Short clips (when enabled).
+    if series.project_settings.shorts.auto_generate && automation.upload_youtube_shorts {
+        if let Ok(shorts_state) =
+            crate::youtube::get_chapter_shorts_publish_state(pool, ws, chapter_id).await
+        {
+            let mut to_publish_ids = Vec::new();
+            let mut drafts = Vec::new();
+            for item in shorts_state.items {
+                let already_done = item
+                    .uploads
+                    .iter()
+                    .any(|u| u.status == "completed" || u.status == "unknown");
+                if item.video.is_none() || already_done {
+                    continue;
+                }
+                let mut doc = item.document;
+                let (privacy, publish_at, reserved_unix) =
+                    reserve_next_youtube_schedule(pool, &channel.id, automation).await?;
+                doc.privacy = privacy;
+                doc.publish_at = publish_at;
+                doc.category_id = automation.youtube_category_id.clone();
+                doc.made_for_kids = Some(automation.youtube_made_for_kids);
+                doc.contains_synthetic_media = true;
+                doc.notify_subscribers = false;
+                if doc.playlist_id.is_none()
+                    && let Some(pid) = automation
+                        .youtube_playlist_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    doc.playlist_id = Some(pid.to_string());
+                }
+                commit_youtube_schedule(pool, &channel.id, reserved_unix).await;
+                to_publish_ids.push(item.clip_id.clone());
+                drafts.push(crate::youtube::ShortPublishDraftInput {
+                    clip_id: item.clip_id,
+                    document: doc,
+                });
+            }
+            if !to_publish_ids.is_empty() {
+                progress
+                    .step(
+                        "youtube",
+                        format!("Đăng {} Video Short lên YouTube", to_publish_ids.len()),
+                    )
+                    .await?;
+                let _ = crate::youtube::save_chapter_shorts_publish_documents(
+                    pool, ws, chapter_id, &drafts,
+                )
+                .await;
+                match crate::youtube::upload::publish_shorts_batch(
+                    pool,
+                    ws,
+                    engine,
+                    chapter_id,
+                    &to_publish_ids,
+                    false,
+                )
+                .await
+                {
+                    Ok(batch) if batch.failed > 0 => {
+                        progress
+                            .warn(format!(
+                                "Đăng Short YouTube: {} thành công, {} lỗi.",
+                                batch.succeeded, batch.failed
+                            ))
+                            .await?;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        progress
+                            .warn(format!("Đăng hàng loạt Video Short lên YouTube lỗi: {err}"))
+                            .await?;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn auto_publish_compilation_youtube(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    item: &Compilation,
+) -> Result<Option<String>> {
+    let Some(series) = db::get_series_by_id(pool, &item.series_id).await? else {
+        return Ok(None);
+    };
+    let automation = &series.project_settings.automation;
+    if !automation.upload_youtube {
+        return Ok(None);
+    }
+    let yt_status = crate::youtube::auth::get_youtube_status(pool).await?;
+    let Some(channel) = yt_status.channel.filter(|_| yt_status.connected) else {
+        return Ok(Some(
+            "Đã ghép video tập gộp, nhưng bỏ qua tự động đăng YouTube do chưa kết nối kênh."
+                .into(),
+        ));
+    };
+
+    let _ = crate::thumbnails::ensure_compilation_thumbnails(pool, ws, engine, &item.id).await;
+    let mut doc = crate::youtube::load_compilation_publish_document(pool, ws, &item.id).await?;
+    let handoff = crate::ai::handoff::handoff_dir()?.is_some();
+    if automation.youtube_ai_metadata && !handoff {
+        if let Ok(meta) =
+            crate::ai::pipeline::generate_compilation_metadata(pool, engine, &item.id).await
+        {
+            doc.title = meta.title;
+            doc.description = meta.description;
+            doc.tags = meta.tags;
+        }
+    }
+    let (privacy, publish_at, reserved_unix) =
+        reserve_next_youtube_schedule(pool, &channel.id, automation).await?;
+    doc.privacy = privacy;
+    doc.publish_at = publish_at;
+    doc.category_id = automation.youtube_category_id.clone();
+    doc.made_for_kids = Some(automation.youtube_made_for_kids);
+    doc.contains_synthetic_media = true;
+    doc.notify_subscribers = automation.youtube_notify_subscribers;
+    doc.upload_thumbnail = true;
+    if let Some(pid) = automation
+        .youtube_playlist_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        doc.playlist_id = Some(pid.to_string());
+    }
+    crate::youtube::save_compilation_publish_document(pool, ws, &item.id, &doc).await?;
+    match crate::youtube::upload::publish_compilation(pool, ws, engine, &item.id, false).await {
+        Ok(res) => {
+            commit_youtube_schedule(pool, &channel.id, reserved_unix).await;
+            if res.warnings.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(format!(
+                    "Đã đăng YouTube ({}) · Lưu ý: {}",
+                    res.watch_url,
+                    res.warnings.join("; ")
+                )))
+            }
+        }
+        Err(err) => Ok(Some(format!(
+            "Đã ghép video xong, nhưng tự động đăng YouTube lỗi: {err:#}"
+        ))),
+    }
 }
 
 /// What `produce_chapter_now` did.
@@ -1155,7 +1555,47 @@ impl Automation {
                 _ = token.cancelled() => Err(anyhow!("Đã hủy.")),
             };
             match merged {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    let mut notes = Vec::new();
+                    match auto_publish_compilation_youtube(
+                        &self.pool,
+                        &self.ws,
+                        &self.engine,
+                        &item,
+                    )
+                    .await
+                    {
+                        Ok(Some(note)) => notes.push(note),
+                        Err(err) => notes.push(format!(
+                            "Đã ghép video xong, nhưng tự động đăng YouTube lỗi: {err:#}"
+                        )),
+                        Ok(None) => {}
+                    }
+                    if let Ok(Some(series)) = db::get_series_by_id(&self.pool, &item.series_id).await
+                        && series.project_settings.automation.upload_drive
+                        && let Ok(drive) = get_google_drive_status(&self.pool, &self.ws).await
+                        && drive.enabled
+                        && drive.configured
+                        && drive.auto_upload_1080p
+                        && let Err(err) = crate::gdrive::upload_compilation_to_drive(
+                            &self.pool,
+                            &self.ws,
+                            &self.engine,
+                            &item.id,
+                        )
+                        .await
+                    {
+                        notes.push(format!("Đẩy tập gộp lên Google Drive lỗi: {err:#}"));
+                    }
+                    if !notes.is_empty() {
+                        let _ = sqlx::query("UPDATE compilations SET error = ? WHERE id = ?")
+                            .bind(redact_secrets(&notes.join("\n")))
+                            .bind(&item.id)
+                            .execute(&self.pool)
+                            .await;
+                    }
+                    Ok(())
+                }
                 Err(_) if token.is_cancelled() => {
                     sqlx::query("UPDATE compilations SET status = 'cancelled', finished_at = datetime('now') WHERE id = ? AND status = 'merging'")
                         .bind(&item.id)

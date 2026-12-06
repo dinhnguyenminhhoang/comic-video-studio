@@ -3,11 +3,19 @@ import {
   ArrowDown,
   ArrowUp,
   DollarSign,
+  Edit3,
   Loader2,
   Mic,
+  Pause,
+  Play,
   RefreshCw,
+  Replace,
   Save,
+  Search,
+  SkipBack,
+  SkipForward,
   Sparkles,
+  Square,
   Trash2,
   Volume2,
 } from "lucide-react";
@@ -50,8 +58,18 @@ function ScriptChapterView() {
   const [rewritingId, setRewritingId] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // Find & Replace state
+  const [findText, setFindText] = useState("");
+  const [replaceText, setReplaceText] = useState("");
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [batchReplacing, setBatchReplacing] = useState(false);
+  // Continuous Play-All review state
+  const [playingIdx, setPlayingIdx] = useState<number | null>(null);
+  const [playPaused, setPlayPaused] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1.25);
+  const playAllAudioRef = useRef<HTMLAudioElement | null>(null);
   const scriptRequestActive = useRef(false);
-  const working = busy || !!ttsBusyId || !!rewritingId || !!savingId;
+  const working = busy || !!ttsBusyId || !!rewritingId || !!savingId || batchReplacing;
 
   const currentChapter = chapters.find((c) => c.id === selectedChapterId) ?? null;
   const currentSeries = seriesList.find(s => s.id === currentChapter?.series_id);
@@ -339,6 +357,166 @@ function ScriptChapterView() {
     }
   };
 
+  // Escape regex metacharacters for literal Find & Replace
+  const buildSearchRegex = (needle: string, matchCase: boolean) => {
+    const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(escaped, matchCase ? "g" : "gi");
+  };
+
+  const matchingSegmentIndices = findText.trim()
+    ? segments
+        .map((seg, idx) =>
+          buildSearchRegex(findText, caseSensitive).test(seg.text) ? idx : -1
+        )
+        .filter((idx) => idx >= 0)
+    : [];
+
+  const handleReplaceAll = async (regenTts: boolean) => {
+    if (!isTauriRuntime() || !selectedChapterId || !findText) return;
+    const regex = buildSearchRegex(findText, caseSensitive);
+    const toUpdate = segments.filter((seg) => regex.test(seg.text));
+    if (toUpdate.length === 0) {
+      setNotice(`Không có đoạn nào chứa “${findText}”.`);
+      return;
+    }
+    setBatchReplacing(true);
+    setNotice(
+      regenTts
+        ? `Đang thay thế & tạo lại giọng đọc cho ${toUpdate.length} đoạn…`
+        : `Đang thay thế & lưu ${toUpdate.length} đoạn…`
+    );
+    try {
+      const updatedMap: Record<string, ScriptSegmentRecord> = {};
+      const nextAudioUrls = { ...audioUrls };
+      for (const seg of toUpdate) {
+        const replacedText = seg.text.replace(
+          buildSearchRegex(findText, caseSensitive),
+          replaceText
+        );
+        let saved = await tauriApi.updateScriptSegment({
+          chapterId: selectedChapterId,
+          segmentId: seg.id,
+          text: replacedText,
+          panelIds: seg.panel_ids,
+        });
+        delete nextAudioUrls[seg.id];
+        if (regenTts && voiceAvailable && !mustRegenerate) {
+          saved = await tauriApi.synthesizeSegmentTts({
+            chapterId: selectedChapterId,
+            segmentId: seg.id,
+            config: ttsCfg,
+          });
+          if (saved.audio_file) {
+            const abs = await tauriApi.resolveWorkspaceFile(saved.audio_file);
+            nextAudioUrls[seg.id] = `${toAssetUrl(abs)}?t=${Date.now()}`;
+          }
+        }
+        updatedMap[seg.id] = saved;
+      }
+      setSegments((prev) => prev.map((s) => updatedMap[s.id] ?? s));
+      setAudioUrls(nextAudioUrls);
+      setDirtyIds((prev) => {
+        const next = { ...prev };
+        for (const seg of toUpdate) next[seg.id] = false;
+        return next;
+      });
+      setNotice(
+        regenTts
+          ? `Đã thay thế “${findText}” → “${replaceText}” và tạo lại TTS cho ${toUpdate.length} đoạn (giữ nguyên cache các đoạn còn lại).`
+          : `Đã thay thế “${findText}” → “${replaceText}” trên ${toUpdate.length} đoạn.`
+      );
+    } catch (err) {
+      setNotice(`Lỗi thay thế hàng loạt: ${String(err)}`);
+    } finally {
+      setBatchReplacing(false);
+    }
+  };
+
+  const findNextPlayable = (fromIdx: number, step: 1 | -1 = 1): number | null => {
+    for (let i = fromIdx; i >= 0 && i < segments.length; i += step) {
+      const seg = segments[i];
+      if (seg && seg.audio_file && !dirtyIds[seg.id] && audioUrls[seg.id]) {
+        return i;
+      }
+    }
+    return null;
+  };
+
+  const stopPlayAll = () => {
+    if (playAllAudioRef.current) {
+      playAllAudioRef.current.pause();
+      playAllAudioRef.current.removeAttribute("src");
+    }
+    setPlayingIdx(null);
+    setPlayPaused(false);
+  };
+
+  const startPlayFrom = (idx: number) => {
+    const nextIdx = findNextPlayable(idx, 1);
+    if (nextIdx === null) {
+      setNotice("Chưa có đoạn nào từ vị trí này có file audio TTS sẵn sàng để phát.");
+      stopPlayAll();
+      return;
+    }
+    setPlayingIdx(nextIdx);
+    setPlayPaused(false);
+  };
+
+  useEffect(() => {
+    stopPlayAll();
+  }, [selectedChapterId]);
+
+  useEffect(() => {
+    const el = playAllAudioRef.current;
+    if (!el) return;
+    el.playbackRate = playbackRate;
+  }, [playbackRate]);
+
+  useEffect(() => {
+    const el = playAllAudioRef.current;
+    if (playingIdx === null || !el) return;
+    const seg = segments[playingIdx];
+    const src = seg ? audioUrls[seg.id] : undefined;
+    if (!seg || !src) {
+      const next = findNextPlayable(playingIdx + 1, 1);
+      if (next !== null) setPlayingIdx(next);
+      else stopPlayAll();
+      return;
+    }
+    document
+      .getElementById(`seg-card-${seg.id}`)
+      ?.scrollIntoView({ behavior: "smooth", block: "center" });
+    el.src = src;
+    el.playbackRate = playbackRate;
+    if (!playPaused) {
+      el.play().catch(() => {});
+    }
+  }, [playingIdx]);
+
+  const togglePausePlayAll = () => {
+    const el = playAllAudioRef.current;
+    if (!el || playingIdx === null) return;
+    if (playPaused) {
+      el.play().catch(() => {});
+      setPlayPaused(false);
+    } else {
+      el.pause();
+      setPlayPaused(true);
+    }
+  };
+
+  const jumpAndEditCurrentPlaying = () => {
+    if (playingIdx === null) return;
+    const seg = segments[playingIdx];
+    stopPlayAll();
+    if (!seg) return;
+    const textarea = document.querySelector<HTMLTextAreaElement>(
+      `#seg-card-${seg.id} textarea`
+    );
+    textarea?.scrollIntoView({ behavior: "smooth", block: "center" });
+    textarea?.focus();
+  };
+
   if (!selectedChapterId) {
     return (
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-6 text-xs text-zinc-400">
@@ -467,6 +645,186 @@ function ScriptChapterView() {
         </div>
       )}
 
+      {/* Find & Replace + Continuous Play-All Review Toolbar */}
+      {segments.length > 0 && (
+        <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 text-xs">
+          <audio
+            ref={playAllAudioRef}
+            onEnded={() => {
+              if (playingIdx === null) return;
+              const next = findNextPlayable(playingIdx + 1, 1);
+              if (next !== null) setPlayingIdx(next);
+              else stopPlayAll();
+            }}
+            className="hidden"
+          />
+
+          {/* Continuous Play-All Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              {playingIdx === null ? (
+                <button
+                  type="button"
+                  disabled={working || Object.keys(audioUrls).length === 0}
+                  onClick={() => startPlayFrom(0)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  Nghe thông suốt cả chương (Play All)
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={togglePausePlayAll}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 font-semibold text-zinc-950 hover:bg-amber-400"
+                  >
+                    {playPaused ? (
+                      <Play className="h-3.5 w-3.5 fill-current" />
+                    ) : (
+                      <Pause className="h-3.5 w-3.5" />
+                    )}
+                    {playPaused ? "Tiếp tục" : "Tạm dừng"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={playingIdx <= 0}
+                    onClick={() => {
+                      const prev = findNextPlayable(playingIdx - 1, -1);
+                      if (prev !== null) setPlayingIdx(prev);
+                    }}
+                    className="rounded border border-zinc-700 bg-zinc-950 p-1.5 text-zinc-200 hover:bg-zinc-800 disabled:opacity-30"
+                    title="Đoạn trước"
+                  >
+                    <SkipBack className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={playingIdx >= segments.length - 1}
+                    onClick={() => {
+                      const next = findNextPlayable(playingIdx + 1, 1);
+                      if (next !== null) setPlayingIdx(next);
+                    }}
+                    className="rounded border border-zinc-700 bg-zinc-950 p-1.5 text-zinc-200 hover:bg-zinc-800 disabled:opacity-30"
+                    title="Đoạn tiếp theo"
+                  >
+                    <SkipForward className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={stopPlayAll}
+                    className="rounded border border-zinc-700 bg-zinc-950 p-1.5 text-red-300 hover:bg-red-500/20"
+                    title="Dừng phát"
+                  >
+                    <Square className="h-3.5 w-3.5" />
+                  </button>
+                  <span className="rounded bg-emerald-500/15 px-2.5 py-1 font-mono font-semibold text-emerald-300">
+                    Đang đọc Đoạn #{playingIdx + 1}/{segments.length}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={jumpAndEditCurrentPlaying}
+                    className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 font-medium text-indigo-200 hover:bg-indigo-500/25"
+                  >
+                    <Edit3 className="h-3 w-3" />
+                    Dừng &amp; sửa ngay đoạn này
+                  </button>
+                </>
+              )}
+            </div>
+
+            <label className="flex items-center gap-1.5 text-zinc-400">
+              <span>Tốc độ nghe duyệt:</span>
+              <select
+                value={playbackRate}
+                onChange={(e) => setPlaybackRate(Number(e.target.value))}
+                className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-zinc-100"
+              >
+                {[1, 1.25, 1.5, 1.75, 2].map((r) => (
+                  <option key={r} value={r}>
+                    {r}x
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          {/* Find & Replace Bar */}
+          <div className="grid items-end gap-2 border-t border-zinc-800 pt-3 sm:grid-cols-12">
+            <label className="space-y-1 text-zinc-400 sm:col-span-3">
+              <span className="inline-flex items-center gap-1">
+                <Search className="h-3 w-3" />
+                Tìm từ / tên / xưng hô
+              </span>
+              <input
+                value={findText}
+                disabled={working}
+                onChange={(e) => setFindText(e.target.value)}
+                placeholder="vd: Lâm Phong"
+                className={inputClass}
+              />
+            </label>
+            <label className="space-y-1 text-zinc-400 sm:col-span-3">
+              <span className="inline-flex items-center gap-1">
+                <Replace className="h-3 w-3" />
+                Thay bằng
+              </span>
+              <input
+                value={replaceText}
+                disabled={working}
+                onChange={(e) => setReplaceText(e.target.value)}
+                placeholder="vd: Diệp Phàm"
+                className={inputClass}
+              />
+            </label>
+            <div className="flex flex-wrap items-center gap-2 sm:col-span-6">
+              <label className="flex items-center gap-1.5 text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={caseSensitive}
+                  onChange={(e) => setCaseSensitive(e.target.checked)}
+                  className="accent-indigo-500"
+                />
+                Hoa/thường
+              </label>
+              {findText.trim() && (
+                <span className="rounded bg-zinc-800 px-2 py-1 font-mono text-indigo-300">
+                  Khớp {matchingSegmentIndices.length} đoạn
+                </span>
+              )}
+              <button
+                type="button"
+                disabled={working || !findText.trim() || matchingSegmentIndices.length === 0}
+                onClick={() => handleReplaceAll(false)}
+                className="rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
+              >
+                Thay &amp; Lưu ({matchingSegmentIndices.length})
+              </button>
+              <button
+                type="button"
+                disabled={
+                  working ||
+                  !findText.trim() ||
+                  matchingSegmentIndices.length === 0 ||
+                  !voiceAvailable ||
+                  mustRegenerate
+                }
+                onClick={() => handleReplaceAll(true)}
+                className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-2 font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
+                title="Chỉ tạo lại TTS cho đúng những đoạn vừa bị đổi chữ"
+              >
+                {batchReplacing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Mic className="h-3.5 w-3.5" />
+                )}
+                Thay &amp; Tạo lại TTS ({matchingSegmentIndices.length})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Script segments */}
       <div className="space-y-3">
         {segments.length === 0 ? (
@@ -476,8 +834,15 @@ function ScriptChapterView() {
         ) : (
           segments.map((seg, idx) => (
             <div
+              id={`seg-card-${seg.id}`}
               key={seg.id}
-              className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4"
+              className={`rounded-xl border p-4 transition-colors ${
+                playingIdx === idx
+                  ? "border-emerald-500 bg-emerald-500/10 ring-2 ring-emerald-400/50"
+                  : matchingSegmentIndices.includes(idx)
+                    ? "border-indigo-500/60 bg-indigo-500/5"
+                    : "border-zinc-800 bg-zinc-900/50"
+              }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs">
@@ -501,6 +866,18 @@ function ScriptChapterView() {
                 </div>
 
                 <div className="flex items-center gap-1">
+                  {seg.audio_file && !dirtyIds[seg.id] && audioUrls[seg.id] && (
+                    <button
+                      type="button"
+                      onClick={() => startPlayFrom(idx)}
+                      disabled={working}
+                      className="inline-flex items-center gap-1 rounded bg-zinc-800 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-700 disabled:opacity-40"
+                      title="Nghe thông suốt bắt đầu từ đoạn này"
+                    >
+                      <Play className="h-3 w-3 fill-current text-emerald-400" />
+                      Phát từ đây
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => handleSynthesizeSegmentTts(seg)}

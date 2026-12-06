@@ -517,3 +517,31 @@ pub async fn ensure_chapter_thumbnails(
     .await?;
     Ok(())
 }
+
+pub async fn ensure_compilation_thumbnails(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    compilation_id: &str,
+) -> Result<()> {
+    let editor = get_compilation_thumbnails(pool, ws, compilation_id).await?;
+    if let Some(set) = editor.generated {
+        if !PathBuf::from(&set.primary_abs_path).is_file() {
+            let compilation = crate::compilation::get_compilation(pool, compilation_id).await?;
+            let comp_dir = crate::compilation::compilation_dir(pool, ws, &compilation).await?;
+            save_selection(&comp_dir, &set)?;
+        }
+        return Ok(());
+    }
+    generate_compilation_thumbnails(
+        pool,
+        ws,
+        engine,
+        compilation_id,
+        &editor.title,
+        &editor.badge,
+        &[],
+    )
+    .await?;
+    Ok(())
+}

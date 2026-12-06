@@ -60,7 +60,9 @@ use pipeline_core::shorts::{
 };
 use pipeline_core::library;
 use pipeline_core::models::{
-    AutoRun, ChapterOverview, SeriesTrigger, SeriesTriggerConfig, TriggerCheckResult,
+    AutoRun, BatchImportResult, BatchLocalChapterInput, BatchWebChapterInput, ChapterOverview,
+    DiscoveredLocalChapter, DiscoveredWebChapter, SeriesTrigger, SeriesTriggerConfig,
+    TriggerCheckResult,
 };
 use pipeline_core::render::{
     detect_ffmpeg_capabilities, render_chapter_video as core_render_video,
@@ -84,7 +86,8 @@ use pipeline_core::workspace::sha256_hex;
 use pipeline_core::youtube::auth::YoutubeStatus;
 use pipeline_core::youtube::upload::{BatchShortPublishResult, YoutubeUploadResult};
 use pipeline_core::youtube::{
-    ChapterShortsPublishState, PublishDocument, PublishState, ShortPublishDraftInput,
+    ChapterShortsPublishState, Privacy as YoutubePrivacy, PublishDocument, PublishState,
+    ShortPublishDraftInput, YoutubePlaylist,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -513,6 +516,217 @@ async fn delete_chapter_page(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn crop_chapter_page(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    page_id: String,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<Page>, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::image_ops::crop_page_keep_box(
+        &ctx.pool,
+        &ctx.workspace,
+        &chapter_id,
+        &page_id,
+        x,
+        y,
+        width,
+        height,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    db_list_pages(&ctx.pool, &chapter_id, ctx.workspace.root())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cut_chapter_page_band(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    page_id: String,
+    y_start: u32,
+    y_end: u32,
+) -> Result<Vec<Page>, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::image_ops::cut_page_vertical_band(
+        &ctx.pool,
+        &ctx.workspace,
+        &chapter_id,
+        &page_id,
+        y_start,
+        y_end,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    db_list_pages(&ctx.pool, &chapter_id, ctx.workspace.root())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn restore_chapter_page_original(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    page_id: String,
+) -> Result<Vec<Page>, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::image_ops::restore_page_original(
+        &ctx.pool,
+        &ctx.workspace,
+        &chapter_id,
+        &page_id,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    db_list_pages(&ctx.pool, &chapter_id, ctx.workspace.root())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn has_chapter_page_backup(
+    state: State<'_, AppState>,
+    page_id: String,
+) -> Result<bool, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::image_ops::has_page_original_backup(&ctx.pool, &ctx.workspace, &page_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn batch_crop_chapter_pages(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    page_ids: Vec<String>,
+    x_pct: f64,
+    y_pct: f64,
+    w_pct: f64,
+    h_pct: f64,
+) -> Result<Vec<Page>, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::image_ops::batch_crop_pages_pct(
+        &ctx.pool,
+        &ctx.workspace,
+        &chapter_id,
+        &page_ids,
+        x_pct,
+        y_pct,
+        w_pct,
+        h_pct,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    db_list_pages(&ctx.pool, &chapter_id, ctx.workspace.root())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn batch_cut_chapter_pages_band(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    page_ids: Vec<String>,
+    y_start_pct: f64,
+    y_end_pct: f64,
+) -> Result<Vec<Page>, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::image_ops::batch_cut_pages_band_pct(
+        &ctx.pool,
+        &ctx.workspace,
+        &chapter_id,
+        &page_ids,
+        y_start_pct,
+        y_end_pct,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    db_list_pages(&ctx.pool, &chapter_id, ctx.workspace.root())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn discover_web_chapters(
+    url: String,
+    link_filter: Option<String>,
+) -> Result<Vec<DiscoveredWebChapter>, String> {
+    pipeline_core::web_import::discover_web_chapters(&url, link_filter.as_deref())
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn batch_import_chapters_from_url(
+    state: State<'_, AppState>,
+    series_id: String,
+    items: Vec<BatchWebChapterInput>,
+    url_filter: Option<String>,
+    min_dimension: Option<u32>,
+) -> Result<BatchImportResult, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::web_import::batch_import_web_chapters(
+        &ctx.pool,
+        &ctx.workspace,
+        &series_id,
+        &items,
+        url_filter.as_deref(),
+        min_dimension.unwrap_or(250),
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn discover_local_batch_chapters(
+    parent_path: String,
+) -> Result<Vec<DiscoveredLocalChapter>, String> {
+    tokio::task::spawn_blocking(move || {
+        pipeline_core::importer::discover_local_batch_chapters(&PathBuf::from(parent_path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn batch_import_chapters_from_path(
+    state: State<'_, AppState>,
+    series_id: String,
+    items: Vec<BatchLocalChapterInput>,
+) -> Result<BatchImportResult, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::importer::batch_import_local_chapters(
+        &ctx.pool,
+        &ctx.workspace,
+        &series_id,
+        &items,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn upload_compilation_to_google_drive(
+    state: State<'_, AppState>,
+    compilation_id: String,
+) -> Result<GoogleDriveUploadResult, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::gdrive::upload_compilation_to_drive(
+        &ctx.pool,
+        &ctx.workspace,
+        &ctx.job_engine,
+        &compilation_id,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
 // --- Phase 2: Panels, OCR & Inpainting ---
 
 #[tauri::command]
@@ -594,6 +808,26 @@ async fn restore_visual(
     pipeline_core::story::restore_visual(&ctx.pool, &chapter_id, &visual_id)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn exclude_visual(
+    state: State<'_, AppState>,
+    chapter_id: String,
+    page_id: String,
+    panel_id: Option<String>,
+    reason: Option<String>,
+) -> Result<Vec<pipeline_core::models::VisualDecision>, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::story::exclude_visual(
+        &ctx.pool,
+        &chapter_id,
+        &page_id,
+        panel_id.as_deref(),
+        reason.as_deref().unwrap_or(""),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1517,6 +1751,7 @@ async fn preview_uploaded_local_cleanup(
     state: State<'_, AppState>,
     chapter_id: Option<String>,
     include_render_cache: Option<bool>,
+    include_unuploaded: Option<bool>,
 ) -> Result<LocalCleanupPreview, String> {
     let ctx = state.get_or_init().await?;
     core_preview_drive_cleanup(
@@ -1524,6 +1759,7 @@ async fn preview_uploaded_local_cleanup(
         &ctx.workspace,
         chapter_id.as_deref(),
         include_render_cache.unwrap_or(true),
+        include_unuploaded.unwrap_or(false),
     )
     .await
     .map_err(|e| e.to_string())
@@ -1535,6 +1771,7 @@ async fn cleanup_uploaded_local_files(
     chapter_id: Option<String>,
     include_render_cache: Option<bool>,
     kind_filter: Option<String>,
+    include_unuploaded: Option<bool>,
 ) -> Result<LocalCleanupResult, String> {
     let ctx = state.get_or_init().await?;
     core_cleanup_drive_files(
@@ -1543,6 +1780,7 @@ async fn cleanup_uploaded_local_files(
         chapter_id.as_deref(),
         include_render_cache.unwrap_or(true),
         kind_filter.as_deref(),
+        include_unuploaded.unwrap_or(false),
     )
     .await
     .map_err(|e| e.to_string())
@@ -1824,6 +2062,46 @@ async fn publish_chapter_shorts_to_youtube(
     )
     .await
     .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn list_youtube_playlists(
+    state: State<'_, AppState>,
+) -> Result<Vec<YoutubePlaylist>, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::upload::list_playlists(&ctx.pool)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn create_youtube_playlist(
+    state: State<'_, AppState>,
+    title: String,
+    description: Option<String>,
+    privacy: Option<YoutubePrivacy>,
+) -> Result<YoutubePlaylist, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::upload::create_playlist(
+        &ctx.pool,
+        &title,
+        description.as_deref().unwrap_or(""),
+        privacy.unwrap_or(YoutubePrivacy::Public),
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn add_youtube_video_to_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    video_id: String,
+) -> Result<(), String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::youtube::upload::add_video_to_playlist(&ctx.pool, &playlist_id, &video_id)
+        .await
+        .map_err(|e| format!("{e:#}"))
 }
 
 // --- Automation: scheduled chapter checks and end-to-end production ---
@@ -2152,12 +2430,24 @@ pub fn run() {
             list_chapter_pages,
             reorder_chapter_pages,
             delete_chapter_page,
+            crop_chapter_page,
+            cut_chapter_page_band,
+            restore_chapter_page_original,
+            has_chapter_page_backup,
+            batch_crop_chapter_pages,
+            batch_cut_chapter_pages_band,
+            discover_web_chapters,
+            batch_import_chapters_from_url,
+            discover_local_batch_chapters,
+            batch_import_chapters_from_path,
+            upload_compilation_to_google_drive,
             list_page_panels,
             detect_page_panels,
             save_page_panels,
             filter_non_story_panels,
             list_visual_decisions,
             restore_visual,
+            exclude_visual,
             list_page_text_regions,
             detect_page_text,
             update_text_region,
@@ -2241,6 +2531,9 @@ pub fn run() {
             save_chapter_shorts_youtube_publish_documents,
             publish_short_to_youtube,
             publish_chapter_shorts_to_youtube,
+            list_youtube_playlists,
+            create_youtube_playlist,
+            add_youtube_video_to_playlist,
             list_jobs,
             cancel_job,
             retry_job,

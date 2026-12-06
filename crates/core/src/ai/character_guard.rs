@@ -1162,14 +1162,20 @@ pub fn validate_vision_characters(
                         panel.panel_id, matched.canonical_name, matched.appearance
                     ));
                 }
+                // Note: a character's name appearing inside spoken dialogue usually means the speaker
+                // is addressing or discussing that character, NOT being that character — only match if
+                // strong multi-trait appearance overlap (>= 3 distinct traits) confirms identity.
                 for cand in &prior_pool {
                     if bible.matches_text(cand, &d_norm, &d_folded)
                         && !cand.appearance.trim().is_empty()
-                        && appearance_overlap_score(speaker, &cand.appearance) > 0
+                        && appearance_overlap_score(speaker, &cand.appearance) >= 3
+                        && !panel.characters.iter().any(|c| {
+                            normalize_name(c) == normalize_name(&cand.canonical_name)
+                        })
                     {
                         let target = cand.id.as_deref().unwrap_or(&cand.canonical_name);
                         return Err(format!(
-                            "Người nói `{speaker}` ở khung {} khớp với nhân vật `{}` vừa xuất hiện trong lời thoại (id: `{target}`). Hãy dùng `{target}`.",
+                            "Người nói `{speaker}` ở khung {} khớp chặt ngoại hình với nhân vật `{}` (id: `{target}`). Hãy kiểm tra và dùng `{target}` nếu đúng là cùng một người.",
                             panel.panel_id, cand.canonical_name
                         ));
                     }

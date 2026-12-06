@@ -216,7 +216,7 @@ export function CleanView() {
     );
   }
 
-  const origUrl = toAssetUrl(currentPage.abs_path);
+  const origUrl = `${toAssetUrl(currentPage.abs_path)}?v=${encodeURIComponent(currentPage.hash)}`;
   const cleanUrl = cleanInfo?.clean_abs_path
     ? `${toAssetUrl(cleanInfo.clean_abs_path)}?v=${cleanCacheBust}`
     : null;

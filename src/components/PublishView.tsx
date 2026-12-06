@@ -10,6 +10,7 @@ import {
   type Compilation,
   type PublishDocument,
   type PublishState,
+  type YoutubePlaylist,
   type YoutubePrivacy,
   type YoutubeStatus,
   type YoutubeUploadRecord,
@@ -19,6 +20,7 @@ import { useAppStore, type JobUpdate } from "../store/useAppStore";
 import { CoverageNotice } from "./CoverageNotice";
 import { ShortsPublishPanel } from "./ShortsPublishPanel";
 import { ThumbnailPanel } from "./ThumbnailPanel";
+import { YoutubePlaylistField } from "./YoutubePlaylistField";
 
 const CATEGORIES = [
   { id: "24", label: "Giải trí" },
@@ -231,14 +233,18 @@ export function PublishView() {
 function TargetPublish({ target }: { target: PublishTarget }) {
   const isCompilation = target.kind === "compilation";
   const setActiveTab = useAppStore((s) => s.setActiveTab);
+  const seriesList = useAppStore((s) => s.seriesList);
+  const selectedSeriesId = useAppStore((s) => s.selectedSeriesId);
   const lastJobUpdate = useAppStore((s) => s.lastJobUpdate);
   const thumbnailSectionRef = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<PublishState | null>(null);
   const [account, setAccount] = useState<YoutubeStatus | null>(null);
+  const [playlists, setPlaylists] = useState<YoutubePlaylist[]>([]);
+  const [loadingPlaylists, setLoadingPlaylists] = useState(false);
   const [form, setForm] = useState<PublishDocument | null>(null);
   const [tagsText, setTagsText] = useState("");
   const [dirty, setDirty] = useState(false);
-  const [busy, setBusy] = useState<"save" | "suggest" | "publish" | "thumbnail" | null>(null);
+  const [busy, setBusy] = useState<"save" | "suggest" | "publish" | "thumbnail" | "playlist" | null>(null);
   const [progress, setProgress] = useState<JobUpdate | null>(null);
   const [allowDuplicate, setAllowDuplicate] = useState(false);
   const [result, setResult] = useState<YoutubeUploadResult | null>(null);
@@ -259,11 +265,33 @@ function TargetPublish({ target }: { target: PublishTarget }) {
     });
   }, [isCompilation, target.id]);
 
+  const loadPlaylists = useCallback(async (silent = true) => {
+    if (!isTauriRuntime()) return;
+    setLoadingPlaylists(true);
+    try {
+      setPlaylists(await tauriApi.listYoutubePlaylists());
+    } catch (error) {
+      if (!silent) {
+        setNotice(`Không tải được danh sách phát YouTube: ${String(error)}`);
+      }
+    } finally {
+      setLoadingPlaylists(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
     reload().catch((error) => setNotice(`Không tải được thông tin đăng video: ${String(error)}`));
-    tauriApi.getYoutubeStatus().then(setAccount).catch((error) => setNotice(String(error)));
-  }, [reload]);
+    tauriApi
+      .getYoutubeStatus()
+      .then((st) => {
+        setAccount(st);
+        if (st.connected) {
+          loadPlaylists(true);
+        }
+      })
+      .catch((error) => setNotice(String(error)));
+  }, [reload, loadPlaylists]);
 
   useEffect(() => {
     const matches = isCompilation
@@ -363,9 +391,13 @@ function TargetPublish({ target }: { target: PublishTarget }) {
 
   const handlePublish = async () => {
     const when = draft.publish_at ? `\nHẹn công khai lúc: ${new Date(draft.publish_at).toLocaleString("vi-VN")}` : "";
+    const chosenPlaylist = draft.playlist_id
+      ? playlists.find((p) => p.id === draft.playlist_id)?.title ?? draft.playlist_id
+      : null;
+    const playlistLine = chosenPlaylist ? `\nDanh sách phát: ${chosenPlaylist}` : "";
     const ok = await confirmDialog({
       title: isCompilation ? `Đăng video tập gộp (${target.label}) lên YouTube` : "Đăng video lên YouTube",
-      message: `Kênh: ${account?.channel?.title ?? ""}\nTiêu đề: ${draft.title}\nChế độ: ${PRIVACY_LABELS[draft.privacy]}${when}${allowDuplicate ? "\n\nBạn đang cho phép đăng thêm một bản trùng." : ""}`,
+      message: `Kênh: ${account?.channel?.title ?? ""}\nTiêu đề: ${draft.title}\nChế độ: ${PRIVACY_LABELS[draft.privacy]}${playlistLine}${when}${allowDuplicate ? "\n\nBạn đang cho phép đăng thêm một bản trùng." : ""}`,
       confirmLabel: "Đăng",
     });
     if (!ok) return;
@@ -409,6 +441,23 @@ function TargetPublish({ target }: { target: PublishTarget }) {
     }
   };
 
+  const handleAddToPlaylist = async (videoId: string) => {
+    const playlistId = form.playlist_id?.trim();
+    if (!playlistId) return;
+    setBusy("playlist");
+    setNotice(null);
+    try {
+      await tauriApi.addYoutubeVideoToPlaylist(playlistId, videoId);
+      const plTitle = playlists.find((p) => p.id === playlistId)?.title ?? playlistId;
+      setNotice(`Đã thêm video vào danh sách phát “${plTitle}”.`);
+    } catch (error) {
+      setNotice(`Chưa thêm được vào danh sách phát: ${String(error)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const seriesName = seriesList.find((s) => s.id === selectedSeriesId)?.name ?? "";
   const open = (url: string) => openUrl(url).catch((error) => setNotice(String(error)));
   const watchUrl = (id: string) => `https://www.youtube.com/watch?v=${id}`;
   const studioUrl = (id: string) => `https://studio.youtube.com/video/${id}/edit`;
@@ -480,6 +529,20 @@ function TargetPublish({ target }: { target: PublishTarget }) {
               </select>
             </label>
           </div>
+          <YoutubePlaylistField
+            playlists={playlists}
+            loading={loadingPlaylists}
+            connected={!!account?.connected}
+            value={form.playlist_id}
+            disabled={locked}
+            defaultNewTitle={seriesName}
+            onChange={(playlistId) => change({ playlist_id: playlistId })}
+            onRefresh={() => loadPlaylists(false)}
+            onPlaylistCreated={(created) =>
+              setPlaylists((prev) => [created, ...prev.filter((p) => p.id !== created.id)])
+            }
+            onError={(msg) => setNotice(msg)}
+          />
           {form.privacy === "private" && (
             <label className="block space-y-1 text-zinc-400">
               <span>Hẹn giờ công khai (để trống nếu giữ riêng tư)</span>
@@ -589,7 +652,10 @@ function TargetPublish({ target }: { target: PublishTarget }) {
             )}
             {result && (
               <div className="space-y-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-emerald-200">
-                <p className="font-semibold">{result.resumed ? "Đã tải xong phần còn lại." : "Đã đăng video."} YouTube có thể cần thêm thời gian để xử lý.</p>
+                <p className="font-semibold">
+                  {result.resumed ? "Đã tải xong phần còn lại." : "Đã đăng video."}
+                  {result.playlist_added ? " Đã thêm vào danh sách phát." : ""} YouTube có thể cần thêm thời gian để xử lý.
+                </p>
                 <div className="flex flex-wrap gap-3">
                   <button type="button" className={linkClass} onClick={() => open(result.watch_url)}>Xem video<ExternalLink className="h-3 w-3" /></button>
                   <button type="button" className={linkClass} onClick={() => open(result.studio_url)}>Mở YouTube Studio<ExternalLink className="h-3 w-3" /></button>
@@ -618,6 +684,16 @@ function TargetPublish({ target }: { target: PublishTarget }) {
                       <button type="button" disabled={locked || !state.thumbnail_abs_path || !account?.connected} className="text-indigo-300 hover:text-indigo-100 disabled:opacity-40" onClick={() => handleThumbnail(upload.video_id!)}>
                         {upload.thumbnail_set ? "Cập nhật thumbnail" : "Đặt thumbnail"}
                       </button>
+                      {form.playlist_id && (
+                        <button
+                          type="button"
+                          disabled={locked || !account?.connected}
+                          className="text-indigo-300 hover:text-indigo-100 disabled:opacity-40"
+                          onClick={() => handleAddToPlaylist(upload.video_id!)}
+                        >
+                          Thêm vào playlist đang chọn
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>

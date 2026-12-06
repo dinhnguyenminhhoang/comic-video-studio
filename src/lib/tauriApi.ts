@@ -95,6 +95,15 @@ export interface LanguageStyle {
   avoid: string;
 }
 export type VideoResolution = "uhd4k" | "qhd2k" | "fhd1080p";
+export type YoutubeScheduleMode = "immediate" | "interval_hours" | "daily_slots";
+
+export interface AutoCropConfig {
+  enabled: boolean;
+  first_page_top_pct: number;
+  last_page_bottom_pct: number;
+  all_pages_top_pct: number;
+  all_pages_bottom_pct: number;
+}
 
 export interface AutomationSettings {
   split_panels: boolean;
@@ -111,8 +120,28 @@ export interface AutomationSettings {
   logo_opacity: number;
   upload_drive: boolean;
   overlap_chapters?: boolean;
+  upload_youtube?: boolean;
+  upload_youtube_shorts?: boolean;
+  youtube_ai_metadata?: boolean;
+  youtube_privacy?: YoutubePrivacy;
+  youtube_category_id?: string;
+  youtube_playlist_id?: string | null;
+  youtube_made_for_kids?: boolean;
+  youtube_notify_subscribers?: boolean;
+  youtube_schedule_mode?: YoutubeScheduleMode;
+  youtube_schedule_interval_hours?: number;
+  youtube_daily_slots?: string;
+  auto_crop?: AutoCropConfig;
 }
 export type TriggerMode = "list" | "template";
+export interface TriggerSource {
+  enabled: boolean;
+  label: string;
+  mode: TriggerMode;
+  source_url: string;
+  link_filter: string;
+  image_filter: string;
+}
 export interface SeriesTriggerConfig {
   series_id: string;
   enabled: boolean;
@@ -120,6 +149,7 @@ export interface SeriesTriggerConfig {
   source_url: string;
   link_filter: string;
   image_filter: string;
+  sources?: TriggerSource[];
   min_dimension: number;
   min_pages: number;
   interval_minutes: number;
@@ -385,6 +415,7 @@ export interface Chapter {
   script_story_revision: number;
   page_count: number;
   target_minutes: number | null;
+  youtube_uploaded?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -407,6 +438,8 @@ export interface ChapterOverview {
   video_540p: string | null;
   /** Final video resolution label ("4K", "2K", "1080p"); null when unknown. */
   video_final_label?: string | null;
+  /** Latest completed YouTube video ID if uploaded. */
+  youtube_video_id?: string | null;
 }
 
 export interface PageItem {
@@ -672,6 +705,13 @@ export interface YoutubeStatus {
 
 export type YoutubePrivacy = "private" | "unlisted" | "public";
 
+export interface YoutubePlaylist {
+  id: string;
+  title: string;
+  privacy: string;
+  item_count: number;
+}
+
 export interface PublishDocument {
   title: string;
   description: string;
@@ -683,6 +723,7 @@ export interface PublishDocument {
   contains_synthetic_media: boolean;
   notify_subscribers: boolean;
   upload_thumbnail: boolean;
+  playlist_id?: string | null;
 }
 
 export interface YoutubeUploadRecord {
@@ -710,6 +751,7 @@ export interface YoutubeUploadResult {
   studio_url: string;
   privacy: string;
   thumbnail_set: boolean;
+  playlist_added?: boolean;
   warnings: string[];
   resumed: boolean;
 }
@@ -772,6 +814,42 @@ export interface ImportChapterResult {
   skipped_duplicates: number;
   failed_downloads: number;
   pages: PageItem[];
+}
+
+export interface DiscoveredWebChapter {
+  number: number;
+  number_text: string;
+  url: string;
+}
+
+export interface BatchWebChapterInput {
+  number: string;
+  url: string;
+}
+
+export interface DiscoveredLocalChapter {
+  number: string;
+  name: string;
+  path: string;
+  image_count: number;
+}
+
+export interface BatchLocalChapterInput {
+  number: string;
+  path: string;
+}
+
+export interface BatchImportChapterOutcome {
+  number: string;
+  ok: boolean;
+  page_count: number;
+  error: string | null;
+}
+
+export interface BatchImportResult {
+  succeeded: number;
+  failed: number;
+  items: BatchImportChapterOutcome[];
 }
 
 export interface JobRecord {
@@ -882,6 +960,55 @@ export const tauriApi = {
     invoke<PageItem[]>("reorder_chapter_pages", { chapterId, orderedPageIds }),
   deleteChapterPage: (chapterId: string, pageId: string) =>
     invoke<PageItem[]>("delete_chapter_page", { chapterId, pageId }),
+  cropChapterPage: (params: {
+    chapterId: string;
+    pageId: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }) => invoke<PageItem[]>("crop_chapter_page", params),
+  cutChapterPageBand: (params: {
+    chapterId: string;
+    pageId: string;
+    yStart: number;
+    yEnd: number;
+  }) => invoke<PageItem[]>("cut_chapter_page_band", params),
+  restoreChapterPageOriginal: (chapterId: string, pageId: string) =>
+    invoke<PageItem[]>("restore_chapter_page_original", { chapterId, pageId }),
+  hasChapterPageBackup: (pageId: string) =>
+    invoke<boolean>("has_chapter_page_backup", { pageId }),
+  batchCropChapterPages: (params: {
+    chapterId: string;
+    pageIds: string[];
+    xPct: number;
+    yPct: number;
+    wPct: number;
+    hPct: number;
+  }) => invoke<PageItem[]>("batch_crop_chapter_pages", params),
+  batchCutChapterPagesBand: (params: {
+    chapterId: string;
+    pageIds: string[];
+    yStartPct: number;
+    yEndPct: number;
+  }) => invoke<PageItem[]>("batch_cut_chapter_pages_band", params),
+  discoverWebChapters: (url: string, linkFilter?: string | null) =>
+    invoke<DiscoveredWebChapter[]>("discover_web_chapters", {
+      url,
+      linkFilter: linkFilter ?? null,
+    }),
+  batchImportChaptersFromUrl: (params: {
+    seriesId: string;
+    items: BatchWebChapterInput[];
+    urlFilter?: string | null;
+    minDimension?: number;
+  }) => invoke<BatchImportResult>("batch_import_chapters_from_url", params),
+  discoverLocalBatchChapters: (parentPath: string) =>
+    invoke<DiscoveredLocalChapter[]>("discover_local_batch_chapters", { parentPath }),
+  batchImportChaptersFromPath: (params: {
+    seriesId: string;
+    items: BatchLocalChapterInput[];
+  }) => invoke<BatchImportResult>("batch_import_chapters_from_path", params),
   listPagePanels: (pageId: string) =>
     invoke<PanelRecord[]>("list_page_panels", { pageId }),
   detectPagePanels: (pageId: string, readingDir: ReadingDirection) =>
@@ -894,6 +1021,8 @@ export const tauriApi = {
     invoke<VisualDecision[]>("list_visual_decisions", { chapterId }),
   restoreVisual: (chapterId: string, visualId: string) =>
     invoke<VisualDecision[]>("restore_visual", { chapterId, visualId }),
+  excludeVisual: (chapterId: string, pageId: string, panelId?: string | null, reason?: string) =>
+    invoke<VisualDecision[]>("exclude_visual", { chapterId, pageId, panelId: panelId ?? null, reason: reason ?? "" }),
   listPageTextRegions: (pageId: string) =>
     invoke<TextRegionRecord[]>("list_page_text_regions", { pageId }),
   detectPageText: (pageId: string, lang: string) =>
@@ -1076,6 +1205,8 @@ export const tauriApi = {
     preview540p: boolean;
     filePath?: string | null;
   }) => invoke<GoogleDriveUploadResult>("upload_chapter_to_google_drive", params),
+  uploadCompilationToGoogleDrive: (compilationId: string) =>
+    invoke<GoogleDriveUploadResult>("upload_compilation_to_google_drive", { compilationId }),
   uploadChapterShortsToDrive: (params: {
     chapterId: string;
     clipIds?: string[] | null;
@@ -1086,11 +1217,13 @@ export const tauriApi = {
   previewUploadedLocalCleanup: (params?: {
     chapterId?: string | null;
     includeRenderCache?: boolean;
+    includeUnuploaded?: boolean;
   }) => invoke<LocalCleanupPreview>("preview_uploaded_local_cleanup", params ?? {}),
   cleanupUploadedLocalFiles: (params?: {
     chapterId?: string | null;
     includeRenderCache?: boolean;
     kindFilter?: string | null;
+    includeUnuploaded?: boolean;
   }) => invoke<LocalCleanupResult>("cleanup_uploaded_local_files", params ?? {}),
   getSeriesTrigger: (seriesId: string) =>
     invoke<SeriesTrigger | null>("get_series_trigger", { seriesId }),
@@ -1176,6 +1309,19 @@ export const tauriApi = {
       clipIds,
       allowDuplicate,
     }),
+  listYoutubePlaylists: () => invoke<YoutubePlaylist[]>("list_youtube_playlists"),
+  createYoutubePlaylist: (params: {
+    title: string;
+    description?: string | null;
+    privacy?: YoutubePrivacy | null;
+  }) =>
+    invoke<YoutubePlaylist>("create_youtube_playlist", {
+      title: params.title,
+      description: params.description ?? null,
+      privacy: params.privacy ?? null,
+    }),
+  addYoutubeVideoToPlaylist: (playlistId: string, videoId: string) =>
+    invoke<void>("add_youtube_video_to_playlist", { playlistId, videoId }),
   cancelJob: (jobId: string) => invoke<boolean>("cancel_job", { jobId }),
   retryJob: (jobId: string) => invoke<boolean>("retry_job", { jobId }),
   subscribeJobs: async (onMessage: (evt: JobProgressEvent) => void) => {
