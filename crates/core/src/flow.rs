@@ -46,6 +46,37 @@ pub async fn generate_script_with_speech(
         .into_iter()
         .map(|s| s.id)
         .collect();
+    // In Agent Handoff mode, finish all script handoff answers BEFORE starting TTS synthesis
+    // so pending script units exit in milliseconds instead of spawning stale TTS jobs.
+    if crate::ai::handoff::is_active() {
+        run_generate_script_configured(
+            pool,
+            ws,
+            engine,
+            chapter_id,
+            target_minutes,
+            mode,
+            confirm_mode_change,
+            Some(tts),
+        )
+        .await?;
+        let writing = Writing::default();
+        writing.succeeded.store(true, Ordering::Relaxed);
+        writing.finished.cancel();
+        let speech_error =
+            speak_segments(pool, ws, engine, chapter_id, tts, &earlier, &writing).await;
+        let segments = list_script_segments(pool, chapter_id).await?;
+        let silent = segments.iter().filter(|s| s.audio_file.is_none()).count();
+        if silent > 0 {
+            let reason = speech_error.unwrap_or_else(|| "không rõ lý do".into());
+            return Err(anyhow!(
+                "Kịch bản đã xong nhưng còn {silent}/{} đoạn chưa có giọng đọc: {reason}\nBấm “Tạo TTS cả chương” để làm tiếp phần còn thiếu.",
+                segments.len()
+            ));
+        }
+        return Ok(segments);
+    }
+
     let writing = Writing::default();
     let script = async {
         let result = run_generate_script_configured(

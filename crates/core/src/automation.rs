@@ -38,6 +38,37 @@ pub const SOURCE_TRIGGER: &str = "trigger";
 const IDLE_WAIT: Duration = Duration::from_secs(5);
 const SCHEDULER_TICK: Duration = Duration::from_secs(30);
 const INPAINT_TILE: u32 = 1024;
+/// Run steps after the story memory of a chapter is written (`produce_chapter` sets "script"
+/// only once `run_vision_translate_chapter` has returned). With `overlap_chapters`, the next
+/// chapter of the series may start while a run is in one of these.
+const AFTER_MEMORY_STEPS: &str =
+    "'script', 'tts', 'timeline', 'render', 'shorts', 'upload', 'youtube'";
+
+/// SQL condition: the series of `series_id` has no running chapter that blocks a queued one.
+/// Without overlap nothing may be running. With `overlap_chapters` (project automation
+/// settings), a running chapter that has finished its AI steps and has a current story memory
+/// does not block, and at most one chapter is in that later phase, so two run at most.
+fn series_free(series_id: &str) -> String {
+    let overlap = format!(
+        "COALESCE((SELECT json_extract(project_settings_json, '$.automation.overlap_chapters') FROM series WHERE id = {series_id}), 0) = 1"
+    );
+    format!(
+        "NOT EXISTS (
+           SELECT 1 FROM auto_runs busy JOIN chapters bc ON bc.id = busy.chapter_id
+           WHERE busy.status = 'running' AND bc.series_id = {series_id}
+             AND NOT ({overlap} AND busy.step IN ({AFTER_MEMORY_STEPS})
+                      AND EXISTS (SELECT 1 FROM story_memories m WHERE m.chapter_id = busy.chapter_id AND m.stale = 0))
+         )
+         AND (SELECT COUNT(*) FROM auto_runs busy JOIN chapters bc ON bc.id = busy.chapter_id
+              WHERE busy.status = 'running' AND bc.series_id = {series_id}) < CASE WHEN {overlap} THEN 2 ELSE 1 END"
+    )
+}
+const AGENT_RUN_INTERRUPTED: &str =
+    "Lần chạy bằng agent bị ngắt giữa chừng. Chạy lại `pipeline-cli produce` để làm tiếp.";
+/// `settings` key prefix, followed by a run ID, that marks a run made by `produce_chapter_now`.
+/// A key rather than a column or table: a schema change would stop app builds that predate it
+/// from opening the database.
+const AGENT_RUN_KEY: &str = "agent_run:";
 
 const SELECT_RUNS: &str = "SELECT r.id, r.chapter_id, r.source, r.status, r.step, r.detail, r.fresh_rebuild, r.error, r.warnings_json, r.video_path, r.created_at, r.started_at, r.finished_at, c.number AS chapter_number, s.id AS series_id, s.name AS series_name FROM auto_runs r JOIN chapters c ON c.id = r.chapter_id JOIN series s ON s.id = c.series_id";
 
@@ -151,10 +182,28 @@ pub(crate) async fn insert_run_with_options(
 }
 
 /// Puts runs interrupted by closing the app back in the queue; finished steps are not redone.
+/// An interrupted agent run is marked failed instead: queued, the app would send its AI
+/// requests to the provider. `pipeline-cli produce` resumes it.
 pub async fn recover_interrupted_runs(pool: &SqlitePool) -> Result<u64> {
+    recover_interrupted_agent_runs(pool).await?;
     let result = sqlx::query(
         "UPDATE auto_runs SET status = 'queued', started_at = NULL WHERE status = 'running'",
     )
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Marks agent runs left `running` by a process that stopped as failed, so that
+/// `produce_chapter_now` can continue them. Only for when no agent process is running.
+pub async fn recover_interrupted_agent_runs(pool: &SqlitePool) -> Result<u64> {
+    let result = sqlx::query(
+        "UPDATE auto_runs SET status = 'failed', error = ?, finished_at = datetime('now')
+         WHERE status = 'running'
+           AND EXISTS (SELECT 1 FROM settings s WHERE s.key = ? || auto_runs.id)",
+    )
+    .bind(AGENT_RUN_INTERRUPTED)
+    .bind(AGENT_RUN_KEY)
     .execute(pool)
     .await?;
     Ok(result.rows_affected())
@@ -230,6 +279,8 @@ async fn preflight(pool: &SqlitePool, chapter: &Chapter, series: &Series) -> Res
     crate::project::validate_tts(&project.tts)?;
 
     let settings = load_settings(pool).await?;
+    // With Agent Handoff no request reaches the provider, so its key is not needed.
+    let handoff = crate::ai::handoff::handoff_dir()?.is_some();
     let narration = chapter.audio_mode.unwrap_or(series.audio_mode) == AudioMode::Narration;
     let mut tasks = vec!["vision_scene", "translate"];
     if narration {
@@ -245,7 +296,9 @@ async fn preflight(pool: &SqlitePool, chapter: &Chapter, series: &Series) -> Res
             })?;
         let connection = settings.task_connection(profile)?;
         ensure!(
-            get_provider_api_key(connection.provider, connection.custom_provider_id)?.is_some(),
+            handoff
+                || get_provider_api_key(connection.provider, connection.custom_provider_id)?
+                    .is_some(),
             "Chưa cấu hình API key cho tác vụ '{task}'."
         );
     }
@@ -575,6 +628,7 @@ pub async fn reset_chapter_for_fresh_rebuild(
 }
 
 /// Runs every remaining step of a chapter and returns the 1080p video path.
+#[allow(clippy::too_many_arguments)]
 async fn produce_chapter(
     ws: &Workspace,
     engine: &JobEngine,
@@ -582,6 +636,7 @@ async fn produce_chapter(
     confirm_overwrite: bool,
     fresh_rebuild: bool,
     previous_step: &str,
+    uploads: bool,
     progress: &mut Progress<'_>,
 ) -> Result<String> {
     let pool = progress.pool;
@@ -646,6 +701,24 @@ async fn produce_chapter(
     progress.step("timeline", "Dựng timeline").await?;
     prepare_timeline(ws, chapter_id, &project.automation, needs_reset, progress).await?;
 
+    // In Agent Handoff mode, emit any AI `shorts_plan` request BEFORE spending minutes rendering
+    // the 4K main video so `final_1080p.mp4` never has to be re-rendered on a follow-up round.
+    if project.shorts.auto_generate && crate::ai::handoff::is_active() {
+        if let Err(error) =
+            crate::shorts::ensure_chapter_shorts_plan(pool, ws, engine, chapter_id).await
+            && crate::ai::handoff::handoff_dir()
+                .ok()
+                .flatten()
+                .is_some_and(|d| {
+                    !crate::ai::handoff::pending_requests(&d)
+                        .unwrap_or_default()
+                        .is_empty()
+                })
+        {
+            return Err(error);
+        }
+    }
+
     progress.step("render", "Render video 1080p").await?;
     let rendered = render_chapter_video(pool, ws, engine, chapter_id, false).await?;
     if let Some(warning) = rendered.thumbnail_warning {
@@ -674,7 +747,7 @@ async fn produce_chapter(
         }
     }
 
-    if project.automation.upload_drive {
+    if uploads && project.automation.upload_drive {
         let drive = get_google_drive_status(pool, ws).await?;
         if drive.enabled && drive.configured {
             if drive.auto_upload_1080p {
@@ -707,7 +780,564 @@ async fn produce_chapter(
         }
     }
 
+    if uploads
+        && (project.automation.upload_youtube
+            || (project.shorts.auto_generate && project.automation.upload_youtube_shorts))
+    {
+        auto_publish_chapter_youtube(pool, ws, engine, chapter_id, &series, progress).await?;
+    }
+
     Ok(video)
+}
+
+fn youtube_schedule_key(channel_id: &str) -> String {
+    format!("youtube_last_scheduled_unix:{channel_id}")
+}
+
+fn privacy_from_str(raw: &str) -> crate::youtube::Privacy {
+    match raw.trim() {
+        "private" => crate::youtube::Privacy::Private,
+        "unlisted" => crate::youtube::Privacy::Unlisted,
+        _ => crate::youtube::Privacy::Public,
+    }
+}
+
+/// Computes `(privacy, publish_at_iso, reserved_unix_ts)` for the next automated YouTube upload.
+async fn reserve_next_youtube_schedule(
+    pool: &SqlitePool,
+    channel_id: &str,
+    automation: &AutomationSettings,
+) -> Result<(crate::youtube::Privacy, Option<String>, Option<i64>)> {
+    match automation.youtube_schedule_mode {
+        YoutubeScheduleMode::Immediate => {
+            Ok((privacy_from_str(&automation.youtube_privacy), None, None))
+        }
+        YoutubeScheduleMode::IntervalHours => {
+            let now_unix: i64 =
+                sqlx::query_scalar("SELECT CAST(strftime('%s', 'now') AS INTEGER)")
+                    .fetch_one(pool)
+                    .await?;
+            let last_unix: i64 = db::get_setting(pool, &youtube_schedule_key(channel_id))
+                .await?
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            let interval_secs = ((automation.youtube_schedule_interval_hours as f64) * 3600.0)
+                .round()
+                .max(900.0) as i64;
+            let target_unix = if last_unix > now_unix {
+                last_unix + interval_secs
+            } else {
+                now_unix + interval_secs
+            };
+            let iso: String = sqlx::query_scalar(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', datetime(?, 'unixepoch'))",
+            )
+            .bind(target_unix)
+            .fetch_one(pool)
+            .await?;
+            Ok((
+                crate::youtube::Privacy::Private,
+                Some(iso),
+                Some(target_unix),
+            ))
+        }
+        YoutubeScheduleMode::DailySlots => {
+            let slots = crate::project::parse_daily_slots(&automation.youtube_daily_slots)?;
+            if slots.is_empty() {
+                return Ok((privacy_from_str(&automation.youtube_privacy), None, None));
+            }
+            let now_unix: i64 =
+                sqlx::query_scalar("SELECT CAST(strftime('%s', 'now') AS INTEGER)")
+                    .fetch_one(pool)
+                    .await?;
+            let last_unix: i64 = db::get_setting(pool, &youtube_schedule_key(channel_id))
+                .await?
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            // At least 15 minutes from now and strictly after the previously scheduled slot.
+            let min_unix = (now_unix + 900).max(last_unix + 60);
+
+            for day_offset in 0..=60i64 {
+                for &(hh, mm) in &slots {
+                    let time_str = format!("{hh:02}:{mm:02}:00");
+                    let row: Option<(Option<i64>, Option<String>)> = sqlx::query_as(
+                        "SELECT
+                           CAST(strftime('%s', datetime(date('now', 'localtime', '+' || ? || ' days') || ' ' || ?, 'utc')) AS INTEGER),
+                           strftime('%Y-%m-%dT%H:%M:%SZ', datetime(date('now', 'localtime', '+' || ? || ' days') || ' ' || ?, 'utc'))",
+                    )
+                    .bind(day_offset)
+                    .bind(&time_str)
+                    .bind(day_offset)
+                    .bind(&time_str)
+                    .fetch_optional(pool)
+                    .await?;
+                    if let Some((Some(slot_unix), Some(slot_iso))) = row
+                        && slot_unix >= min_unix
+                    {
+                        return Ok((
+                            crate::youtube::Privacy::Private,
+                            Some(slot_iso),
+                            Some(slot_unix),
+                        ));
+                    }
+                }
+            }
+            Ok((privacy_from_str(&automation.youtube_privacy), None, None))
+        }
+    }
+}
+
+async fn commit_youtube_schedule(pool: &SqlitePool, channel_id: &str, reserved_unix: Option<i64>) {
+    if let Some(ts) = reserved_unix {
+        let _ = db::set_setting(pool, &youtube_schedule_key(channel_id), &ts.to_string()).await;
+    }
+}
+
+async fn chapter_in_pending_compilation(
+    pool: &SqlitePool,
+    series_id: &str,
+    chapter_id: &str,
+) -> Result<bool> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT chapter_ids_json FROM compilations WHERE series_id = ? AND status IN ('waiting', 'merging')",
+    )
+    .bind(series_id)
+    .fetch_all(pool)
+    .await?;
+    for (raw,) in rows {
+        if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw)
+            && ids.iter().any(|id| id == chapter_id)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn auto_publish_chapter_youtube(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    series: &Series,
+    progress: &mut Progress<'_>,
+) -> Result<()> {
+    let automation = &series.project_settings.automation;
+    let yt_status = match crate::youtube::auth::get_youtube_status(pool).await {
+        Ok(st) => st,
+        Err(err) => {
+            progress
+                .warn(format!(
+                    "Bỏ qua tự động đăng YouTube: không kiểm tra được trạng thái kênh ({err})."
+                ))
+                .await?;
+            return Ok(());
+        }
+    };
+    let Some(channel) = yt_status.channel.filter(|_| yt_status.connected) else {
+        progress
+            .warn("Bỏ qua tự động đăng YouTube: chưa kết nối kênh YouTube trong Cài đặt.")
+            .await?;
+        return Ok(());
+    };
+
+    let handoff = crate::ai::handoff::handoff_dir()?.is_some();
+
+    // 1. Main chapter video (skip when chapter is waiting to be merged into a Compilation).
+    if automation.upload_youtube {
+        let in_comp = chapter_in_pending_compilation(pool, &series.id, chapter_id).await?;
+        if !in_comp {
+            progress
+                .step("youtube", "Chuẩn bị thông tin & đăng video lên YouTube")
+                .await?;
+            let _ = crate::thumbnails::ensure_chapter_thumbnails(pool, ws, engine, chapter_id).await;
+            let mut doc = crate::youtube::load_publish_document(pool, ws, chapter_id).await?;
+            if automation.youtube_ai_metadata && !handoff {
+                match crate::ai::pipeline::generate_chapter_metadata(pool, engine, chapter_id).await
+                {
+                    Ok(meta) => {
+                        doc.title = meta.title;
+                        doc.description = meta.description;
+                        doc.tags = meta.tags;
+                    }
+                    Err(err) => {
+                        progress
+                            .warn(format!(
+                                "Không tạo được tiêu đề/mô tả AI cho YouTube, dùng tiêu đề mặc định: {err}"
+                            ))
+                            .await?;
+                    }
+                }
+            }
+            let (privacy, publish_at, reserved_unix) =
+                reserve_next_youtube_schedule(pool, &channel.id, automation).await?;
+            doc.privacy = privacy;
+            doc.publish_at = publish_at;
+            doc.category_id = automation.youtube_category_id.clone();
+            doc.made_for_kids = Some(automation.youtube_made_for_kids);
+            doc.contains_synthetic_media = true;
+            doc.notify_subscribers = automation.youtube_notify_subscribers;
+            doc.upload_thumbnail = true;
+            if let Some(pid) = automation
+                .youtube_playlist_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                doc.playlist_id = Some(pid.to_string());
+            }
+            if let Err(err) = crate::youtube::save_publish_document(pool, ws, chapter_id, &doc).await
+            {
+                progress
+                    .warn(format!("Không lưu được publish.json cho YouTube: {err}"))
+                    .await?;
+            } else {
+                match crate::youtube::upload::publish_chapter(pool, ws, engine, chapter_id, false)
+                    .await
+                {
+                    Ok(res) => {
+                        commit_youtube_schedule(pool, &channel.id, reserved_unix).await;
+                        for w in res.warnings {
+                            progress.warn(format!("YouTube: {w}")).await?;
+                        }
+                    }
+                    Err(err) => {
+                        progress
+                            .warn(format!("Video đã render nhưng tự động đăng YouTube lỗi: {err}"))
+                            .await?;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Generated Short clips (when enabled).
+    if series.project_settings.shorts.auto_generate && automation.upload_youtube_shorts {
+        if let Ok(shorts_state) =
+            crate::youtube::get_chapter_shorts_publish_state(pool, ws, chapter_id).await
+        {
+            let mut to_publish_ids = Vec::new();
+            let mut drafts = Vec::new();
+            for item in shorts_state.items {
+                let already_done = item
+                    .uploads
+                    .iter()
+                    .any(|u| u.status == "completed" || u.status == "unknown");
+                if item.video.is_none() || already_done {
+                    continue;
+                }
+                let mut doc = item.document;
+                let (privacy, publish_at, reserved_unix) =
+                    reserve_next_youtube_schedule(pool, &channel.id, automation).await?;
+                doc.privacy = privacy;
+                doc.publish_at = publish_at;
+                doc.category_id = automation.youtube_category_id.clone();
+                doc.made_for_kids = Some(automation.youtube_made_for_kids);
+                doc.contains_synthetic_media = true;
+                doc.notify_subscribers = false;
+                if doc.playlist_id.is_none()
+                    && let Some(pid) = automation
+                        .youtube_playlist_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    doc.playlist_id = Some(pid.to_string());
+                }
+                commit_youtube_schedule(pool, &channel.id, reserved_unix).await;
+                to_publish_ids.push(item.clip_id.clone());
+                drafts.push(crate::youtube::ShortPublishDraftInput {
+                    clip_id: item.clip_id,
+                    document: doc,
+                });
+            }
+            if !to_publish_ids.is_empty() {
+                progress
+                    .step(
+                        "youtube",
+                        format!("Đăng {} Video Short lên YouTube", to_publish_ids.len()),
+                    )
+                    .await?;
+                let _ = crate::youtube::save_chapter_shorts_publish_documents(
+                    pool, ws, chapter_id, &drafts,
+                )
+                .await;
+                match crate::youtube::upload::publish_shorts_batch(
+                    pool,
+                    ws,
+                    engine,
+                    chapter_id,
+                    &to_publish_ids,
+                    false,
+                )
+                .await
+                {
+                    Ok(batch) if batch.failed > 0 => {
+                        progress
+                            .warn(format!(
+                                "Đăng Short YouTube: {} thành công, {} lỗi.",
+                                batch.succeeded, batch.failed
+                            ))
+                            .await?;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        progress
+                            .warn(format!("Đăng hàng loạt Video Short lên YouTube lỗi: {err}"))
+                            .await?;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn auto_publish_compilation_youtube(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    item: &Compilation,
+) -> Result<Option<String>> {
+    let Some(series) = db::get_series_by_id(pool, &item.series_id).await? else {
+        return Ok(None);
+    };
+    let automation = &series.project_settings.automation;
+    if !automation.upload_youtube {
+        return Ok(None);
+    }
+    let yt_status = crate::youtube::auth::get_youtube_status(pool).await?;
+    let Some(channel) = yt_status.channel.filter(|_| yt_status.connected) else {
+        return Ok(Some(
+            "Đã ghép video tập gộp, nhưng bỏ qua tự động đăng YouTube do chưa kết nối kênh."
+                .into(),
+        ));
+    };
+
+    let _ = crate::thumbnails::ensure_compilation_thumbnails(pool, ws, engine, &item.id).await;
+    let mut doc = crate::youtube::load_compilation_publish_document(pool, ws, &item.id).await?;
+    let handoff = crate::ai::handoff::handoff_dir()?.is_some();
+    if automation.youtube_ai_metadata && !handoff {
+        if let Ok(meta) =
+            crate::ai::pipeline::generate_compilation_metadata(pool, engine, &item.id).await
+        {
+            doc.title = meta.title;
+            doc.description = meta.description;
+            doc.tags = meta.tags;
+        }
+    }
+    let (privacy, publish_at, reserved_unix) =
+        reserve_next_youtube_schedule(pool, &channel.id, automation).await?;
+    doc.privacy = privacy;
+    doc.publish_at = publish_at;
+    doc.category_id = automation.youtube_category_id.clone();
+    doc.made_for_kids = Some(automation.youtube_made_for_kids);
+    doc.contains_synthetic_media = true;
+    doc.notify_subscribers = automation.youtube_notify_subscribers;
+    doc.upload_thumbnail = true;
+    if let Some(pid) = automation
+        .youtube_playlist_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        doc.playlist_id = Some(pid.to_string());
+    }
+    crate::youtube::save_compilation_publish_document(pool, ws, &item.id, &doc).await?;
+    match crate::youtube::upload::publish_compilation(pool, ws, engine, &item.id, false).await {
+        Ok(res) => {
+            commit_youtube_schedule(pool, &channel.id, reserved_unix).await;
+            if res.warnings.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(format!(
+                    "Đã đăng YouTube ({}) · Lưu ý: {}",
+                    res.watch_url,
+                    res.warnings.join("; ")
+                )))
+            }
+        }
+        Err(err) => Ok(Some(format!(
+            "Đã ghép video xong, nhưng tự động đăng YouTube lỗi: {err:#}"
+        ))),
+    }
+}
+
+/// What `produce_chapter_now` did.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AgentProduction {
+    pub run_id: String,
+    /// Whether an earlier agent run of the chapter was continued rather than a new one started.
+    pub resumed: bool,
+    pub video_path: String,
+    pub warnings: Vec<String>,
+}
+
+/// Produces a chapter in this process from its saved project settings, exactly as the app's
+/// queue would, for the command-line agent workflow (`pipeline-cli produce`).
+///
+/// The run is recorded in `auto_runs`, so the library and compilations see it, but it is never
+/// queued: the app's queue cannot take it, and the app does not resume it after a crash (see
+/// `recover_interrupted_runs`). Without `fresh_rebuild`, the newest run of the chapter is
+/// continued from where it stopped when it is an agent run that did not succeed. Google Drive
+/// uploads run only when `uploads` is set; Ctrl+C cancels the run.
+pub async fn produce_chapter_now(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+    confirm_overwrite: bool,
+    fresh_rebuild: bool,
+    uploads: bool,
+) -> Result<AgentProduction> {
+    db::get_chapter_by_id(pool, chapter_id)
+        .await?
+        .context("Không tìm thấy chương.")?;
+    let _operation = engine.try_begin_chapter_operation(chapter_id, "tạo video bằng agent")?;
+
+    // (id, status, confirm_overwrite, fresh_rebuild, step, made by the agent)
+    let latest: Option<(String, String, bool, bool, String, bool)> = sqlx::query_as(
+        "SELECT r.id, r.status, r.confirm_overwrite, r.fresh_rebuild, r.step,
+                EXISTS (SELECT 1 FROM settings s WHERE s.key = ? || r.id)
+         FROM auto_runs r WHERE r.chapter_id = ? ORDER BY r.rowid DESC LIMIT 1",
+    )
+    .bind(AGENT_RUN_KEY)
+    .bind(chapter_id)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((_, status, _, _, _, by_agent)) = &latest {
+        match (status.as_str(), *by_agent) {
+            ("queued", _) => anyhow::bail!(
+                "Chương đang chờ trong hàng đợi tự động của app. Hủy nó trong app trước, nếu không app sẽ gọi provider AI."
+            ),
+            ("running", false) => {
+                anyhow::bail!("App đang tạo video cho chương này. Chờ app làm xong hoặc hủy trong app.")
+            }
+            ("running", true) => anyhow::bail!(
+                "Một lần chạy bằng agent khác đang làm chương này. Nếu nó đã bị tắt ngang, chạy `pipeline-cli recover-agent-runs` rồi chạy lại."
+            ),
+            _ => {}
+        }
+    }
+
+    let resume = latest.filter(|(_, status, _, _, _, by_agent)| {
+        !fresh_rebuild && *by_agent && matches!(status.as_str(), "failed" | "cancelled")
+    });
+    let (run_id, confirm_overwrite, fresh_rebuild, previous_step) = match &resume {
+        Some((id, _, confirm, fresh, step, _)) => {
+            let confirm = *confirm || confirm_overwrite;
+            let claimed = sqlx::query(
+                "UPDATE auto_runs SET status = 'running', confirm_overwrite = ?, started_at = datetime('now'),
+                        finished_at = NULL, error = NULL, warnings_json = '[]'
+                 WHERE id = ? AND status IN ('failed', 'cancelled')",
+            )
+            .bind(confirm)
+            .bind(id)
+            .execute(pool)
+            .await?;
+            ensure!(
+                claimed.rows_affected() > 0,
+                "Lần chạy trước của chương vừa bị thay đổi. Chạy lại lệnh."
+            );
+            (id.clone(), confirm, *fresh, step.clone())
+        }
+        None => {
+            let id = uuid::Uuid::new_v4().to_string();
+            let confirm = confirm_overwrite || fresh_rebuild;
+            let mut tx = pool.begin().await?;
+            sqlx::query(
+                "INSERT INTO auto_runs (id, chapter_id, source, status, confirm_overwrite, fresh_rebuild, started_at)
+                 VALUES (?, ?, ?, 'running', ?, ?, datetime('now'))",
+            )
+            .bind(&id)
+            .bind(chapter_id)
+            .bind(SOURCE_QUICK)
+            .bind(confirm)
+            .bind(fresh_rebuild)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO settings (key, value) VALUES (? || ?, datetime('now'))")
+                .bind(AGENT_RUN_KEY)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            (id, confirm, fresh_rebuild, String::new())
+        }
+    };
+
+    let token = CancellationToken::new();
+    let mut progress = Progress {
+        pool,
+        run_id: &run_id,
+        cancel: &token,
+        warnings: Vec::new(),
+    };
+    let result = {
+        let work = produce_chapter(
+            ws,
+            engine,
+            chapter_id,
+            confirm_overwrite,
+            fresh_rebuild,
+            &previous_step,
+            uploads,
+            &mut progress,
+        );
+        tokio::pin!(work);
+        tokio::select! {
+            result = &mut work => result,
+            _ = tokio::signal::ctrl_c() => {
+                token.cancel();
+                Err(anyhow!("Đã hủy."))
+            },
+        }
+    };
+    if token.is_cancelled() {
+        // As in the app: stop the jobs still running so no further request is sent.
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM jobs WHERE chapter_id = ? AND status IN ('queued', 'running')",
+        )
+        .bind(chapter_id)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        for id in ids {
+            if let Err(error) = engine.cancel_job(&id).await {
+                tracing::warn!("Could not cancel job {id}: {error}");
+            }
+        }
+    }
+    let warnings = progress.warnings;
+    let (status, error) = match &result {
+        Ok(_) => (JobStatus::Succeeded, None),
+        Err(_) if token.is_cancelled() => (JobStatus::Cancelled, None),
+        Err(error) => (
+            JobStatus::Failed,
+            Some(redact_secrets(&format!("{error:#}"))),
+        ),
+    };
+    sqlx::query("UPDATE auto_runs SET status = ?, error = ?, finished_at = datetime('now') WHERE id = ?")
+        .bind(status.as_str())
+        .bind(error)
+        .bind(&run_id)
+        .execute(pool)
+        .await?;
+    if result.is_ok() {
+        // A finished run is never continued, so its mark is no longer needed.
+        sqlx::query("DELETE FROM settings WHERE key = ? || ?")
+            .bind(AGENT_RUN_KEY)
+            .bind(&run_id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(AgentProduction {
+        run_id,
+        resumed: resume.is_some(),
+        video_path: result?,
+        warnings,
+    })
 }
 
 /// Owns the production queue and the new-chapter schedule. Both only advance while the app runs.
@@ -830,23 +1460,21 @@ impl Automation {
         let _dispatch = self.dispatch_lock.lock().await;
         // Only the head of each series can start. A busy/manual chapter must not hold up
         // unrelated series, nor let later chapters of its own series overtake it.
-        let candidates: Vec<(String, String, bool, bool, String, String)> = sqlx::query_as(
+        let candidates: Vec<(String, String, bool, bool, String, String)> = sqlx::query_as(&format!(
             "SELECT r.id, r.chapter_id, r.confirm_overwrite, r.fresh_rebuild, r.step, c.series_id
              FROM auto_runs r JOIN chapters c ON c.id = r.chapter_id
              WHERE r.status = 'queued'
-               AND NOT EXISTS (
-                 SELECT 1 FROM auto_runs busy JOIN chapters bc ON bc.id = busy.chapter_id
-                 WHERE busy.status = 'running' AND bc.series_id = c.series_id
-               )
+               AND {}
                AND NOT EXISTS (
                  SELECT 1 FROM auto_runs earlier JOIN chapters ec ON ec.id = earlier.chapter_id
                  WHERE earlier.status = 'queued' AND ec.series_id = c.series_id AND earlier.rowid < r.rowid
                )
              ORDER BY r.rowid",
-        )
+            series_free("c.series_id")
+        ))
         .fetch_all(&self.pool)
         .await?;
-        for (run_id, chapter_id, confirm_overwrite, fresh_rebuild, previous_step, series_id) in candidates {
+        for (run_id, chapter_id, confirm_overwrite, fresh_rebuild, previous_step, _series_id) in candidates {
             let Ok(operation) = self
                 .engine
                 .try_begin_chapter_operation(&chapter_id, "tạo video tự động")
@@ -865,16 +1493,15 @@ impl Automation {
                 wake: self.wake.clone(),
                 merge_wake: self.merge_wake.clone(),
             };
-            let claimed = sqlx::query(
-                "UPDATE auto_runs SET status = 'running', started_at = datetime('now'), finished_at = NULL, error = NULL, warnings_json = '[]'
+            // `step` restarts at the first step: a re-queued run still names the step it died in,
+            // which must not pass for a chapter that is already past its story memory.
+            let claimed = sqlx::query(&format!(
+                "UPDATE auto_runs SET status = 'running', step = 'preflight', started_at = datetime('now'), finished_at = NULL, error = NULL, warnings_json = '[]'
                  WHERE id = ? AND status = 'queued'
-                   AND NOT EXISTS (
-                     SELECT 1 FROM auto_runs busy JOIN chapters bc ON bc.id = busy.chapter_id
-                     WHERE busy.status = 'running' AND bc.series_id = ?
-                   )",
-            )
+                   AND {}",
+                series_free("(SELECT series_id FROM chapters WHERE id = auto_runs.chapter_id)")
+            ))
             .bind(&run_id)
-            .bind(&series_id)
             .execute(&self.pool)
             .await?;
             if claimed.rows_affected() > 0 {
@@ -928,7 +1555,47 @@ impl Automation {
                 _ = token.cancelled() => Err(anyhow!("Đã hủy.")),
             };
             match merged {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    let mut notes = Vec::new();
+                    match auto_publish_compilation_youtube(
+                        &self.pool,
+                        &self.ws,
+                        &self.engine,
+                        &item,
+                    )
+                    .await
+                    {
+                        Ok(Some(note)) => notes.push(note),
+                        Err(err) => notes.push(format!(
+                            "Đã ghép video xong, nhưng tự động đăng YouTube lỗi: {err:#}"
+                        )),
+                        Ok(None) => {}
+                    }
+                    if let Ok(Some(series)) = db::get_series_by_id(&self.pool, &item.series_id).await
+                        && series.project_settings.automation.upload_drive
+                        && let Ok(drive) = get_google_drive_status(&self.pool, &self.ws).await
+                        && drive.enabled
+                        && drive.configured
+                        && drive.auto_upload_1080p
+                        && let Err(err) = crate::gdrive::upload_compilation_to_drive(
+                            &self.pool,
+                            &self.ws,
+                            &self.engine,
+                            &item.id,
+                        )
+                        .await
+                    {
+                        notes.push(format!("Đẩy tập gộp lên Google Drive lỗi: {err:#}"));
+                    }
+                    if !notes.is_empty() {
+                        let _ = sqlx::query("UPDATE compilations SET error = ? WHERE id = ?")
+                            .bind(redact_secrets(&notes.join("\n")))
+                            .bind(&item.id)
+                            .execute(&self.pool)
+                            .await;
+                    }
+                    Ok(())
+                }
                 Err(_) if token.is_cancelled() => {
                     sqlx::query("UPDATE compilations SET status = 'cancelled', finished_at = datetime('now') WHERE id = ? AND status = 'merging'")
                         .bind(&item.id)
@@ -1019,6 +1686,7 @@ impl Automation {
                 run.confirm_overwrite,
                 run.fresh_rebuild,
                 &run.previous_step,
+                true,
                 &mut progress,
             );
             tokio::pin!(work);
@@ -1173,6 +1841,155 @@ impl Automation {
                 tracing::warn!("Trigger scheduler error: {error:#}");
             }
             tokio::time::sleep(SCHEDULER_TICK).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture {
+        automation: Automation,
+        pool: SqlitePool,
+        chapters: Vec<String>,
+        runs: Vec<String>,
+    }
+
+    async fn fixture(source_lang: &str, overlap: bool) -> Fixture {
+        let dir = std::env::temp_dir().join(format!("overlap-test-{}", uuid::Uuid::new_v4()));
+        let pool = db::connect_and_migrate(&dir.join("app.db")).await.unwrap();
+        let series = db::create_series(&pool, "Truyen", source_lang, ReadingDirection::Ltr, "")
+            .await
+            .unwrap();
+        let mut project = ProjectSettings::default();
+        project.automation.overlap_chapters = overlap;
+        sqlx::query("UPDATE series SET project_settings_json = ? WHERE id = ?")
+            .bind(serde_json::to_string(&project).unwrap())
+            .bind(&series.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut chapters = Vec::new();
+        let mut runs = Vec::new();
+        for number in ["1", "2", "3"] {
+            let chapter_id = uuid::Uuid::new_v4().to_string();
+            sqlx::query("INSERT INTO chapters (id, series_id, number, title, status) VALUES (?, ?, ?, ?, 'imported')")
+                .bind(&chapter_id)
+                .bind(&series.id)
+                .bind(number)
+                .bind(number)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let run_id = uuid::Uuid::new_v4().to_string();
+            sqlx::query("INSERT INTO auto_runs (id, chapter_id, source) VALUES (?, ?, 'quick')")
+                .bind(&run_id)
+                .bind(&chapter_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            chapters.push(chapter_id);
+            runs.push(run_id);
+        }
+        let engine = JobEngine::new(pool.clone(), crate::job::ResourceLimits::default());
+        let automation = Automation::new(pool.clone(), Workspace::new(dir), engine);
+        Fixture { automation, pool, chapters, runs }
+    }
+
+    impl Fixture {
+        async fn set_run(&self, index: usize, status: &str, step: &str) {
+            sqlx::query("UPDATE auto_runs SET status = ?, step = ? WHERE id = ?")
+                .bind(status)
+                .bind(step)
+                .bind(&self.runs[index])
+                .execute(&self.pool)
+                .await
+                .unwrap();
+        }
+
+        async fn add_memory(&self, index: usize) {
+            sqlx::query("INSERT INTO story_memories (chapter_id, document_json) VALUES (?, '{}')")
+                .bind(&self.chapters[index])
+                .execute(&self.pool)
+                .await
+                .unwrap();
+        }
+
+        async fn claim(&self) -> Option<String> {
+            self.automation
+                .claim_next_production()
+                .await
+                .unwrap()
+                .map(|run| run.run_id)
+        }
+    }
+
+    /// The gate does not depend on the language of the pages, so both are checked.
+    const LANGS: [&str; 2] = ["en", "vi"];
+
+    #[tokio::test]
+    async fn without_overlap_a_running_chapter_blocks_the_next() {
+        for lang in LANGS {
+            let f = fixture(lang, false).await;
+            f.set_run(0, "running", "script").await;
+            f.add_memory(0).await;
+            assert_eq!(f.claim().await, None, "{lang}");
+        }
+    }
+
+    #[tokio::test]
+    async fn overlap_waits_for_the_story_memory_and_the_script_step() {
+        for lang in LANGS {
+            let f = fixture(lang, true).await;
+            f.set_run(0, "running", "vision").await;
+            f.add_memory(0).await;
+            assert_eq!(f.claim().await, None, "AI steps still running ({lang})");
+
+            f.set_run(0, "running", "script").await;
+            sqlx::query("UPDATE story_memories SET stale = 1").execute(&f.pool).await.unwrap();
+            assert_eq!(f.claim().await, None, "stale memory ({lang})");
+
+            sqlx::query("DELETE FROM story_memories").execute(&f.pool).await.unwrap();
+            assert_eq!(f.claim().await, None, "no memory ({lang})");
+        }
+    }
+
+    #[tokio::test]
+    async fn overlap_starts_the_next_chapter_once_memory_exists() {
+        for lang in LANGS {
+            let f = fixture(lang, true).await;
+            f.set_run(0, "running", "script").await;
+            f.add_memory(0).await;
+            assert_eq!(f.claim().await, Some(f.runs[1].clone()), "{lang}");
+            let step: String = sqlx::query_scalar("SELECT step FROM auto_runs WHERE id = ?")
+                .bind(&f.runs[1])
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+            assert_eq!(step, "preflight");
+
+            // The new chapter is in its AI steps, so the third waits.
+            assert_eq!(f.claim().await, None, "{lang}");
+
+            // Even once it has its memory, only one earlier chapter may still be rendering.
+            f.set_run(1, "running", "script").await;
+            f.add_memory(1).await;
+            f.set_run(0, "running", "render").await;
+            assert_eq!(f.claim().await, None, "two chapters already past AI ({lang})");
+
+            f.set_run(0, "succeeded", "upload").await;
+            assert_eq!(f.claim().await, Some(f.runs[2].clone()), "{lang}");
+        }
+    }
+
+    #[tokio::test]
+    async fn queue_order_is_kept_within_the_series() {
+        for lang in LANGS {
+            let f = fixture(lang, true).await;
+            assert_eq!(f.claim().await, Some(f.runs[0].clone()), "{lang}");
+            // The first is in its AI steps now: nothing may overtake or join it.
+            assert_eq!(f.claim().await, None, "{lang}");
         }
     }
 }

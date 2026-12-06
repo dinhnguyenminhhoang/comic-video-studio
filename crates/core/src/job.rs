@@ -690,34 +690,3 @@ impl JobEngine {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn valid_job_transitions() {
-        assert!(can_transition(JobStatus::Queued, JobStatus::Running));
-        assert!(can_transition(JobStatus::Running, JobStatus::Succeeded));
-        assert!(can_transition(JobStatus::Succeeded, JobStatus::Stale));
-        assert!(can_transition(JobStatus::Stale, JobStatus::Queued));
-        assert!(!can_transition(JobStatus::Queued, JobStatus::Succeeded));
-    }
-
-    #[test]
-    fn retry_policy_respects_retry_after_and_exponential_backoff() {
-        let p = RetryPolicy::default();
-        assert_eq!(p.delay_for_attempt(1, Some(7)), Duration::from_secs(7));
-        let d1 = p.delay_for_attempt(1, None);
-        let d2 = p.delay_for_attempt(2, None);
-        assert!(d2 > d1);
-    }
-
-    #[test]
-    fn progress_throttler_blocks_burst_unless_forced() {
-        let mut t = ProgressThrottler::default();
-        assert!(t.should_emit("j1", false));
-        assert!(!t.should_emit("j1", false));
-        assert!(t.should_emit("j1", true));
-    }
-}

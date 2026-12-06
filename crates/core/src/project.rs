@@ -31,6 +31,36 @@ pub fn validate_tts(config: &TtsConfig) -> Result<()> {
     Ok(())
 }
 
+pub fn parse_daily_slots(raw: &str) -> Result<Vec<(u8, u8)>> {
+    let mut slots = Vec::new();
+    for part in raw.split([',', ';', '\n']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (hh_str, mm_str) = trimmed
+            .split_once(':')
+            .context("Khung giờ vàng phải có dạng HH:MM (ví dụ: 11:30, 19:30).")?;
+        let hh: u8 = hh_str
+            .trim()
+            .parse()
+            .ok()
+            .filter(|&h| h < 24)
+            .context("Giờ trong khung giờ vàng phải từ 00 đến 23.")?;
+        let mm: u8 = mm_str
+            .trim()
+            .parse()
+            .ok()
+            .filter(|&m| m < 60)
+            .context("Phút trong khung giờ vàng phải từ 00 đến 59.")?;
+        if !slots.contains(&(hh, mm)) {
+            slots.push((hh, mm));
+        }
+    }
+    slots.sort_unstable();
+    Ok(slots)
+}
+
 pub fn validate_automation(settings: &AutomationSettings) -> Result<()> {
     ensure!(
         settings.target_minutes.is_finite() && (1.0..=30.0).contains(&settings.target_minutes),
@@ -43,6 +73,45 @@ pub fn validate_automation(settings: &AutomationSettings) -> Result<()> {
     ensure!(
         settings.logo_opacity.is_finite() && (0.1..=1.0).contains(&settings.logo_opacity),
         "Độ rõ của logo phải từ 0.1 đến 1."
+    );
+    ensure!(
+        matches!(
+            settings.youtube_privacy.as_str(),
+            "private" | "unlisted" | "public"
+        ),
+        "Chế độ hiển thị YouTube tự động không hợp lệ."
+    );
+    ensure!(
+        !settings.youtube_category_id.is_empty()
+            && settings.youtube_category_id.bytes().all(|b| b.is_ascii_digit()),
+        "Danh mục YouTube tự động không hợp lệ."
+    );
+    ensure!(
+        settings.youtube_schedule_interval_hours.is_finite()
+            && (0.25..=168.0).contains(&settings.youtube_schedule_interval_hours),
+        "Khoảng cách hẹn giờ đăng YouTube phải từ 0.25 đến 168 giờ."
+    );
+    if (settings.upload_youtube || settings.upload_youtube_shorts)
+        && settings.youtube_schedule_mode == YoutubeScheduleMode::DailySlots
+    {
+        let slots = parse_daily_slots(&settings.youtube_daily_slots)?;
+        ensure!(
+            !slots.is_empty(),
+            "Nhập ít nhất một khung giờ vàng hợp lệ (ví dụ: 11:30, 19:30)."
+        );
+    }
+    let ac = &settings.auto_crop;
+    ensure!(
+        ac.first_page_top_pct.is_finite()
+            && (0.0..=80.0).contains(&ac.first_page_top_pct)
+            && ac.last_page_bottom_pct.is_finite()
+            && (0.0..=80.0).contains(&ac.last_page_bottom_pct)
+            && ac.all_pages_top_pct.is_finite()
+            && (0.0..=45.0).contains(&ac.all_pages_top_pct)
+            && ac.all_pages_bottom_pct.is_finite()
+            && (0.0..=45.0).contains(&ac.all_pages_bottom_pct)
+            && (ac.all_pages_top_pct + ac.all_pages_bottom_pct) <= 80.0,
+        "Tỷ lệ tự cắt ảnh không hợp lệ (đầu/cuối trang riêng 0–80%, mọi trang 0–45%)."
     );
     Ok(())
 }
@@ -103,6 +172,10 @@ pub async fn save_project(
     ensure!(
         (1..=5).contains(&settings.emotion_level),
         "Mức cảm xúc phải từ 1 đến 5."
+    );
+    ensure!(
+        settings.english_title.trim().chars().count() <= 120,
+        "Tên tiếng Anh tối đa 120 ký tự."
     );
     validate_tts(&settings.tts)?;
     validate_automation(&settings.automation)?;

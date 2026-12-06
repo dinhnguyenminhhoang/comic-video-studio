@@ -2759,13 +2759,13 @@ pub async fn render_chapter_shorts(
     })
 }
 
-/// Plans (if missing or stale) and renders all enabled Video Shorts for a chapter.
-pub async fn auto_generate_chapter_shorts(
+/// Ensures the chapter's Shorts plan exists and matches the current timeline (without rendering MP4s yet).
+pub async fn ensure_chapter_shorts_plan(
     pool: &Pool,
     ws: &Workspace,
     engine: &JobEngine,
     chapter_id: &str,
-) -> Result<RenderShortsResult> {
+) -> Result<()> {
     let timeline = load_chapter_timeline(pool, ws, chapter_id)
         .await?
         .ok_or_else(|| anyhow!("Chưa có timeline.json để tạo Video Short."))?;
@@ -2776,6 +2776,17 @@ pub async fn auto_generate_chapter_shorts(
     if !has_fresh_plan {
         plan_chapter_shorts(pool, ws, engine, chapter_id, None, false).await?;
     }
+    Ok(())
+}
+
+/// Plans (if missing or stale) and renders all enabled Video Shorts for a chapter.
+pub async fn auto_generate_chapter_shorts(
+    pool: &Pool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    chapter_id: &str,
+) -> Result<RenderShortsResult> {
+    ensure_chapter_shorts_plan(pool, ws, engine, chapter_id).await?;
     render_chapter_shorts(pool, ws, engine, chapter_id, None).await
 }
 

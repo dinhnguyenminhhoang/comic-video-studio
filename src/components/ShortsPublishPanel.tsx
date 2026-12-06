@@ -23,11 +23,13 @@ import {
   type PublishDocument,
   type ShortPublishDraftInput,
   type ShortPublishItem,
+  type YoutubePlaylist,
   type YoutubePrivacy,
   type YoutubeStatus,
   type YoutubeUploadRecord,
 } from "../lib/tauriApi";
 import { useAppStore, type JobUpdate } from "../store/useAppStore";
+import { YoutubePlaylistField } from "./YoutubePlaylistField";
 
 const CATEGORIES = [
   { id: "24", label: "Giải trí" },
@@ -101,10 +103,14 @@ function validateDocForUpload(doc: PublishDocument, index: number): string[] {
 
 export function ShortsPublishPanel({ chapterId }: { chapterId: string }) {
   const setActiveTab = useAppStore((s) => s.setActiveTab);
+  const seriesList = useAppStore((s) => s.seriesList);
+  const selectedSeriesId = useAppStore((s) => s.selectedSeriesId);
   const lastJobUpdate = useAppStore((s) => s.lastJobUpdate);
 
   const [state, setState] = useState<ChapterShortsPublishState | null>(null);
   const [account, setAccount] = useState<YoutubeStatus | null>(null);
+  const [playlists, setPlaylists] = useState<YoutubePlaylist[]>([]);
+  const [loadingPlaylists, setLoadingPlaylists] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, PublishDocument>>({});
   const [tagsTextById, setTagsTextById] = useState<Record<string, string>>({});
   const [dirtyIds, setDirtyIds] = useState<Record<string, boolean>>({});
@@ -119,6 +125,7 @@ export function ShortsPublishPanel({ chapterId }: { chapterId: string }) {
   const [bulkKids, setBulkKids] = useState<boolean | null>(false);
   const [bulkSynthetic, setBulkSynthetic] = useState(true);
   const [bulkNotify, setBulkNotify] = useState(false);
+  const [bulkPlaylistId, setBulkPlaylistId] = useState<string | null>(null);
   const [bulkStartAt, setBulkStartAt] = useState("");
   const [bulkStepHours, setBulkStepHours] = useState(4);
 
@@ -160,11 +167,40 @@ export function ShortsPublishPanel({ chapterId }: { chapterId: string }) {
     });
   }, [chapterId]);
 
+  const loadPlaylists = useCallback(async (silent = true) => {
+    if (!isTauriRuntime()) return;
+    setLoadingPlaylists(true);
+    try {
+      setPlaylists(await tauriApi.listYoutubePlaylists());
+    } catch (err) {
+      if (!silent) {
+        setNotice(`Không tải được danh sách phát YouTube: ${String(err)}`);
+      }
+    } finally {
+      setLoadingPlaylists(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    reload().catch((err) => setNotice(`Không tải được danh sách Video Short: ${String(err)}`));
-    tauriApi.getYoutubeStatus().then(setAccount).catch((err) => setNotice(String(err)));
-  }, [reload]);
+    reload()
+      .then(() => {})
+      .catch((err) => setNotice(`Không tải được danh sách Video Short: ${String(err)}`));
+    tauriApi
+      .getYoutubeStatus()
+      .then((st) => {
+        setAccount(st);
+        if (st.connected) {
+          loadPlaylists(true);
+        }
+      })
+      .catch((err) => setNotice(String(err)));
+  }, [reload, loadPlaylists]);
+
+  useEffect(() => {
+    if (!state?.items.length) return;
+    setBulkPlaylistId((prev) => prev ?? state.items[0]?.document.playlist_id ?? null);
+  }, [state?.items]);
 
   useEffect(() => {
     if (
@@ -279,6 +315,7 @@ export function ShortsPublishPanel({ chapterId }: { chapterId: string }) {
           made_for_kids: bulkKids,
           contains_synthetic_media: bulkSynthetic,
           notify_subscribers: bulkNotify,
+          playlist_id: bulkPlaylistId,
           publish_at: bulkPrivacy === "private" ? scheduledIso : null,
         };
       });
@@ -329,9 +366,12 @@ export function ShortsPublishPanel({ chapterId }: { chapterId: string }) {
       return;
     }
 
+    const chosenPlaylist = doc.playlist_id
+      ? playlists.find((p) => p.id === doc.playlist_id)?.title ?? doc.playlist_id
+      : null;
     const ok = await confirmDialog({
       title: `Đăng Video Short Phần ${item.index}`,
-      message: `Kênh: ${account?.channel?.title ?? ""}\nTiêu đề: ${doc.title}\nChế độ: ${PRIVACY_LABELS[doc.privacy]}${allowDuplicate ? "\n\nCho phép đăng bản mới dù đã từng đăng." : ""}`,
+      message: `Kênh: ${account?.channel?.title ?? ""}\nTiêu đề: ${doc.title}\nChế độ: ${PRIVACY_LABELS[doc.privacy]}${chosenPlaylist ? `\nDanh sách phát: ${chosenPlaylist}` : ""}${allowDuplicate ? "\n\nCho phép đăng bản mới dù đã từng đăng." : ""}`,
       confirmLabel: "Đăng Short",
     });
     if (!ok) return;
@@ -433,6 +473,8 @@ export function ShortsPublishPanel({ chapterId }: { chapterId: string }) {
   const open = (url: string) => openUrl(url).catch((err) => setNotice(String(err)));
   const shortsWatchUrl = (id: string) => `https://www.youtube.com/shorts/${id}`;
   const studioUrl = (id: string) => `https://studio.youtube.com/video/${id}/edit`;
+  const seriesName = seriesList.find((s) => s.id === selectedSeriesId)?.name ?? "";
+  const defaultShortsPlaylistTitle = seriesName ? `${seriesName} - Shorts` : "Shorts";
 
   return (
     <div className="space-y-4 text-xs">
@@ -572,6 +614,24 @@ export function ShortsPublishPanel({ chapterId }: { chapterId: string }) {
               />
               Thông báo đăng ký
             </label>
+          </div>
+
+          <div className="sm:col-span-2 lg:col-span-3">
+            <YoutubePlaylistField
+              playlists={playlists}
+              loading={loadingPlaylists}
+              connected={!!account?.connected}
+              value={bulkPlaylistId}
+              disabled={isLocked}
+              defaultNewTitle={defaultShortsPlaylistTitle}
+              label="Danh sách phát (Playlist) áp dụng chung"
+              onChange={(playlistId) => setBulkPlaylistId(playlistId)}
+              onRefresh={() => loadPlaylists(false)}
+              onPlaylistCreated={(created) =>
+                setPlaylists((prev) => [created, ...prev.filter((p) => p.id !== created.id)])
+              }
+              onError={(msg) => setNotice(msg)}
+            />
           </div>
 
           {bulkPrivacy === "private" && (
@@ -927,6 +987,23 @@ export function ShortsPublishPanel({ chapterId }: { chapterId: string }) {
                       </select>
                     </label>
                   </div>
+
+                  <YoutubePlaylistField
+                    playlists={playlists}
+                    loading={loadingPlaylists}
+                    connected={!!account?.connected}
+                    value={doc.playlist_id}
+                    disabled={isLocked}
+                    defaultNewTitle={defaultShortsPlaylistTitle}
+                    onChange={(playlistId) =>
+                      updateDraft(item.clip_id, { playlist_id: playlistId })
+                    }
+                    onRefresh={() => loadPlaylists(false)}
+                    onPlaylistCreated={(created) =>
+                      setPlaylists((prev) => [created, ...prev.filter((p) => p.id !== created.id)])
+                    }
+                    onError={(msg) => setNotice(msg)}
+                  />
 
                   {doc.privacy === "private" && (
                     <label className="block space-y-1 text-zinc-400">

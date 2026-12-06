@@ -97,6 +97,22 @@ async fn run(program: &Path, args: &[String]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+/// Picture height of a finished video (2160 for 4K), used to name output files.
+pub async fn video_height(video: &Path) -> Result<u64> {
+    let ffprobe = resolve_ffmpeg_binaries()
+        .1
+        .ok_or_else(|| anyhow!("Không tìm thấy ffprobe."))?;
+    Ok(probe(&ffprobe, video).await?.height)
+}
+
+/// Quality tag for a file name, e.g. `2160p`; `fallback` when the video cannot be read.
+pub async fn quality_tag(video: &Path, fallback: &str) -> String {
+    match video_height(video).await {
+        Ok(height) => format!("{height}p"),
+        Err(_) => fallback.to_string(),
+    }
+}
+
 async fn probe(ffprobe: &Path, video: &Path) -> Result<Probe> {
     let args: Vec<String> = [
         "-v",

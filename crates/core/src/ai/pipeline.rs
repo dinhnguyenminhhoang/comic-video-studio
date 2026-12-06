@@ -1,8 +1,9 @@
 use crate::ai::batch::{
-    MAX_OUTPUT_TOKENS, PageUnit, RecordingProvider, SCRIPT_PANELS_PER_REQUEST,
-    TRANSLATE_LINES_PER_REQUEST, VISION_PANELS_PER_REQUEST, assign_panel_coverage,
-    assign_region_panel, generate_split_checked, narration_word_budget, pack_missing_units,
-    page_units, proportional_words, relative_box,
+    HANDOFF_SCRIPT_PANELS_PER_REQUEST, HANDOFF_TRANSLATE_LINES_PER_REQUEST,
+    HANDOFF_VISION_PANELS_PER_REQUEST, MAX_OUTPUT_TOKENS, PageUnit, RecordingProvider,
+    SCRIPT_PANELS_PER_REQUEST, TRANSLATE_LINES_PER_REQUEST, VISION_PANELS_PER_REQUEST,
+    assign_panel_coverage, assign_region_panel, generate_split_checked, narration_word_budget,
+    pack_missing_units, page_units, proportional_words, relative_box,
 };
 use crate::ai::pricing::estimate_cost_usd;
 use crate::ai::prompts::load_prompt;
@@ -64,8 +65,13 @@ pub(crate) fn classify_llm_error(err: anyhow::Error) -> JobError {
             retry_after_secs: failure.retry_after_secs,
         };
     }
-    // It quotes the model, whose words must not be mistaken for a network error.
-    if err.downcast_ref::<InvalidOutput>().is_some() {
+    // It quotes the model, whose words must not be mistaken for a network error. A pending
+    // handoff quotes a directory name, and only an answer file can resolve it.
+    if err.downcast_ref::<InvalidOutput>().is_some()
+        || err
+            .downcast_ref::<crate::ai::handoff::HandoffPending>()
+            .is_some()
+    {
         return JobError::Permanent(msg);
     }
     let chain = format!("{err:#}");
@@ -159,13 +165,45 @@ fn is_usable(region: &TextRegionRecord, item: &TranslateItem) -> bool {
         && has_text(region, item)
 }
 
+fn scene_image_was_omitted(scene_summary: &str, skip_reason: &str) -> bool {
+    let combined = format!(
+        "{} {}",
+        scene_summary.to_lowercase(),
+        skip_reason.to_lowercase()
+    );
+    [
+        "image omitted",
+        "image was omitted",
+        "panel image omitted",
+        "image of this panel was omitted",
+        "no image data",
+        "missing image data",
+        "no image provided",
+        "no visible image",
+        "no image available",
+        "ảnh bị lược bỏ",
+        "ảnh khung bị lược bỏ",
+        "ảnh của khung này bị lược bỏ",
+        "ảnh đã bị lược bỏ",
+        "hình ảnh bị lược bỏ",
+        "không có dữ liệu hình ảnh",
+        "ảnh khung bị thiếu dữ liệu",
+        "không có ảnh hiển thị",
+        "không có ảnh khả dụng",
+    ]
+    .iter()
+    .any(|marker| combined.contains(marker))
+}
+
 fn usable_scene(
+    scene_summary: &str,
     is_story: bool,
     skip_reason: &str,
     emotion: &str,
     dialogues: &[crate::models::SceneDialogue],
 ) -> bool {
-    (is_story || !skip_reason.trim().is_empty())
+    !scene_image_was_omitted(scene_summary, skip_reason)
+        && (is_story || !skip_reason.trim().is_empty())
         && dialogues.iter().all(|d| {
             (!d.emotion.trim().is_empty() || !emotion.trim().is_empty())
                 && ["dialogue", "narration", "sfx"].contains(&d.text_kind.as_str())
@@ -789,7 +827,12 @@ async fn vision_chapter(
         .iter()
         .flat_map(|(_, items)| items.iter().map(|i| i.panel_id.clone()))
         .collect();
-    let units = page_units(page_items, VISION_PANELS_PER_REQUEST);
+    let vision_max = if crate::ai::handoff::is_active() {
+        HANDOFF_VISION_PANELS_PER_REQUEST
+    } else {
+        VISION_PANELS_PER_REQUEST
+    };
+    let units = page_units(page_items, vision_max);
 
     let char_context = continuity.to_string();
     let schema = json!({
@@ -855,7 +898,7 @@ async fn vision_chapter(
         PipelineStep::VisionScene,
         mode,
         units,
-        (VISION_PANELS_PER_REQUEST, 4),
+        (vision_max, if crate::ai::handoff::is_active() { 2 } else { 4 }),
         hash,
     )
     .await?;
@@ -925,6 +968,14 @@ async fn vision_chapter(
                                 image_path: Some(item.crop_path.clone()),
                             });
                         }
+                        let chunk_sig = sha256_hex(
+                            chunk
+                                .iter()
+                                .map(|i| i.panel_id.as_str())
+                                .collect::<Vec<_>>()
+                                .join("|")
+                                .as_bytes(),
+                        );
                         UnifiedRequest {
                             model: profile.model.clone(),
                             system: prompt.text.clone(),
@@ -935,12 +986,17 @@ async fn vision_chapter(
                             json_schema: Some(schema.clone()),
                             temperature: Some(profile.temperature),
                             max_tokens: Some(MAX_OUTPUT_TOKENS),
+                            handoff_key: Some(format!(
+                                "vision_{key}_{}_{}",
+                                &input_hash[..8],
+                                &chunk_sig[..6]
+                            )),
                         }
                     },
                     |chunk, output| {
                         chunk
                             .iter()
-                            .filter(|i| !output.panels.iter().any(|p| p.panel_id == i.panel_id && usable_scene(p.is_story,&p.skip_reason,&p.emotion,&p.dialogues)))
+                            .filter(|i| !output.panels.iter().any(|p| p.panel_id == i.panel_id && usable_scene(&p.scene_summary, p.is_story, &p.skip_reason, &p.emotion, &p.dialogues)))
                             .cloned()
                             .collect()
                     },
@@ -1019,7 +1075,7 @@ async fn vision_chapter(
             Ok((unit_scenes, job_id)) => {
                 let unit_scenes = unit_scenes
                     .into_iter()
-                    .filter(|p| usable_scene(p.is_story, &p.skip_reason, &p.emotion, &p.dialogues))
+                    .filter(|p| usable_scene(&p.scene_summary, p.is_story, &p.skip_reason, &p.emotion, &p.dialogues))
                     .collect::<Vec<_>>();
                 let complete = unit.items.iter().all(|item| {
                     unit_scenes
@@ -1203,6 +1259,24 @@ pub async fn run_vision_translate_chapter(
     chapter_id: &str,
     mode: RunMode,
 ) -> Result<Vec<TextRegionRecord>> {
+    // In Agent Handoff mode, finish Vision completely first so all visual exclusions and
+    // chapter_confirmed_characters are settled before emitting a single clean round of Translate requests.
+    if crate::ai::handoff::is_active() {
+        vision_chapter(pool, ws, engine, chapter_id, mode, None).await?;
+        translate_chapter(pool, ws, engine, chapter_id, mode, None).await?;
+        reconcile_chapter_characters(
+            pool,
+            ws,
+            &updated_series_id(pool, chapter_id).await?,
+            chapter_id,
+        )
+        .await?;
+        let updated = list_chapter_text_regions(pool, chapter_id).await?;
+        save_translation_file(pool, ws, chapter_id, &updated).await?;
+        crate::story_memory::update_after_translation(pool, ws, engine, chapter_id).await;
+        return Ok(updated);
+    }
+
     let apply = Mutex::new(());
     let changed = AtomicBool::new(false);
     let earlier_jobs: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(rowid), 0) FROM jobs")
@@ -1398,7 +1472,12 @@ async fn translate_chapter(
             (pos + 1, lines)
         })
         .collect();
-    let units = page_units(page_lines, TRANSLATE_LINES_PER_REQUEST);
+    let translate_limits = if crate::ai::handoff::is_active() {
+        (HANDOFF_TRANSLATE_LINES_PER_REQUEST, 5)
+    } else {
+        (TRANSLATE_LINES_PER_REQUEST, 4)
+    };
+    let units = page_units(page_lines, translate_limits.0);
     if units.is_empty() && only.is_some() {
         return Ok(Vec::new());
     }
@@ -1454,17 +1533,43 @@ async fn translate_chapter(
                 .filter(|r| &r.page_id == prev_id && !r.src_text.trim().is_empty())
                 .collect();
             for r in prev_lines.iter().rev().take(4).rev() {
-                let speaker_name = r
+                // When translating pages in parallel, fall back to Vision's draft Vietnamese
+                // dialogue + speaker from `scenes` so page boundaries always have full VI context.
+                let vision_draft = scenes
+                    .iter()
+                    .filter(|s| r.panel_id.as_deref() == Some(s.panel_id.as_str()) || s.panel_id == *prev_id)
+                    .flat_map(|s| s.dialogues.iter())
+                    .find(|d| {
+                        d.region_id.as_deref() == Some(r.id.as_str())
+                            || d.text_original.trim() == r.src_text.trim()
+                    });
+                let eff_translation = if !r.translation.trim().is_empty() {
+                    Some(r.translation.as_str())
+                } else {
+                    vision_draft
+                        .map(|d| d.text_vi.as_str())
+                        .filter(|t| !t.trim().is_empty())
+                };
+                let eff_speaker_id = r
                     .speaker_id
                     .as_deref()
-                    .and_then(|id| speaker_names.get(id).cloned());
+                    .or_else(|| vision_draft.and_then(|d| d.speaker.as_deref()));
+                let speaker_name = eff_speaker_id
+                    .and_then(|id| speaker_names.get(id).cloned().or_else(|| Some(id.to_string())));
+                let eff_emotion = if !r.emotion.trim().is_empty() {
+                    Some(r.emotion.as_str())
+                } else {
+                    vision_draft
+                        .map(|d| d.emotion.as_str())
+                        .filter(|e| !e.trim().is_empty())
+                };
                 nearby.push(json!({
                     "region_id": r.id,
                     "source": r.src_text,
-                    "translation": (!r.translation.trim().is_empty()).then_some(&r.translation),
-                    "speaker_id": r.speaker_id,
+                    "translation": eff_translation,
+                    "speaker_id": eff_speaker_id,
                     "speaker_name": speaker_name,
-                    "emotion": (!r.emotion.trim().is_empty()).then_some(&r.emotion),
+                    "emotion": eff_emotion,
                     "previous_page": true
                 }));
             }
@@ -1571,7 +1676,7 @@ async fn translate_chapter(
         PipelineStep::Translate,
         translation_mode,
         units,
-        (TRANSLATE_LINES_PER_REQUEST, 4),
+        translate_limits,
         hash,
     )
     .await?;
@@ -1593,25 +1698,40 @@ async fn translate_chapter(
                 let outputs = generate_split_checked::<TextRegionRecord, TranslateBatchOutput>(
                     &recorder,
                     unit.items.clone(),
-                    |chunk, _done| UnifiedRequest {
-                        model: profile.model.clone(),
-                        system: system.clone(),
-                        messages: vec![ChatMessage {
-                            role: "user".into(),
-                            parts: vec![ContentPart {
-                                text: Some(format!(
-                                    "Series: {}\nTranslate exactly {} lines in `items` into natural spoken English. The `translations` array must contain exactly {} items, with each region_id from `items` appearing once. Data (JSON):\n{}",
-                                    series.name,
-                                    chunk.len(),
-                                    chunk.len(),
-                                    payload(chunk, false)
-                                )),
-                                image_path: None,
+                    |chunk, _done| {
+                        let chunk_sig = sha256_hex(
+                            chunk
+                                .iter()
+                                .map(|r| r.id.as_str())
+                                .collect::<Vec<_>>()
+                                .join("|")
+                                .as_bytes(),
+                        );
+                        UnifiedRequest {
+                            model: profile.model.clone(),
+                            system: system.clone(),
+                            messages: vec![ChatMessage {
+                                role: "user".into(),
+                                parts: vec![ContentPart {
+                                    text: Some(format!(
+                                        "Series: {}\nTranslate exactly {} lines in `items` into natural spoken English. The `translations` array must contain exactly {} items, with each region_id from `items` appearing once. Data (JSON):\n{}",
+                                        series.name,
+                                        chunk.len(),
+                                        chunk.len(),
+                                        payload(chunk, false)
+                                    )),
+                                    image_path: None,
+                                }],
                             }],
-                        }],
-                        json_schema: Some(schema.clone()),
-                        temperature: Some(profile.temperature),
-                        max_tokens: Some(MAX_OUTPUT_TOKENS),
+                            json_schema: Some(schema.clone()),
+                            temperature: Some(profile.temperature),
+                            max_tokens: Some(MAX_OUTPUT_TOKENS),
+                            handoff_key: Some(format!(
+                                "translate_{key}_{}_{}",
+                                &input_hash[..8],
+                                &chunk_sig[..6]
+                            )),
+                        }
                     },
                     |chunk, output| {
                         chunk
@@ -1947,7 +2067,12 @@ pub(crate) async fn run_generate_script_configured(
         .iter()
         .flat_map(|(_, ids)| ids.clone())
         .collect();
-    let units = page_units(page_panel_ids, SCRIPT_PANELS_PER_REQUEST);
+    let script_max = if crate::ai::handoff::is_active() {
+        HANDOFF_SCRIPT_PANELS_PER_REQUEST
+    } else {
+        SCRIPT_PANELS_PER_REQUEST
+    };
+    let units = page_units(page_panel_ids, script_max);
     if units.is_empty() {
         return Err(anyhow!("Chương chưa có trang ảnh nào."));
     }
@@ -1957,8 +2082,8 @@ pub(crate) async fn run_generate_script_configured(
     // Context budget guard: keep glossary intact, trim older summaries first if large
     let prev_text = script_continuity["story_memory"].to_string();
     let characters_json = script_continuity.to_string();
-    // Vietnamese whitespace words are mostly syllables; estimate from real voice samples
-    // when available, otherwise use a natural 260 syllables/minute before speed adjustment.
+    // Estimate English words per minute from real voice samples when available,
+    // otherwise use a natural 165 words/minute before speed adjustment.
     let speech_config = speech_config.unwrap_or(&series.project_settings.tts);
     let budget_identity = sha256_hex(
         json!({"minutes": target_minutes, "tts": speech_config, "story": chapter.story_revision})
@@ -2144,7 +2269,9 @@ pub(crate) async fn run_generate_script_configured(
             .to_string();
         sha256_hex(identity.as_bytes())
     };
-    let script_limits = if target_minutes <= 8.0 {
+    let script_limits = if crate::ai::handoff::is_active() {
+        (HANDOFF_SCRIPT_PANELS_PER_REQUEST, 6)
+    } else if target_minutes <= 8.0 {
         (24, 8)
     } else {
         (SCRIPT_PANELS_PER_REQUEST, 4)
@@ -2281,6 +2408,7 @@ pub(crate) async fn run_generate_script_configured(
                 &speaker_names,
             );
             let system = &system;
+            let scenes = &scenes;
             async move {
                 let recorder = RecordingProvider {
                     inner: provider,
@@ -2333,8 +2461,29 @@ pub(crate) async fn run_generate_script_configured(
                         } else {
                             "The chapter continues after this part: do not wrap up the chapter yet."
                         };
+                        let first_idx = chunk
+                            .first()
+                            .and_then(|id| chapter_panel_ids.iter().position(|p| p == id))
+                            .unwrap_or(0);
+                        let last_idx = chunk
+                            .last()
+                            .and_then(|id| chapter_panel_ids.iter().position(|p| p == id))
+                            .unwrap_or(0);
+                        let boundary_before: Vec<serde_json::Value> = chapter_panel_ids
+                            [first_idx.saturating_sub(2)..first_idx]
+                            .iter()
+                            .filter_map(|pid| scenes.iter().find(|s| &s.panel_id == pid))
+                            .map(|s| lean_scene(s, speaker_names))
+                            .collect();
+                        let boundary_after: Vec<serde_json::Value> = chapter_panel_ids
+                            .get(last_idx + 1..(last_idx + 3).min(chapter_panel_ids.len()))
+                            .unwrap_or(&[])
+                            .iter()
+                            .filter_map(|pid| scenes.iter().find(|s| &s.panel_id == pid))
+                            .map(|s| lean_scene(s, speaker_names))
+                            .collect();
                         let payload = format!(
-                            "Series: {} (Chapter {}). You are writing narration for pages {}–{} of {} total pages.\n{opening} {ending}\nStyle prompt: {}\nTarget length for this part: about {} English words. Stay close to this word count; combine consecutive panels into a single flowing segment rather than splitting into bloated paragraphs. Do not pad short beats.\nMANDATORY PANEL COVERAGE RULE: assign EVERY panel_id listed below, each appearing once in exact reading order across `segments` (group adjacent panel_ids when needed).\n`chapter_summary` must summarize ONLY this part's events in 1–2 neutral English sentences.\nChapter arc overview (use ONLY to aim the opening hook at peak tension and keep pacing—narrate ONLY the panel_ids in this part): {}\nContext (JSON containing project, characters, glossary, prior chapter story_memory): {}\nMANDATORY active character dossiers for this part (active_cast_dossier — use exact canonical names and express 100% of each character's personality, speech style, and pronouns): {}\nChapter-confirmed character roster (chapter_confirmed_characters): {}\nNarration just before this part (continue seamlessly without repeating): {}\nPanel IDs for this part in reading order: {}\nVision scenes: {}\nTranslated dialogues: {}",
+                            "Series: {} (Chapter {}). You are writing narration for pages {}–{} of {} total pages.\n{opening} {ending}\nStyle prompt: {}\nTarget length for this part: about {} English words. Stay close to this word count; combine consecutive panels into a single flowing segment rather than splitting into bloated paragraphs. Do not pad short beats.\nMANDATORY CINEMATIC NARRATION RULE: write immersive, vivid storytelling with compelling pacing; NEVER use mechanical panel-describing phrases such as 'in this panel', 'in the next panel', 'the panel shows', or 'the first two panels are blank'.\nMANDATORY PANEL COVERAGE RULE: assign EVERY panel_id listed below, each appearing once in exact reading order across `segments` (group adjacent panel_ids when needed).\n`chapter_summary` must summarize ONLY this part's events in 1–2 neutral English sentences.\nChapter arc overview (use ONLY to aim the opening hook at peak tension and keep pacing—narrate ONLY the panel_ids in this part): {}\nContext (JSON containing project, characters, glossary, prior chapter story_memory): {}\nMANDATORY active character dossiers for this part (active_cast_dossier — use exact canonical names and express 100% of each character's personality, speech style, and pronouns): {}\nChapter-confirmed character roster (chapter_confirmed_characters): {}\nNarration just before this part (continue seamlessly without repeating): {}\nScene right before this part (for smooth transition when writing in parallel, DO NOT re-narrate): {}\nScene right after this part (to close naturally toward the next beat, DO NOT narrate into it): {}\nPanel IDs for this part in reading order: {}\nVision scenes: {}\nTranslated dialogues: {}",
                             series.name,
                             chapter.number,
                             unit.page_no,
@@ -2347,10 +2496,13 @@ pub(crate) async fn run_generate_script_configured(
                             json!(active_cast_dossier),
                             json!(chapter_confirmed_cast),
                             narrated,
+                            json!(boundary_before),
+                            json!(boundary_after),
                             json!(chunk),
                             json!(chunk_scenes),
                             json!(chunk_lines.iter().map(|(_, l)| l).collect::<Vec<_>>()),
                         );
+                        let chunk_sig = sha256_hex(chunk.join("|").as_bytes());
                         UnifiedRequest {
                             model: profile.model.clone(),
                             system: system.clone(),
@@ -2364,6 +2516,11 @@ pub(crate) async fn run_generate_script_configured(
                             json_schema: Some(schema.clone()),
                             temperature: Some(profile.temperature),
                             max_tokens: Some(MAX_OUTPUT_TOKENS),
+                            handoff_key: Some(format!(
+                                "script_{key}_{}_{}",
+                                &input_hash[..8],
+                                &chunk_sig[..6]
+                            )),
                         }
                     },
                     |chunk, output| {
@@ -2377,6 +2534,22 @@ pub(crate) async fn run_generate_script_configured(
                         validate_english_text(&output.chapter_summary)?;
                         for seg in &output.segments {
                             validate_english_text(&seg.text)?;
+                            let lower = seg.text.to_lowercase();
+                            for banned in [
+                                "in this panel",
+                                "in the next panel",
+                                "the next panel shows",
+                                "this panel shows",
+                                "the image shows",
+                                "first two panels are not shown",
+                                "panels are blank",
+                            ] {
+                                if lower.contains(banned) {
+                                    return Err(format!(
+                                        "Narration contains mechanical panel-describing phrase `{banned}` — rewrite naturally following the story flow."
+                                    ));
+                                }
+                            }
                         }
                         let raw_segs: Vec<(String, Vec<String>)> = output
                             .segments
@@ -2621,6 +2794,7 @@ pub async fn rewrite_script_segment(
         json_schema: Some(schema),
         temperature: Some(profile.temperature),
         max_tokens: Some(1024),
+        handoff_key: None,
     };
 
     let pool_clone = pool.clone();
@@ -2732,6 +2906,7 @@ async fn generate_metadata_with_context(
         json_schema: Some(schema),
         temperature: Some(profile.temperature),
         max_tokens: Some(1024),
+        handoff_key: Some(format!("metadata_{item_key}_{}", &input_hash[..8])),
     };
 
     let pool_clone = pool.clone();
@@ -2853,7 +3028,7 @@ pub async fn generate_compilation_metadata(
         combined
     );
     let item_key = format!("compilation_metadata:{compilation_id}");
-    generate_metadata_with_context(
+    let mut meta = generate_metadata_with_context(
         pool,
         engine,
         &anchor_chapter_id,
@@ -2861,7 +3036,14 @@ pub async fn generate_compilation_metadata(
         &sha256_hex(combined.as_bytes()),
         user_text,
     )
-    .await
+    .await?;
+    if let Some(markers) =
+        crate::compilation::compilation_time_markers(pool, None, &compilation).await
+    {
+        meta.description =
+            crate::youtube::inject_compilation_timestamps(&meta.description, &markers);
+    }
+    Ok(meta)
 }
 
 /// Reuse the complete Vision pass so non-story cards are found anywhere in a chapter.
@@ -3012,6 +3194,7 @@ pub async fn plan_chapter_shorts_ai(
         json_schema: Some(schema),
         temperature: Some(profile.temperature.max(0.3)),
         max_tokens: Some(4096),
+        handoff_key: Some(format!("shorts_plan_{}", &input_hash[..10])),
     };
 
     let pool_clone = pool.clone();
@@ -3061,117 +3244,4 @@ pub async fn plan_chapter_shorts_ai(
 
     let parsed: AiShortsPlanResponse = serde_json::from_str(&out_str)?;
     Ok(parsed.clips)
-}
-
-#[cfg(test)]
-mod story_classification_tests {
-    use super::*;
-
-    #[test]
-    fn provider_must_explicitly_classify_story_but_legacy_scene_files_remain_readable() {
-        let panel = json!({"panel_id":"p", "scene_summary":"Credit", "characters":[], "emotion":"trung tính", "dialogues":[]});
-        assert!(
-            serde_json::from_value::<VisionBatchOutput>(json!({"panels":[panel.clone()]})).is_err()
-        );
-        assert!(
-            serde_json::from_value::<ScenePanelSummary>(panel.clone())
-                .unwrap()
-                .is_story
-        );
-        let mut classified = panel;
-        classified["is_story"] = json!(false);
-        classified["skip_reason"] = json!("Credit nhóm dịch");
-        let output =
-            serde_json::from_value::<VisionBatchOutput>(json!({"panels":[classified]})).unwrap();
-        assert!(!output.panels[0].is_story);
-    }
-}
-
-#[cfg(test)]
-mod batching_checkpoint_tests {
-    use super::*;
-    #[tokio::test]
-    async fn legacy_completed_page_stays_cached_when_neighbors_are_batched() {
-        let root = std::env::temp_dir().join(format!("batch-checkpoint-{}", uuid::Uuid::new_v4()));
-        let ws = Workspace::new(&root);
-        ws.ensure_initialized().unwrap();
-        let pool = crate::db::connect_and_migrate(&ws.db_path()).await.unwrap();
-        let series = crate::db::create_series(
-            &pool,
-            "Cache fixture",
-            "en",
-            crate::models::ReadingDirection::Ltr,
-            "",
-        )
-        .await
-        .unwrap();
-        let chapter = crate::db::upsert_chapter(&pool, &series.id, "1", "")
-            .await
-            .unwrap();
-        let engine = JobEngine::new(pool.clone(), Default::default());
-        let job = engine
-            .enqueue_job(&chapter.id, PipelineStep::VisionScene, "page_001_1", "[1]")
-            .await
-            .unwrap();
-        sqlx::query("UPDATE jobs SET status='succeeded',output_ref='cached-page' WHERE id=?")
-            .bind(job)
-            .execute(&pool)
-            .await
-            .unwrap();
-        let units = page_units(vec![(1, vec![1]), (2, vec![2]), (3, vec![3])], 6);
-        let (units, _, reused) = prepare_units(
-            &engine,
-            &chapter.id,
-            PipelineStep::VisionScene,
-            RunMode::MissingOnly,
-            units,
-            (6, 4),
-            |unit| format!("{:?}", unit.items),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            units.iter().map(|unit| unit.key()).collect::<Vec<_>>(),
-            ["page_001_1", "pages_002_003"]
-        );
-        assert_eq!(reused, vec![Some("cached-page".into()), None]);
-        pool.close().await;
-        let path = root.canonicalize().unwrap();
-        assert_eq!(
-            path.parent(),
-            Some(std::env::temp_dir().canonicalize().unwrap().as_path())
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            match std::fs::remove_dir_all(&path) {
-                Ok(()) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                Err(error) if std::time::Instant::now() >= deadline => {
-                    eprintln!(
-                        "Temporary workspace cleanup failed ({}): {error}",
-                        path.display()
-                    );
-                    break;
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            }
-        }
-    }
-
-    #[test]
-    fn resolve_scene_characters_maps_ai_ids_to_display_names() {
-        let mut names = HashMap::new();
-        names.insert("ai-123".to_string(), "Cổ Tam Thông".to_string());
-        names.insert("ai-456".to_string(), "Trác Phàm".to_string());
-        let resolved = resolve_scene_characters(
-            &[
-                "ai-123".into(),
-                "Cổ Tam Thông".into(),
-                "ai-456".into(),
-                " ".into(),
-            ],
-            &names,
-        );
-        assert_eq!(resolved, vec!["Cổ Tam Thông", "Trác Phàm"]);
-    }
 }

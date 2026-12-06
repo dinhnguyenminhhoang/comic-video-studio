@@ -196,6 +196,8 @@ pub struct Chapter {
     pub page_count: i64,
     /// Narration length last used for this chapter.
     pub target_minutes: Option<f32>,
+    #[serde(default)]
+    pub youtube_uploaded: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -232,6 +234,12 @@ pub struct ChapterOverview {
     /// Absolute paths of the rendered videos that exist.
     pub video_1080p: Option<String>,
     pub video_540p: Option<String>,
+    /// Label of the final video's resolution ("4K", "2K", "1080p"), from the chapter timeline.
+    #[serde(default)]
+    pub video_final_label: Option<String>,
+    /// Latest completed YouTube video ID for this chapter, if uploaded.
+    #[serde(default)]
+    pub youtube_video_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -582,6 +590,8 @@ pub struct RenderShortsResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectSettings {
+    /// Audience-facing English title (thumbnails). Empty = use the series name.
+    pub english_title: String,
     pub genre: String,
     pub setting: String,
     pub plot_summary: String,
@@ -603,6 +613,7 @@ pub struct ProjectSettings {
 impl Default for ProjectSettings {
     fn default() -> Self {
         Self {
+            english_title: String::new(),
             genre: String::new(),
             setting: String::new(),
             plot_summary: String::new(),
@@ -678,6 +689,45 @@ impl VideoResolution {
     }
 }
 
+fn default_yt_privacy() -> String {
+    "public".into()
+}
+
+fn default_yt_category() -> String {
+    "24".into()
+}
+
+fn default_schedule_interval_hours() -> f32 {
+    4.0
+}
+
+fn default_daily_slots() -> String {
+    "11:30, 19:30".into()
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum YoutubeScheduleMode {
+    #[default]
+    Immediate,
+    IntervalHours,
+    DailySlots,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoCropConfig {
+    pub enabled: bool,
+    /// Percentage (0..80) trimmed from top of page #1 on import.
+    pub first_page_top_pct: f32,
+    /// Percentage (0..80) trimmed from bottom of last page (#N) on import.
+    pub last_page_bottom_pct: f32,
+    /// Percentage (0..45) trimmed from top of every page on import.
+    pub all_pages_top_pct: f32,
+    /// Percentage (0..45) trimmed from bottom of every page on import.
+    pub all_pages_bottom_pct: f32,
+}
+
 /// Saved choices that take a chapter from imported pages to a finished video in one go.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -699,6 +749,36 @@ pub struct AutomationSettings {
     pub logo_opacity: f32,
     /// Upload the final video when Google Drive auto upload is also enabled in Settings.
     pub upload_drive: bool,
+    /// Start the next queued chapter of the series once the previous one has its story memory
+    /// and moved on to script/voice/render. AI steps stay one chapter at a time, in order.
+    pub overlap_chapters: bool,
+    /// Automatically publish the finished chapter (or merged compilation) video to YouTube.
+    #[serde(default)]
+    pub upload_youtube: bool,
+    /// Automatically publish generated Short clips to YouTube when `shorts.auto_generate` is on.
+    #[serde(default)]
+    pub upload_youtube_shorts: bool,
+    /// Generate YouTube title, description and tags with AI before auto-publishing.
+    #[serde(default = "default_true")]
+    pub youtube_ai_metadata: bool,
+    #[serde(default = "default_yt_privacy")]
+    pub youtube_privacy: String,
+    #[serde(default = "default_yt_category")]
+    pub youtube_category_id: String,
+    #[serde(default)]
+    pub youtube_playlist_id: Option<String>,
+    #[serde(default)]
+    pub youtube_made_for_kids: bool,
+    #[serde(default = "default_true")]
+    pub youtube_notify_subscribers: bool,
+    #[serde(default)]
+    pub youtube_schedule_mode: YoutubeScheduleMode,
+    #[serde(default = "default_schedule_interval_hours")]
+    pub youtube_schedule_interval_hours: f32,
+    #[serde(default = "default_daily_slots")]
+    pub youtube_daily_slots: String,
+    #[serde(default)]
+    pub auto_crop: AutoCropConfig,
 }
 
 impl Default for AutomationSettings {
@@ -717,6 +797,19 @@ impl Default for AutomationSettings {
             logo_position: LogoPosition::TopRight,
             logo_opacity: 0.85,
             upload_drive: true,
+            overlap_chapters: false,
+            upload_youtube: false,
+            upload_youtube_shorts: false,
+            youtube_ai_metadata: true,
+            youtube_privacy: default_yt_privacy(),
+            youtube_category_id: default_yt_category(),
+            youtube_playlist_id: None,
+            youtube_made_for_kids: false,
+            youtube_notify_subscribers: true,
+            youtube_schedule_mode: YoutubeScheduleMode::Immediate,
+            youtube_schedule_interval_hours: default_schedule_interval_hours(),
+            youtube_daily_slots: default_daily_slots(),
+            auto_crop: AutoCropConfig::default(),
         }
     }
 }
@@ -747,6 +840,32 @@ impl TriggerMode {
     }
 }
 
+/// One configured web source (primary site or mirror/reup site) for discovering chapters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TriggerSource {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub label: String,
+    pub mode: TriggerMode,
+    pub source_url: String,
+    pub link_filter: String,
+    pub image_filter: String,
+}
+
+impl Default for TriggerSource {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            label: String::new(),
+            mode: TriggerMode::List,
+            source_url: String::new(),
+            link_filter: String::new(),
+            image_filter: String::new(),
+        }
+    }
+}
+
 /// The user-editable part of a series' new-chapter trigger.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SeriesTriggerConfig {
@@ -758,6 +877,9 @@ pub struct SeriesTriggerConfig {
     pub link_filter: String,
     /// Image URL filter passed to the chapter import.
     pub image_filter: String,
+    /// Multi-source list (primary + mirror/reup sites). Falls back to `source_url` when empty.
+    #[serde(default)]
+    pub sources: Vec<TriggerSource>,
     pub min_dimension: u32,
     /// A chapter with fewer pages is treated as not fully published.
     pub min_pages: u32,
@@ -809,6 +931,48 @@ pub struct AutoRun {
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredWebChapter {
+    pub number: f64,
+    pub number_text: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchWebChapterInput {
+    pub number: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredLocalChapter {
+    pub number: String,
+    pub name: String,
+    pub path: String,
+    pub image_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchLocalChapterInput {
+    pub number: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchImportChapterOutcome {
+    pub number: String,
+    pub ok: bool,
+    pub page_count: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchImportResult {
+    pub succeeded: usize,
+    pub failed: usize,
+    pub items: Vec<BatchImportChapterOutcome>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

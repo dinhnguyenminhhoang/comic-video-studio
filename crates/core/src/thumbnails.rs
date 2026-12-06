@@ -1,7 +1,7 @@
 use crate::db::{SqlitePool, get_chapter_by_id, get_series_by_id};
 use crate::image_ops::{page_artifact_paths, resolve_worker_python};
 use crate::job::{JobEngine, JobError, ResourceKind};
-use crate::models::{PanelBbox, PipelineStep, WorkerEvent, WorkerRequest};
+use crate::models::{PanelBbox, PipelineStep, Series, WorkerEvent, WorkerRequest};
 use crate::story::load_story_material;
 use crate::timeline::chapter_render_dir;
 use crate::workspace::{Workspace, sha256_hex, write_atomic};
@@ -172,6 +172,30 @@ fn compilation_badge(from_number: &str, to_number: &str) -> String {
     crate::output_labels::chapter_range_badge(from_number, to_number)
 }
 
+fn collapse_spaces(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The project's English title when set, otherwise the series name.
+fn default_title(series: &Series) -> String {
+    let english = collapse_spaces(&series.project_settings.english_title);
+    let title = if english.is_empty() {
+        collapse_spaces(&series.name)
+    } else {
+        english
+    };
+    title.chars().take(120).collect()
+}
+
+/// Keep a title the user typed; a set still carrying the old default (the series
+/// name) switches to the English title once one is configured.
+fn editor_title(saved: Option<&ThumbnailSet>, series: &Series) -> String {
+    match saved {
+        Some(set) if set.title != collapse_spaces(&series.name) => set.title.clone(),
+        _ => default_title(series),
+    }
+}
+
 pub async fn get_chapter_thumbnails(
     pool: &SqlitePool,
     ws: &Workspace,
@@ -186,10 +210,7 @@ pub async fn get_chapter_thumbnails(
     let sources = collect_chapter_sources(pool, ws, chapter_id, None).await?;
     let render_dir = chapter_render_dir(pool, ws, chapter_id).await?;
     let saved = read_set(&render_dir);
-    let title = saved
-        .as_ref()
-        .map(|s| s.title.clone())
-        .unwrap_or(series.name.chars().take(120).collect());
+    let title = editor_title(saved.as_ref(), &series);
     let badge = saved
         .as_ref()
         .map(|s| s.badge.clone())
@@ -227,10 +248,7 @@ pub async fn get_compilation_thumbnails(
     }
     let comp_dir = crate::compilation::compilation_dir(pool, ws, &compilation).await?;
     let saved = read_set(&comp_dir);
-    let title = saved
-        .as_ref()
-        .map(|s| s.title.clone())
-        .unwrap_or(series.name.chars().take(120).collect());
+    let title = editor_title(saved.as_ref(), &series);
     let badge = saved
         .as_ref()
         .map(|s| s.badge.clone())
@@ -495,6 +513,24 @@ pub async fn ensure_chapter_thumbnails(
 ) -> Result<()> {
     let editor = get_chapter_thumbnails(pool, ws, chapter_id).await?;
     if let Some(set) = editor.generated {
+        if set.title != editor.title {
+            // The set still carries the old default title (the series name) and an
+            // English title is now configured: redraw it with the same frames and badge.
+            let redrawn = generate_chapter_thumbnails(
+                pool,
+                ws,
+                engine,
+                chapter_id,
+                &editor.title,
+                &set.badge,
+                &set.source_ids,
+            )
+            .await?;
+            if redrawn.selected_variant != set.selected_variant {
+                select_chapter_thumbnail(pool, ws, chapter_id, &set.selected_variant).await?;
+            }
+            return Ok(());
+        }
         if !PathBuf::from(&set.primary_abs_path).is_file() {
             let render_dir = chapter_render_dir(pool, ws, chapter_id).await?;
             save_selection(&render_dir, &set)?;
@@ -506,6 +542,34 @@ pub async fn ensure_chapter_thumbnails(
         ws,
         engine,
         chapter_id,
+        &editor.title,
+        &editor.badge,
+        &[],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn ensure_compilation_thumbnails(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    compilation_id: &str,
+) -> Result<()> {
+    let editor = get_compilation_thumbnails(pool, ws, compilation_id).await?;
+    if let Some(set) = editor.generated {
+        if !PathBuf::from(&set.primary_abs_path).is_file() {
+            let compilation = crate::compilation::get_compilation(pool, compilation_id).await?;
+            let comp_dir = crate::compilation::compilation_dir(pool, ws, &compilation).await?;
+            save_selection(&comp_dir, &set)?;
+        }
+        return Ok(());
+    }
+    generate_compilation_thumbnails(
+        pool,
+        ws,
+        engine,
+        compilation_id,
         &editor.title,
         &editor.badge,
         &[],

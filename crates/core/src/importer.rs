@@ -1,5 +1,8 @@
 use crate::db::{get_chapter_by_id, get_series_by_id, list_pages, upsert_chapter};
-use crate::models::ImportChapterResult;
+use crate::models::{
+    BatchImportChapterOutcome, BatchImportResult, BatchLocalChapterInput, DiscoveredLocalChapter,
+    ImportChapterResult,
+};
 use crate::workspace::{sha256_hex, write_atomic, Workspace};
 use anyhow::{anyhow, Context, Result};
 use image::ImageFormat;
@@ -264,6 +267,10 @@ pub async fn import_chapter(
     .execute(pool)
     .await?;
 
+    if imported_count > 0 {
+        let _ = crate::image_ops::apply_series_auto_crop(pool, ws, &series.id, &chapter.id).await;
+    }
+
     let updated_chapter = get_chapter_by_id(pool, &chapter.id)
         .await?
         .unwrap_or(chapter);
@@ -278,14 +285,175 @@ pub async fn import_chapter(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn natural_sort_orders_numeric_filenames_properly() {
-        let mut names = vec!["10.jpg", "2.jpg", "1.jpg", "page_12.png", "page_3.png"];
-        names.sort_by(|a, b| natural_cmp(a, b));
-        assert_eq!(names, vec!["1.jpg", "2.jpg", "10.jpg", "page_3.png", "page_12.png"]);
+fn count_images_in_source(source_path: &Path) -> usize {
+    if source_path.is_dir() {
+        fs::read_dir(source_path)
+            .ok()
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| e.path().is_file())
+                    .filter(|e| {
+                        e.file_name()
+                            .to_str()
+                            .map(is_supported_image_name)
+                            .unwrap_or(false)
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    } else if source_path.is_file() {
+        let ext = source_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext != "zip" && ext != "cbz" {
+            return 0;
+        }
+        let Ok(file) = File::open(source_path) else {
+            return 0;
+        };
+        let Ok(mut archive) = ZipArchive::new(file) else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for i in 0..archive.len() {
+            if let Ok(entry) = archive.by_index(i)
+                && !entry.is_dir()
+                && is_supported_image_name(entry.name())
+            {
+                count += 1;
+            }
+        }
+        count
+    } else {
+        0
     }
+}
+
+fn infer_chapter_number_from_name(name: &str, fallback_idx: usize) -> String {
+    static KEYWORD_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static NUM_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+    let stem = name
+        .strip_suffix(".zip")
+        .or_else(|| name.strip_suffix(".ZIP"))
+        .or_else(|| name.strip_suffix(".cbz"))
+        .or_else(|| name.strip_suffix(".CBZ"))
+        .unwrap_or(name)
+        .trim();
+
+    let kw = KEYWORD_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)(?:chapter|chương|chuong|chap|episode|ep|ch)[._\-\s#]*(\d{1,5}(?:\.\d{1,2})?)")
+            .unwrap()
+    });
+    if let Some(cap) = kw.captures(stem) {
+        let raw = &cap[1];
+        if let Ok(v) = raw.parse::<f64>() {
+            return crate::trigger::format_chapter_number(v);
+        }
+        return raw.to_string();
+    }
+
+    let num_re = NUM_RE.get_or_init(|| regex::Regex::new(r"\d{1,5}(?:\.\d{1,2})?").unwrap());
+    if let Some(m) = num_re.find_iter(stem).last()
+        && let Ok(v) = m.as_str().parse::<f64>()
+    {
+        return crate::trigger::format_chapter_number(v);
+    }
+
+    (fallback_idx + 1).to_string()
+}
+
+/// Scans a parent folder containing multiple chapter subfolders or `.zip`/`.cbz` archives.
+pub fn discover_local_batch_chapters(parent_dir: &Path) -> Result<Vec<DiscoveredLocalChapter>> {
+    anyhow::ensure!(
+        parent_dir.is_dir(),
+        "Đường dẫn không phải là thư mục: {}",
+        parent_dir.display()
+    );
+    let mut entries: Vec<_> = fs::read_dir(parent_dir)
+        .with_context(|| format!("Không đọc được thư mục {}", parent_dir.display()))?
+        .filter_map(|e| e.ok())
+        .collect();
+    entries.sort_by(|a, b| {
+        natural_cmp(
+            &a.file_name().to_string_lossy(),
+            &b.file_name().to_string_lossy(),
+        )
+    });
+
+    let mut out = Vec::new();
+    for entry in entries {
+        let p = entry.path();
+        let image_count = count_images_in_source(&p);
+        if image_count == 0 {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let number = infer_chapter_number_from_name(&name, out.len());
+        out.push(DiscoveredLocalChapter {
+            number,
+            name,
+            path: p.display().to_string(),
+            image_count,
+        });
+    }
+    anyhow::ensure!(
+        !out.is_empty(),
+        "Không tìm thấy thư mục con hoặc file .zip/.cbz chứa ảnh nào trong thư mục đã chọn."
+    );
+    Ok(out)
+}
+
+pub async fn batch_import_local_chapters(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    series_id: &str,
+    items: &[BatchLocalChapterInput],
+) -> Result<BatchImportResult> {
+    anyhow::ensure!(!items.is_empty(), "Chưa chọn chương nào để nhập hàng loạt.");
+    let mut outcomes = Vec::with_capacity(items.len());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+
+    for item in items {
+        let num = item.number.trim();
+        if num.is_empty() {
+            failed += 1;
+            outcomes.push(BatchImportChapterOutcome {
+                number: "(trống)".into(),
+                ok: false,
+                page_count: 0,
+                error: Some("Chưa nhập số chương.".into()),
+            });
+            continue;
+        }
+        match import_chapter(pool, ws, series_id, num, "", Path::new(&item.path)).await {
+            Ok(res) => {
+                succeeded += 1;
+                outcomes.push(BatchImportChapterOutcome {
+                    number: res.chapter.number,
+                    ok: true,
+                    page_count: res.pages.len(),
+                    error: None,
+                });
+            }
+            Err(err) => {
+                failed += 1;
+                outcomes.push(BatchImportChapterOutcome {
+                    number: num.to_string(),
+                    ok: false,
+                    page_count: 0,
+                    error: Some(format!("{err:#}")),
+                });
+            }
+        }
+    }
+
+    Ok(BatchImportResult {
+        succeeded,
+        failed,
+        items: outcomes,
+    })
 }

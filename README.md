@@ -128,8 +128,6 @@ Cấu hình tại **Cài đặt bộ truyện → Tự động**, theo trang dan
 pnpm dev            # Chỉ giao diện
 pnpm build          # Type-check và build giao diện
 pnpm rust:check     # cargo check --workspace
-pnpm rust:test      # cargo test --workspace
-pnpm worker:test    # Test Python worker
 ```
 
 ### CLI

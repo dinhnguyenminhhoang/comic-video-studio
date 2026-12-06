@@ -16,7 +16,12 @@ pub const DEFAULT_VOICE_PREVIEW_SAMPLE: &str =
 
 pub const YOUTUBE_DEFAULT_LANGUAGE: &str = "en";
 pub const YOUTUBE_DEFAULT_AUDIO_LANGUAGE: &str = "en";
+pub const YOUTUBE_TIMESTAMPS_HEADING: &str = "Timestamps:";
 pub const YOUTUBE_SHORT_DEFAULT_TAGS: &[&str] = &["shorts", "manhua", "manhwa", "recap"];
+
+pub fn chapter_marker_label(num: &str) -> String {
+    format!("Chapter {num}")
+}
 
 pub fn chapter_badge(num: &str) -> String {
     format!("CHAPTER {num}")

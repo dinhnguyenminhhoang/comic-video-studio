@@ -1,4 +1,10 @@
 import { create } from "zustand";
+import {
+  readSavedChapterSortOrder,
+  saveChapterSortOrder,
+  sortChapters,
+  type ChapterSortOrder,
+} from "../lib/chapterOrder";
 import type {
   AppSettings,
   AutoRun,
@@ -39,6 +45,7 @@ interface AppState {
   seriesList: Series[];
   selectedSeriesId: string | null;
   chapters: Chapter[];
+  chapterSortOrder: ChapterSortOrder;
   selectedChapterId: string | null;
   selectedCompilationId: string | null;
   publishMode: "chapter" | "compilation" | "shorts";
@@ -60,6 +67,8 @@ interface AppState {
   setSeriesList: (series: Series[]) => void;
   setSelectedSeriesId: (id: string | null) => void;
   setChapters: (chapters: Chapter[]) => void;
+  setChapterSortOrder: (order: ChapterSortOrder) => void;
+  toggleChapterSortOrder: () => void;
   setSelectedChapterId: (id: string | null) => void;
   setSelectedCompilationId: (id: string | null) => void;
   setPublishMode: (mode: "chapter" | "compilation" | "shorts") => void;
@@ -81,6 +90,7 @@ export const useAppStore = create<AppState>((set) => ({
   seriesList: [],
   selectedSeriesId: null,
   chapters: [],
+  chapterSortOrder: readSavedChapterSortOrder(),
   selectedChapterId: null,
   selectedCompilationId: null,
   publishMode: "chapter",
@@ -104,7 +114,24 @@ export const useAppStore = create<AppState>((set) => ({
     })),
   setSeriesList: (seriesList) => set({ seriesList }),
   setSelectedSeriesId: (selectedSeriesId) => set(state => state.selectedSeriesId === selectedSeriesId ? {} : { selectedSeriesId, selectedChapterId: null, selectedCompilationId: null, chapters: [], pages: [] }),
-  setChapters: (chapters) => set({ chapters }),
+  setChapters: (chapters) => set((state) => ({ chapters: sortChapters(chapters, state.chapterSortOrder) })),
+  setChapterSortOrder: (chapterSortOrder) =>
+    set((state) => {
+      saveChapterSortOrder(chapterSortOrder);
+      return {
+        chapterSortOrder,
+        chapters: sortChapters(state.chapters, chapterSortOrder),
+      };
+    }),
+  toggleChapterSortOrder: () =>
+    set((state) => {
+      const next: ChapterSortOrder = state.chapterSortOrder === "desc" ? "asc" : "desc";
+      saveChapterSortOrder(next);
+      return {
+        chapterSortOrder: next,
+        chapters: sortChapters(state.chapters, next),
+      };
+    }),
   setSelectedChapterId: (selectedChapterId) => set({ selectedChapterId }),
   setSelectedCompilationId: (selectedCompilationId) => set({ selectedCompilationId }),
   setPublishMode: (publishMode) => set({ publishMode }),

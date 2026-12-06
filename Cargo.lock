@@ -3272,6 +3272,7 @@ dependencies = [
  "anyhow",
  "clap",
  "pipeline-core",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

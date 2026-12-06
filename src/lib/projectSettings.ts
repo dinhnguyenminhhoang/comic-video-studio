@@ -40,7 +40,7 @@ export function backendDefaults(backend: TtsBackend): Pick<TtsConfig, "backend" 
     voice: backend === "local" ? "en-US-AndrewMultilingualNeural" : backend === "gemini" ? "Charon" : "onyx" };
 }
 export function defaultProjectSettings(): ProjectSettings {
-  return { genre: "", setting: "", plot_summary: "", style_preset: "dramatic", emotion_level: 3,
+  return { english_title: "", genre: "", setting: "", plot_summary: "", style_preset: "dramatic", emotion_level: 3,
     word_choice: "balanced", allow_slang: false, sample_lines: "", tts: { ...defaultTtsConfig }, pronunciations: [],
     automation: defaultAutomationSettings(), language: defaultLanguageStyle(),
     intro: defaultVideoCard(), outro: defaultVideoCard(), shorts: defaultShortsSettings() };

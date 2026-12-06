@@ -4,6 +4,7 @@ import {
   ArrowUp,
   Filter,
   Eye,
+  EyeOff,
   Loader2,
   Lock,
   Save,
@@ -147,6 +148,37 @@ export function PanelsView() {
     } catch (err) { setNotice(String(err)); } finally { setBusy(false); }
   };
 
+  const handleToggleExcludePanel = async (panel: PanelRecord) => {
+    if (!selectedChapterId || !currentPage) return;
+    if (panel.id.startsWith("temp-")) {
+      setNotice("Hãy bấm “Lưu khung” trước khi đánh dấu bỏ qua khung mới vẽ.");
+      return;
+    }
+    const isExcluded = decisions.some((d) => d.visual_id === panel.id && d.excluded);
+    setBusy(true);
+    try {
+      if (isExcluded) {
+        setDecisions(await tauriApi.restoreVisual(selectedChapterId, panel.id));
+        setNotice("Đã giữ lại khung. Tạo lại kịch bản và xuất lại video để áp dụng.");
+      } else {
+        setDecisions(
+          await tauriApi.excludeVisual(
+            selectedChapterId,
+            currentPage.id,
+            panel.id,
+            "Người dùng bỏ khỏi nội dung và video",
+          ),
+        );
+        setNotice("Đã bỏ khung này khỏi nội dung đọc & video. Tạo lại kịch bản / xuất lại video để áp dụng.");
+      }
+      if (currentSeries) setChapters(await tauriApi.listChapters(currentSeries.id));
+    } catch (err) {
+      setNotice(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSavePanels = async () => {
     if (!isTauriRuntime() || !currentPage || !selectedChapterId) return;
     setBusy(true);
@@ -256,8 +288,8 @@ export function PanelsView() {
   return (
     <div className="space-y-4">
       {preview && <ImagePreview initialIndex={preview.index} onClose={() => setPreview(null)} images={preview.mode === "page"
-        ? pages.map((p, index) => ({ id: p.id, src: toAssetUrl(p.abs_path), title: `Trang ${index + 1}`, width: p.width, height: p.height }))
-        : panels.map((p, index) => ({ id: p.id, src: toAssetUrl(currentPage.abs_path), title: `Khung ${index + 1} · Trang ${selectedPageIdx + 1}`, width: currentPage.width, height: currentPage.height, bbox: p.bbox }))} />}
+        ? pages.map((p, index) => ({ id: p.id, src: `${toAssetUrl(p.abs_path)}?v=${encodeURIComponent(p.hash)}`, title: `Trang ${index + 1}`, width: p.width, height: p.height }))
+        : panels.map((p, index) => ({ id: p.id, src: `${toAssetUrl(currentPage.abs_path)}?v=${encodeURIComponent(currentPage.hash)}`, title: `Khung ${index + 1} · Trang ${selectedPageIdx + 1}`, width: currentPage.width, height: currentPage.height, bbox: p.bbox }))} />}
       {notice && (
         <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-4 py-2 text-xs text-indigo-200">
           {notice}
@@ -355,7 +387,7 @@ export function PanelsView() {
               className="relative inline-block cursor-crosshair select-none"
             >
               <img
-                src={toAssetUrl(currentPage.abs_path)}
+                src={`${toAssetUrl(currentPage.abs_path)}?v=${encodeURIComponent(currentPage.hash)}`}
                 alt={`Trang ${currentPage.idx + 1}`}
                 draggable={false}
                 className="max-h-[68vh] w-auto object-contain"
@@ -447,13 +479,33 @@ export function PanelsView() {
                     <div className="font-mono font-semibold text-zinc-100">
                       Khung #{idx + 1}
                     </div>
-                    {decisions.some(d => d.visual_id === panel.id && d.excluded) && <div className="text-[11px] text-amber-300">AI đã bỏ khỏi nội dung</div>}
+                    {decisions.some(d => d.visual_id === panel.id && d.excluded) && (
+                      <div className="text-[11px] text-amber-300">
+                        {decisions.find(d => d.visual_id === panel.id)?.manual ? "Đã bỏ khỏi nội dung & video" : "AI đã bỏ khỏi nội dung"}
+                      </div>
+                    )}
                     <div className="font-mono text-[11px] text-zinc-500">
                       ({panel.bbox.x}, {panel.bbox.y}) · {panel.bbox.w}×{panel.bbox.h}
                     </div>
                   </div>
                   <div className="flex items-center gap-1">
                     <button type="button" aria-label={`Xem lớn khung ${idx + 1}`} title="Xem khung lớn" onClick={e => { e.stopPropagation(); setPreview({ mode: "panel", index: idx }); }} className="rounded p-1 text-indigo-300 hover:bg-zinc-800"><Eye className="h-3.5 w-3.5" /></button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      title={decisions.some(d => d.visual_id === panel.id && d.excluded) ? "Đang bỏ khỏi video — bấm để giữ lại" : "Bỏ khung này khỏi kịch bản & video (giữ ảnh gốc)"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleToggleExcludePanel(panel);
+                      }}
+                      className={`rounded p-1 disabled:opacity-40 ${
+                        decisions.some(d => d.visual_id === panel.id && d.excluded)
+                          ? "bg-amber-500/20 text-amber-300 hover:bg-amber-500/30"
+                          : "text-zinc-400 hover:bg-amber-500/15 hover:text-amber-200"
+                      }`}
+                    >
+                      <EyeOff className="h-3.5 w-3.5" />
+                    </button>
                     <button
                       type="button"
                       onClick={(e) => {

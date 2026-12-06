@@ -62,9 +62,9 @@ export function YoutubeSettings() {
         <li>Trong Google Cloud Console, bật <strong>YouTube Data API v3</strong> cho một dự án.</li>
         <li>Cấu hình màn hình đồng ý OAuth; nếu để chế độ Testing, thêm email của bạn vào Test users (phiên đăng nhập sẽ hết hạn sau 7 ngày).</li>
         <li>Tạo OAuth Client loại <strong>Desktop app</strong>, dán Client ID và Client Secret vào đây, bấm Lưu.</li>
-        <li>Bấm <strong>Kết nối kênh</strong>, đăng nhập trên trình duyệt và cấp đủ quyền.</li>
+        <li>Bấm <strong>Kết nối kênh</strong>, đăng nhập trên trình duyệt và cấp đủ quyền (xem kênh, tải video và quản lý danh sách phát / Playlist).</li>
       </ol>
-      <p className="mt-2 text-xs text-amber-300/90">Dự án API chưa được Google kiểm duyệt có thể chỉ đăng được video ở chế độ riêng tư.</p>
+      <p className="mt-2 text-xs text-amber-300/90">Dự án API chưa được Google kiểm duyệt có thể chỉ đăng được video ở chế độ riêng tư. Nếu bạn kết nối kênh từ bản cũ và cần thêm video vào Playlist, hãy bấm <strong>Kết nối lại / đổi kênh</strong> một lần để cấp thêm quyền Playlist.</p>
 
       <div className="mt-3 grid gap-2 md:grid-cols-2">
         <input type="password" aria-label="YouTube Client ID" className={inputClass} value={clientId} onChange={(e) => setClientId(e.target.value)}

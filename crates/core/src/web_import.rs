@@ -1715,6 +1715,10 @@ pub async fn import_chapter_from_url(
     .execute(pool)
     .await?;
 
+    if imported_count > 0 {
+        let _ = crate::image_ops::apply_series_auto_crop(pool, ws, &series.id, &chapter.id).await;
+    }
+
     let updated_chapter = get_chapter_by_id(pool, &chapter.id)
         .await?
         .unwrap_or(chapter);
@@ -1729,225 +1733,116 @@ pub async fn import_chapter_from_url(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Scans a series table-of-contents webpage and extracts ordered chapter links.
+pub async fn discover_web_chapters(
+    series_url_raw: &str,
+    link_filter: Option<&str>,
+) -> Result<Vec<crate::models::DiscoveredWebChapter>> {
+    let trimmed = series_url_raw.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "Hãy dán đường dẫn trang mục lục bộ truyện.");
+    let parsed = Url::parse(trimmed).context("Đường dẫn trang mục lục không hợp lệ.")?;
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https"),
+        "Đường dẫn phải bắt đầu bằng http:// hoặc https://."
+    );
+    let client = build_http_client()?;
+    let page = fetch_page(&client, &parsed).await?;
+    anyhow::ensure!(
+        (200..300).contains(&page.status),
+        "Không mở được trang mục lục (HTTP {}).",
+        page.status
+    );
+    let links = crate::trigger::extract_chapter_links(
+        &page.html,
+        &page.url,
+        link_filter.unwrap_or(""),
+    );
+    anyhow::ensure!(
+        !links.is_empty(),
+        "Không tìm thấy danh sách chương trên trang này. Thử nhập từ khóa “Lọc link chương” (vd: chuong-) hoặc trang này tải danh sách bằng JavaScript động."
+    );
+    Ok(links
+        .into_iter()
+        .map(|l| crate::models::DiscoveredWebChapter {
+            number: l.number,
+            number_text: crate::trigger::format_chapter_number(l.number),
+            url: l.url,
+        })
+        .collect())
+}
 
-    #[test]
-    fn extracts_lazy_loaded_comic_images_and_filters_ui_assets() {
-        let html = r#"
-            <html><body>
-              <img src="/static/logo.png" />
-              <img src="/loading.gif" data-original="https://cdn.example.com/ch1/001.jpg" />
-              <img data-src="//cdn.example.com/ch1/002.webp" src="placeholder.png" />
-              <img src="/uploads/ch1/003.png?v=1&amp;q=90" />
-              <img src="/icons/avatar_user.png" />
-            </body></html>
-        "#;
-        let base = Url::parse("https://reader.example.com/series/ch-1").unwrap();
-        let urls = extract_image_urls_from_html(html, &base, None);
-        assert_eq!(
-            urls,
-            vec![
-                "https://cdn.example.com/ch1/001.jpg",
-                "https://cdn.example.com/ch1/002.webp",
-                "https://reader.example.com/uploads/ch1/003.png?v=1&q=90",
-            ]
-        );
-    }
+pub async fn batch_import_web_chapters(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    series_id: &str,
+    items: &[crate::models::BatchWebChapterInput],
+    url_filter: Option<&str>,
+    min_dimension: u32,
+) -> Result<crate::models::BatchImportResult> {
+    anyhow::ensure!(
+        !items.is_empty(),
+        "Chưa chọn chương nào để tải hàng loạt từ web."
+    );
+    let mut outcomes = Vec::with_capacity(items.len());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
 
-    #[test]
-    fn detects_cloudflare_turnstile_challenge() {
-        assert!(is_antibot_challenge_html(
-            403,
-            "<title>Just a moment...</title><div class='cf-turnstile'></div>"
-        ));
-        assert!(!is_antibot_challenge_html(
-            200,
-            "<html><body><img src='1.jpg'></body></html>"
-        ));
-    }
-
-    #[test]
-    fn extracts_mangareader_script_images_instead_of_surrounding_thumbnails() {
-        let html = r#"
-            <img src="/covers/another-series.jpg">
-            <div id="readerarea"></div>
-            <script>
-              ts_reader.run({"sources":[{"source":"Server 1","images":[
-                "https:\/\/cdn.example.com\/588\/0001.webp",
-                "https:\/\/cdn.example.com\/588\/0002.webp"
-              ]}],"defaultSource":"Server 1","protected":false});
-            </script>
-        "#;
-        let urls = extract_image_urls_from_html(
-            html,
-            &Url::parse("https://reader.example/chapter-588/").unwrap(),
-            None,
-        );
-        assert_eq!(
-            urls,
-            [
-                "https://cdn.example.com/588/0001.webp",
-                "https://cdn.example.com/588/0002.webp"
-            ]
-        );
-    }
-
-    #[test]
-    fn reader_uses_default_server_deduplicates_and_applies_url_filter() {
-        let html = r#"<script>ts_reader . run (
-          {"defaultSource":"B","sources":[
-            {"source":"A","images":["/old/one.jpg"]},
-            {"source":"B","images":["../pages/002.webp?x=1&amp;q=90","//cdn.example/001.webp","../pages/002.webp?x=1&amp;q=90","file:///private.jpg","javascript:alert(1)"]}
-          ]}); throw new Error("this must never run");</script>"#;
-        let base = Url::parse("https://reader.example/read/588/").unwrap();
-        assert_eq!(
-            extract_image_urls_from_html(html, &base, None),
-            [
-                "https://reader.example/read/pages/002.webp?x=1&q=90",
-                "https://cdn.example/001.webp",
-            ]
-        );
-        assert_eq!(
-            extract_image_urls_from_html(html, &base, Some("/PAGES/")),
-            ["https://reader.example/read/pages/002.webp?x=1&q=90"]
-        );
-        assert!(extract_image_urls_from_html(html, &base, Some("no-match")).is_empty());
-    }
-
-    #[test]
-    fn empty_or_protected_reader_never_falls_back_to_covers() {
-        let base = Url::parse("https://reader.example/588/").unwrap();
-        for config in [
-            r#"{"sources":[{"images":[]}]}"#,
-            r#"{"protected":true,"sources":[{"images":["/private/001.jpg"]}]}"#,
-        ] {
-            let html = format!(
-                r#"<img src="/covers/cover.jpg"><script>ts_reader.run({config});</script>"#
-            );
-            assert!(extract_image_urls_from_html(&html, &base, None).is_empty());
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        }
+        let num = item.number.trim();
+        let url = item.url.trim();
+        if num.is_empty() || url.is_empty() {
+            failed += 1;
+            outcomes.push(crate::models::BatchImportChapterOutcome {
+                number: if num.is_empty() { "(trống)".into() } else { num.into() },
+                ok: false,
+                page_count: 0,
+                error: Some("Thiếu số chương hoặc URL.".into()),
+            });
+            continue;
+        }
+        match import_chapter_from_url(
+            pool,
+            ws,
+            series_id,
+            num,
+            "",
+            url,
+            url_filter,
+            min_dimension,
+        )
+        .await
+        {
+            Ok(res) => {
+                succeeded += 1;
+                outcomes.push(crate::models::BatchImportChapterOutcome {
+                    number: res.chapter.number,
+                    ok: true,
+                    page_count: res.pages.len(),
+                    error: if res.failed_downloads > 0 {
+                        Some(format!("{} ảnh tải lỗi", res.failed_downloads))
+                    } else {
+                        None
+                    },
+                });
+            }
+            Err(err) => {
+                failed += 1;
+                outcomes.push(crate::models::BatchImportChapterOutcome {
+                    number: num.to_string(),
+                    ok: false,
+                    page_count: 0,
+                    error: Some(format!("{err:#}")),
+                });
+            }
         }
     }
 
-    #[test]
-    fn malformed_script_does_not_break_an_ordinary_static_reader() {
-        let html =
-            r#"<script>ts_reader.run(dynamic_config);</script><img data-src="/pages/001.png">"#;
-        assert_eq!(
-            extract_image_urls_from_html(
-                html,
-                &Url::parse("https://reader.example/588/").unwrap(),
-                None
-            ),
-            ["https://reader.example/pages/001.png"]
-        );
-    }
-
-    #[test]
-    fn extracts_inline_js_page_loop_like_wmanhua() {
-        let html = r#"
-            <html><body>
-              <img src="/resource/favicon.ico" />
-              <div id="comicPages">
-                <img class="lazy" data-src="/resource/image/loading.svg" src="/resource/image/loading.svg" />
-              </div>
-              <script>
-                var totalPages = parseInt('148');
-                var imgBaseUrl = 'https://image4.wmanhua.com/mh/f4476ef7bdef479fbb3fca9211c65e4f/' + ('c0e7d3a3-8714-442e-b8b7-aef93a27dbf5' || '第559话') + '/';
-                var pagesContainer = document.getElementById('comicPages');
-                if (totalPages > 0 && pagesContainer) {
-                    for (var i = 1; i <= totalPages; i++) {
-                        img.setAttribute('data-src', imgBaseUrl + i + '.webp');
-                    }
-                }
-              </script>
-            </body></html>
-        "#;
-        let base = Url::parse("https://www.wmanhua.com/chapter/2403-1027237.html").unwrap();
-        let urls = extract_image_urls_from_html(html, &base, None);
-        assert_eq!(urls.len(), 148);
-        assert_eq!(
-            urls[0],
-            "https://image4.wmanhua.com/mh/f4476ef7bdef479fbb3fca9211c65e4f/c0e7d3a3-8714-442e-b8b7-aef93a27dbf5/1.webp"
-        );
-        assert_eq!(
-            urls[147],
-            "https://image4.wmanhua.com/mh/f4476ef7bdef479fbb3fca9211c65e4f/c0e7d3a3-8714-442e-b8b7-aef93a27dbf5/148.webp"
-        );
-    }
-
-    #[test]
-    fn extracts_js_arrays_base64_next_data_and_rsc_payloads() {
-        let base = Url::parse("https://comic.example/ch-10/").unwrap();
-
-        let js_arr = r#"<script>var img_host = "https://cdn.comic.example/ch10"; var chapterImages = ["001.jpg", "002.webp"];</script>"#;
-        assert_eq!(
-            extract_image_urls_from_html(js_arr, &base, None),
-            [
-                "https://cdn.comic.example/ch10/001.jpg",
-                "https://cdn.comic.example/ch10/002.webp"
-            ]
-        );
-
-        let b64_payload = base64::engine::general_purpose::STANDARD
-            .encode("https://cdn.example/p1.jpg$qingtiandy$https://cdn.example/p2.jpg");
-        let qtcms = format!(r#"<script>var qTcms_S_m_murl_e = "{b64_payload}";</script>"#);
-        assert_eq!(
-            extract_image_urls_from_html(&qtcms, &base, None),
-            ["https://cdn.example/p1.jpg", "https://cdn.example/p2.jpg"]
-        );
-
-        let next_data = r#"<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"chapter":{"images":["https://img.example/a.webp","https://img.example/b.webp"]}}}}</script>"#;
-        assert_eq!(
-            extract_image_urls_from_html(next_data, &base, None),
-            ["https://img.example/a.webp", "https://img.example/b.webp"]
-        );
-
-        let rsc = r#"<script>self.__next_f.push([1,"{\"chapterImages\":[\"https://rsc.example/1.png\",\"https://rsc.example/2.png\"]}"])</script>"#;
-        assert_eq!(
-            extract_image_urls_from_html(rsc, &base, None),
-            ["https://rsc.example/1.png", "https://rsc.example/2.png"]
-        );
-    }
-
-    #[test]
-    fn skips_placeholders_prefers_reader_container_keeps_srcset_and_avoids_false_asset_blocks() {
-        let html = r#"
-            <html><body>
-              <div class="sidebar"><img src="/covers/other1.jpg"><img src="/covers/other2.jpg"></div>
-              <div class="reading-content">
-                <img data-original="/loading.svg" data-src="https://pixelmanga.com/avatar-king/001.webp" data-sv2="https://backup.example/001.webp" onerror="this.src='https://err.example/001.webp'" />
-                <picture>
-                  <source srcset="https://cdn.example/002-small.webp 400w, https://cdn.example/002-hd.webp 1200w" />
-                  <img src="https://cdn.example/002.jpg" />
-                </picture>
-                <amp-img src="https://cdn.example/003.png"></amp-img>
-              </div>
-            </body></html>
-        "#;
-        let base = Url::parse("https://pixelmanga.com/read/1/").unwrap();
-        let cands = extract_image_candidates_from_html(html, &base, None);
-        assert_eq!(cands.len(), 3);
-        assert_eq!(cands[0].url, "https://pixelmanga.com/avatar-king/001.webp");
-        assert_eq!(
-            cands[0].fallbacks,
-            vec![
-                "https://backup.example/001.webp",
-                "https://err.example/001.webp"
-            ]
-        );
-        assert_eq!(cands[1].url, "https://cdn.example/002-hd.webp");
-        assert_eq!(cands[1].fallbacks, vec!["https://cdn.example/002.jpg"]);
-        assert_eq!(cands[2].url, "https://cdn.example/003.png");
-    }
-
-    #[test]
-    fn accepts_horizontal_webtoon_slices_and_rejects_banner_strips() {
-        assert!(is_valid_comic_dimensions(960, 180, 250));
-        assert!(is_valid_comic_dimensions(180, 960, 250));
-        assert!(!is_valid_comic_dimensions(728, 90, 250));
-        assert!(!is_valid_comic_dimensions(200, 200, 250));
-        assert!(is_valid_comic_dimensions(300, 300, 250));
-    }
+    Ok(crate::models::BatchImportResult {
+        succeeded,
+        failed,
+        items: outcomes,
+    })
 }

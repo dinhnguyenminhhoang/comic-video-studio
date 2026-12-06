@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { sortChapters } from "./chapterOrder";
 import { isTauriRuntime, tauriApi, type Chapter } from "./tauriApi";
 import { useAppStore } from "../store/useAppStore";
 
@@ -9,9 +10,10 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 /** Applies a fresh chapter list, keeping the selection when that chapter still exists. */
 function applyChapters(list: Chapter[]) {
   const store = useAppStore.getState();
-  if (!same(list, store.chapters)) store.setChapters(list);
-  if (!list.some((c) => c.id === store.selectedChapterId)) {
-    store.setSelectedChapterId(list[0]?.id ?? null);
+  const sorted = sortChapters(list, store.chapterSortOrder);
+  if (!same(sorted, store.chapters)) store.setChapters(sorted);
+  if (!sorted.some((c) => c.id === store.selectedChapterId)) {
+    store.setSelectedChapterId(sorted[0]?.id ?? null);
   }
 }
 

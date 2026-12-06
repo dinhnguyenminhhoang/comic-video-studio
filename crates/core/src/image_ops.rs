@@ -472,3 +472,336 @@ pub async fn inpaint_page_clean(
 
     get_page_clean_info(pool, ws, &page.id).await
 }
+
+fn page_backup_path(paths: &PageArtifactPaths, page_id: &str) -> PathBuf {
+    paths
+        .chapter_dir
+        .join("source")
+        .join("orig_pages")
+        .join(format!("{page_id}.png"))
+}
+
+pub async fn has_page_original_backup(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    page_id: &str,
+) -> Result<bool> {
+    let page = get_page_by_id(pool, page_id, ws.root())
+        .await?
+        .ok_or_else(|| anyhow!("Không tìm thấy trang: {page_id}"))?;
+    let paths = page_artifact_paths(ws, &page);
+    Ok(page_backup_path(&paths, &page.id).is_file())
+}
+
+async fn apply_modified_page_image(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    page: &Page,
+    paths: &PageArtifactPaths,
+    png_bytes: Vec<u8>,
+    new_width: i64,
+    new_height: i64,
+    create_backup: bool,
+) -> Result<()> {
+    let backup = page_backup_path(paths, &page.id);
+    if create_backup && !backup.is_file() && paths.original_path.is_file() {
+        if let Some(parent) = backup.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&paths.original_path, &backup)?;
+    }
+
+    let new_hash = sha256_hex(&png_bytes);
+    write_atomic(&paths.original_path, &png_bytes)?;
+
+    // Clear outdated per-page artifacts derived from the old image dimensions.
+    for old_artifact in [
+        &paths.clean_path,
+        &paths.auto_mask_path,
+        &paths.user_mask_path,
+        &paths.panels_json_path,
+        &paths.ocr_json_path,
+    ] {
+        if old_artifact.is_file() {
+            let _ = std::fs::remove_file(old_artifact);
+        }
+    }
+
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query("DELETE FROM visual_decisions WHERE page_id = ?")
+        .bind(&page.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM text_regions WHERE page_id = ?")
+        .bind(&page.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM panels WHERE page_id = ?")
+        .bind(&page.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE pages SET hash = ?, width = ?, height = ? WHERE id = ? AND chapter_id = ?")
+        .bind(&new_hash)
+        .bind(new_width)
+        .bind(new_height)
+        .bind(&page.id)
+        .bind(&page.chapter_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE chapters SET story_revision = story_revision + 1, updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(&page.chapter_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE jobs SET status = 'stale' WHERE chapter_id = ? AND status = 'succeeded' AND ((step IN ('panel_split', 'text_detect_ocr', 'inpaint') AND item_key = ?) OR step IN ('vision_scene', 'translate', 'script', 'tts', 'timeline_render', 'publish_youtube', 'story_memory'))",
+    )
+    .bind(&page.chapter_id)
+    .bind(&page.id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let _ = ws;
+    Ok(())
+}
+
+pub async fn crop_page_keep_box(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+    page_id: &str,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    let page = get_page_by_id(pool, page_id, ws.root())
+        .await?
+        .ok_or_else(|| anyhow!("Không tìm thấy trang: {page_id}"))?;
+    anyhow::ensure!(page.chapter_id == chapter_id, "Trang không thuộc chương đang chọn.");
+    let paths = page_artifact_paths(ws, &page);
+    let src_path = paths.original_path.clone();
+
+    let (png_bytes, out_w, out_h) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, i64, i64)> {
+        let decoded = image::open(&src_path)
+            .with_context(|| format!("Không đọc được ảnh trang {}", src_path.display()))?;
+        let (orig_w, orig_h) = (decoded.width(), decoded.height());
+        let cx = x.min(orig_w.saturating_sub(1));
+        let cy = y.min(orig_h.saturating_sub(1));
+        let cw = width.min(orig_w.saturating_sub(cx));
+        let ch = height.min(orig_h.saturating_sub(cy));
+        anyhow::ensure!(cw >= 32 && ch >= 32, "Vùng ảnh giữ lại phải tối thiểu 32×32 px.");
+        let cropped = decoded.crop_imm(cx, cy, cw, ch);
+        let mut buf = std::io::Cursor::new(Vec::new());
+        cropped
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .context("Không ghi được ảnh PNG sau khi cắt.")?;
+        Ok((buf.into_inner(), cw as i64, ch as i64))
+    })
+    .await
+    .map_err(|e| anyhow!(e.to_string()))??;
+
+    apply_modified_page_image(pool, ws, &page, &paths, png_bytes, out_w, out_h, true).await
+}
+
+pub async fn cut_page_vertical_band(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+    page_id: &str,
+    y_start: u32,
+    y_end: u32,
+) -> Result<()> {
+    let page = get_page_by_id(pool, page_id, ws.root())
+        .await?
+        .ok_or_else(|| anyhow!("Không tìm thấy trang: {page_id}"))?;
+    anyhow::ensure!(page.chapter_id == chapter_id, "Trang không thuộc chương đang chọn.");
+    let paths = page_artifact_paths(ws, &page);
+    let src_path = paths.original_path.clone();
+
+    let (png_bytes, out_w, out_h) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, i64, i64)> {
+        let decoded = image::open(&src_path)
+            .with_context(|| format!("Không đọc được ảnh trang {}", src_path.display()))?;
+        let (orig_w, orig_h) = (decoded.width(), decoded.height());
+        let ys = y_start.min(orig_h);
+        let ye = y_end.min(orig_h);
+        anyhow::ensure!(ye > ys, "Vùng cắt bỏ không hợp lệ.");
+        let top_h = ys;
+        let bot_h = orig_h.saturating_sub(ye);
+        let new_h = top_h + bot_h;
+        anyhow::ensure!(new_h >= 32, "Phần ảnh còn lại sau khi cắt phải cao tối thiểu 32 px.");
+        let rgba = decoded.to_rgba8();
+        let mut canvas = image::RgbaImage::new(orig_w, new_h);
+        if top_h > 0 {
+            let top = image::imageops::crop_imm(&rgba, 0, 0, orig_w, top_h).to_image();
+            image::imageops::replace(&mut canvas, &top, 0, 0);
+        }
+        if bot_h > 0 {
+            let bot = image::imageops::crop_imm(&rgba, 0, ye, orig_w, bot_h).to_image();
+            image::imageops::replace(&mut canvas, &bot, 0, top_h as i64);
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(canvas)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .context("Không ghi được ảnh PNG sau khi cắt nối.")?;
+        Ok((buf.into_inner(), orig_w as i64, new_h as i64))
+    })
+    .await
+    .map_err(|e| anyhow!(e.to_string()))??;
+
+    apply_modified_page_image(pool, ws, &page, &paths, png_bytes, out_w, out_h, true).await
+}
+
+pub async fn restore_page_original(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+    page_id: &str,
+) -> Result<()> {
+    let page = get_page_by_id(pool, page_id, ws.root())
+        .await?
+        .ok_or_else(|| anyhow!("Không tìm thấy trang: {page_id}"))?;
+    anyhow::ensure!(page.chapter_id == chapter_id, "Trang không thuộc chương đang chọn.");
+    let paths = page_artifact_paths(ws, &page);
+    let backup = page_backup_path(&paths, &page.id);
+    anyhow::ensure!(backup.is_file(), "Trang này chưa có bản sao lưu gốc để khôi phục.");
+
+    let backup_clone = backup.clone();
+    let (png_bytes, out_w, out_h) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, i64, i64)> {
+        let raw = std::fs::read(&backup_clone)?;
+        let decoded = image::load_from_memory(&raw)
+            .context("Không giải mã được ảnh gốc sao lưu.")?;
+        Ok((raw, decoded.width() as i64, decoded.height() as i64))
+    })
+    .await
+    .map_err(|e| anyhow!(e.to_string()))??;
+
+    apply_modified_page_image(pool, ws, &page, &paths, png_bytes, out_w, out_h, false).await?;
+    let _ = std::fs::remove_file(&backup);
+    Ok(())
+}
+
+pub async fn batch_crop_pages_pct(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+    page_ids: &[String],
+    x_pct: f64,
+    y_pct: f64,
+    w_pct: f64,
+    h_pct: f64,
+) -> Result<usize> {
+    anyhow::ensure!(
+        w_pct > 0.01 && h_pct > 0.01,
+        "Tỷ lệ vùng giữ lại quá nhỏ."
+    );
+    let mut count = 0usize;
+    for page_id in page_ids {
+        let Some(page) = get_page_by_id(pool, page_id, ws.root()).await? else {
+            continue;
+        };
+        if page.chapter_id != chapter_id || page.width < 32 || page.height < 32 {
+            continue;
+        }
+        let pw = page.width as f64;
+        let ph = page.height as f64;
+        let x = (pw * x_pct.clamp(0.0, 0.98)).round() as u32;
+        let y = (ph * y_pct.clamp(0.0, 0.98)).round() as u32;
+        let w = (pw * w_pct.clamp(0.02, 1.0)).round() as u32;
+        let h = (ph * h_pct.clamp(0.02, 1.0)).round() as u32;
+        if w >= 32 && h >= 32 {
+            crop_page_keep_box(pool, ws, chapter_id, &page.id, x, y, w, h).await?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+pub async fn batch_cut_pages_band_pct(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: &str,
+    page_ids: &[String],
+    y_start_pct: f64,
+    y_end_pct: f64,
+) -> Result<usize> {
+    let ys_pct = y_start_pct.clamp(0.0, 1.0);
+    let ye_pct = y_end_pct.clamp(0.0, 1.0);
+    anyhow::ensure!(ye_pct > ys_pct + 0.002, "Dải cắt bỏ không hợp lệ.");
+    let mut count = 0usize;
+    for page_id in page_ids {
+        let Some(page) = get_page_by_id(pool, page_id, ws.root()).await? else {
+            continue;
+        };
+        if page.chapter_id != chapter_id || page.height < 64 {
+            continue;
+        }
+        let ph = page.height as f64;
+        let ys = (ph * ys_pct).round() as u32;
+        let ye = (ph * ye_pct).round() as u32;
+        let remaining = (page.height as u32).saturating_sub(ye.saturating_sub(ys));
+        if ye > ys && remaining >= 32 {
+            cut_page_vertical_band(pool, ws, chapter_id, &page.id, ys, ye).await?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Applies the series' configured `AutoCropConfig` to newly imported pages of `chapter_id`.
+/// Pages that already have an `orig_pages` backup are skipped so re-importing never double-crops.
+pub async fn apply_series_auto_crop(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    series_id: &str,
+    chapter_id: &str,
+) -> Result<usize> {
+    let Some(series) = crate::db::get_series_by_id(pool, series_id).await? else {
+        return Ok(0);
+    };
+    let ac = &series.project_settings.automation.auto_crop;
+    if !ac.enabled {
+        return Ok(0);
+    }
+    let pages = crate::db::list_pages(pool, chapter_id, ws.root()).await?;
+    let total = pages.len();
+    if total == 0 {
+        return Ok(0);
+    }
+    let mut cropped = 0usize;
+    for (idx, page) in pages.iter().enumerate() {
+        let paths = page_artifact_paths(ws, page);
+        if page_backup_path(&paths, &page.id).is_file() {
+            continue;
+        }
+        let mut top_pct = ac.all_pages_top_pct.max(0.0);
+        let mut bot_pct = ac.all_pages_bottom_pct.max(0.0);
+        if idx == 0 {
+            top_pct = top_pct.max(ac.first_page_top_pct);
+        }
+        if idx + 1 == total {
+            bot_pct = bot_pct.max(ac.last_page_bottom_pct);
+        }
+        if (top_pct < 0.1 && bot_pct < 0.1) || (top_pct + bot_pct) >= 90.0 {
+            continue;
+        }
+        let pw = page.width.max(0) as u32;
+        let ph = page.height.max(0) as u32;
+        if pw < 32 || ph < 64 {
+            continue;
+        }
+        let y = ((ph as f64) * (top_pct as f64 / 100.0)).round() as u32;
+        let cut_bot = ((ph as f64) * (bot_pct as f64 / 100.0)).round() as u32;
+        let keep_h = ph.saturating_sub(y.saturating_add(cut_bot));
+        if keep_h >= 32 && keep_h < ph {
+            if crop_page_keep_box(pool, ws, chapter_id, &page.id, 0, y, pw, keep_h)
+                .await
+                .is_ok()
+            {
+                cropped += 1;
+            }
+        }
+    }
+    Ok(cropped)
+}

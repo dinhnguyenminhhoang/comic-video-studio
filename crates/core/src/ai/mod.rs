@@ -1,6 +1,7 @@
 pub mod batch;
 pub mod character_guard;
 pub mod english;
+pub mod handoff;
 pub mod pipeline;
 pub mod pricing;
 pub mod prompts;
@@ -50,6 +51,8 @@ pub struct UnifiedRequest {
     pub json_schema: Option<serde_json::Value>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

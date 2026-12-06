@@ -371,26 +371,10 @@ pub async fn create_manual(
     step: Option<u32>,
 ) -> Result<Vec<Compilation>> {
     ensure!(
-        from.is_finite() && to.is_finite() && from >= 0.0 && from <= to,
-        "Khoảng chương không hợp lệ."
-    );
-    ensure!(
         step.is_none_or(|s| (1..=MAX_GROUP_SIZE).contains(&s)),
         "Bước nhảy phải từ 1 đến {MAX_GROUP_SIZE}."
     );
-    let mut chapters: Vec<(f64, Chapter)> = db::list_chapters_by_series(pool, series_id)
-        .await?
-        .into_iter()
-        .filter(|c| c.page_count > 0)
-        .filter_map(|c| Some((crate::trigger::chapter_value(&c.number)?, c)))
-        .filter(|(n, _)| *n >= from - EPSILON && *n <= to + EPSILON)
-        .collect();
-    chapters.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let chapters: Vec<Chapter> = chapters.into_iter().map(|(_, c)| c).collect();
-    ensure!(
-        !chapters.is_empty(),
-        "Không có chương nào đã tải trong khoảng này."
-    );
+    let chapters = chapters_in_range(pool, series_id, from, to).await?;
     let size = step.map_or(chapters.len(), |s| s as usize);
     ensure!(
         size <= MAX_GROUP_SIZE as usize,
@@ -437,6 +421,105 @@ pub async fn create_manual(
         created.push(get_compilation(pool, &id).await?);
     }
     Ok(created)
+}
+
+/// Joins chapters numbered `from`..=`to` right away, in this process, for the command-line
+/// agent workflow (`pipeline-cli compile`). Unlike `create_manual` it never queues a chapter
+/// production, which the app would make with the AI provider: every chapter must already have
+/// its video. Groups are made as in `create_manual` and joined as the app's queue would.
+pub async fn compile_now(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &crate::job::JobEngine,
+    series_id: &str,
+    from: f64,
+    to: f64,
+    step: Option<u32>,
+) -> Result<Vec<Compilation>> {
+    let chapters = chapters_in_range(pool, series_id, from, to).await?;
+    let missing = without_video(
+        pool,
+        ws,
+        &chapters.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+    )
+    .await?;
+    let numbers: Vec<&str> = chapters
+        .iter()
+        .filter(|c| missing.contains(&c.id))
+        .map(|c| c.number.as_str())
+        .collect();
+    ensure!(
+        numbers.is_empty(),
+        "Các chương chưa có video 1080p: {}. Làm video từng chương trước (pipeline-cli produce).",
+        numbers.join(", ")
+    );
+
+    let mut joined = Vec::new();
+    for item in create_manual(pool, ws, series_id, from, to, step).await? {
+        match readiness(pool, ws, &item).await? {
+            Readiness::Ready(parts) => {
+                ensure!(
+                    claim(pool, &item.id).await?,
+                    "Tập {} vừa bị hủy hoặc đang được app ghép.",
+                    item.label()
+                );
+                let merged = async {
+                    // The same single FFmpeg slot as chapter rendering.
+                    let _permit = engine
+                        .acquire_resource(crate::job::ResourceKind::Ffmpeg)
+                        .await?;
+                    merge(pool, ws, &item, &parts).await
+                }
+                .await;
+                if let Err(error) = merged {
+                    let error = crate::secrets::redact_secrets(&format!("Ghép video lỗi: {error:#}"));
+                    set_blocked(pool, &item.id, "merging", &error, true).await?;
+                    anyhow::bail!("{} ({}): {error}", item.label(), item.id);
+                }
+            }
+            Readiness::Waiting => {
+                // Left waiting, the app's queue would join it later on its own.
+                mark_cancelled(pool, &item.id).await?;
+                anyhow::bail!(
+                    "Một chương của {} đang được xử lý ở nơi khác. Chờ xong rồi chạy lại.",
+                    item.label()
+                );
+            }
+            Readiness::Blocked { error, retryable } => {
+                set_blocked(pool, &item.id, "waiting", &error, retryable).await?;
+                anyhow::bail!("{} ({}): {error}", item.label(), item.id);
+            }
+        }
+        joined.push(get_compilation(pool, &item.id).await?);
+    }
+    Ok(joined)
+}
+
+/// Imported chapters of a series numbered `from`..=`to`, in reading order.
+async fn chapters_in_range(
+    pool: &SqlitePool,
+    series_id: &str,
+    from: f64,
+    to: f64,
+) -> Result<Vec<Chapter>> {
+    ensure!(
+        from.is_finite() && to.is_finite() && from >= 0.0 && from <= to,
+        "Khoảng chương không hợp lệ."
+    );
+    let mut chapters: Vec<(f64, Chapter)> = db::list_chapters_by_series(pool, series_id)
+        .await?
+        .into_iter()
+        .filter(|c| c.page_count > 0)
+        .filter_map(|c| Some((crate::trigger::chapter_value(&c.number)?, c)))
+        .filter(|(n, _)| *n >= from - EPSILON && *n <= to + EPSILON)
+        .collect();
+    chapters.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let chapters: Vec<Chapter> = chapters.into_iter().map(|(_, c)| c).collect();
+    ensure!(
+        !chapters.is_empty(),
+        "Không có chương nào đã tải trong khoảng này."
+    );
+    Ok(chapters)
 }
 
 /// Queues a downloaded group from the new-chapter check and moves the series' progress past it,
@@ -708,7 +791,7 @@ async fn readiness(pool: &SqlitePool, ws: &Workspace, item: &Compilation) -> Res
                 let strip_intro = total > 1 && idx > 0;
                 let strip_outro = total > 1 && idx + 1 < total;
                 parts.push(build_merge_part(
-                    format!("Chương {}", chapter.number),
+                    crate::output_labels::chapter_marker_label(&chapter.number),
                     video,
                     strip_intro,
                     strip_outro,
@@ -807,6 +890,87 @@ async fn output_path(pool: &SqlitePool, ws: &Workspace, item: &Compilation) -> R
         .join(format!("{}_chap_{range}_1080p.mp4", series.slug)))
 }
 
+/// Renames `…_1080p.mp4` after the joined video's real height (e.g. `…_2160p.mp4` for 4K).
+/// Keeps the original name when the height cannot be read or the rename fails.
+async fn name_by_resolution(joined: &Path) -> PathBuf {
+    let Some(stem) = joined
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix("_1080p.mp4"))
+    else {
+        return joined.to_path_buf();
+    };
+    let tag = crate::video_merge::quality_tag(joined, "1080p").await;
+    if tag == "1080p" {
+        return joined.to_path_buf();
+    }
+    let renamed = joined.with_file_name(format!("{stem}_{tag}.mp4"));
+    match std::fs::rename(joined, &renamed) {
+        Ok(()) => {
+            let old_srt = joined.with_extension("srt");
+            if old_srt.is_file() {
+                let _ = std::fs::rename(&old_srt, renamed.with_extension("srt"));
+            }
+            renamed
+        }
+        Err(_) => joined.to_path_buf(),
+    }
+}
+
+/// Reads `chapters.txt` generated by FFmpeg merge, or estimates markers from segment durations.
+pub async fn compilation_time_markers(
+    pool: &SqlitePool,
+    ws: Option<&Workspace>,
+    item: &Compilation,
+) -> Option<String> {
+    if item.chapter_ids.len() < 2 {
+        return None;
+    }
+    if let Some(vp) = item.video_path.as_deref()
+        && let Some(parent) = Path::new(vp).parent()
+    {
+        let path = parent.join("chapters.txt");
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && raw.lines().count() >= 2
+        {
+            return Some(raw.trim().to_string());
+        }
+    }
+    if let Some(ws) = ws
+        && let Ok(dir) = compilation_dir(pool, ws, item).await
+    {
+        let path = dir.join("chapters.txt");
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && raw.lines().count() >= 2
+        {
+            return Some(raw.trim().to_string());
+        }
+    }
+    let mut parts = Vec::new();
+    for cid in &item.chapter_ids {
+        let Ok(Some(ch)) = db::get_chapter_by_id(pool, cid).await else {
+            continue;
+        };
+        let dur: Option<i64> = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(COALESCE(duration_ms, 0)), 0) FROM script_segments WHERE chapter_id = ?",
+        )
+        .bind(cid)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+        let ms = dur.unwrap_or(0).max(0) as u64;
+        if ms > 0 {
+            parts.push((crate::output_labels::chapter_marker_label(&ch.number), ms));
+        }
+    }
+    if parts.len() >= 2 {
+        Some(crate::video_merge::time_markers(&parts).trim().to_string())
+    } else {
+        None
+    }
+}
+
 /// Joins a claimed group and records the video.
 pub(crate) async fn merge(
     pool: &SqlitePool,
@@ -814,8 +978,22 @@ pub(crate) async fn merge(
     item: &Compilation,
     parts: &[MergePart],
 ) -> Result<()> {
-    let output = output_path(pool, ws, item).await?;
-    crate::video_merge::merge_videos(parts, &output).await?;
+    let joined = output_path(pool, ws, item).await?;
+    crate::video_merge::merge_videos(parts, &joined).await?;
+    let output = name_by_resolution(&joined).await;
+    // A join from an earlier run at another resolution would be left behind under its old name.
+    if let Some(previous) = item.video_path.as_deref().map(PathBuf::from)
+        && previous != output
+        && previous.parent() == output.parent()
+    {
+        if previous.is_file() {
+            let _ = std::fs::remove_file(&previous);
+        }
+        let prev_srt = previous.with_extension("srt");
+        if prev_srt.is_file() {
+            let _ = std::fs::remove_file(&prev_srt);
+        }
+    }
     sqlx::query("UPDATE compilations SET status = 'succeeded', video_path = ?, retries = 0, finished_at = datetime('now') WHERE id = ? AND status = 'merging'")
         .bind(output.display().to_string())
         .bind(&item.id)

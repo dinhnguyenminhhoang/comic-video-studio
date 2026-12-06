@@ -134,6 +134,7 @@ export function SettingsView() {
   const [cleanupPreview, setCleanupPreview] =
     useState<LocalCleanupPreview | null>(null);
   const [includeRenderCache, setIncludeRenderCache] = useState(true);
+  const [includeUnuploaded, setIncludeUnuploaded] = useState(false);
   const [scanningCleanup, setScanningCleanup] = useState(false);
   const [cleaningAllLocal, setCleaningAllLocal] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
@@ -325,12 +326,16 @@ export function SettingsView() {
     }));
   };
 
-  const handleScanLocalCleanup = async (withCache = includeRenderCache) => {
+  const handleScanLocalCleanup = async (
+    withCache = includeRenderCache,
+    withUnuploaded = includeUnuploaded,
+  ) => {
     if (!isTauriRuntime()) return;
     setScanningCleanup(true);
     try {
       const preview = await tauriApi.previewUploadedLocalCleanup({
         includeRenderCache: withCache,
+        includeUnuploaded: withUnuploaded,
       });
       setCleanupPreview(preview);
     } catch (err) {
@@ -346,6 +351,7 @@ export function SettingsView() {
     try {
       const preview = await tauriApi.previewUploadedLocalCleanup({
         includeRenderCache,
+        includeUnuploaded,
       });
       setCleanupPreview(preview);
       const totalFiles =
@@ -356,16 +362,25 @@ export function SettingsView() {
         return;
       }
       const ok = await confirmDialog({
-        title: "Dọn dẹp toàn bộ file local đã đẩy lên Drive",
-        message: `Xóa ${totalFiles} file video/SRT đã xác nhận có trên Google Drive${
-          includeRenderCache ? " và cache render" : ""
-        } (~${totalMb} MB)? Video đã sửa sau khi upload hoặc đang chờ ghép tổng hợp sẽ được giữ lại an toàn.`,
-        confirmLabel: "Xóa để giải phóng dung lượng",
+        title: includeUnuploaded
+          ? "Xóa toàn bộ video local (bao gồm cả video chưa upload)"
+          : "Dọn dẹp file đã lên cả Google Drive & YouTube",
+        message: includeUnuploaded
+          ? `Xóa TOÀN BỘ ${totalFiles} file video/Short/SRT trên máy (kể cả video CHƯA đăng YouTube và CHƯA đẩy lên Google Drive)${
+              includeRenderCache ? " và cache render" : ""
+            } (~${totalMb} MB)?\n\nẢnh trang, bản dịch, kịch bản và giọng đọc vẫn được giữ nguyên. Các chương đang chạy hoặc chờ ghép tổng hợp sẽ được bỏ qua an toàn.`
+          : `Xóa ${totalFiles} file video/Short/SRT đã xác nhận có mặt trên CẢ Google Drive lẫn YouTube${
+              includeRenderCache ? " và cache render" : ""
+            } (~${totalMb} MB)? Video chưa đăng YouTube, chưa đẩy Drive, đã sửa sau khi upload hoặc đang chạy sẽ được giữ lại an toàn.`,
+        confirmLabel: includeUnuploaded
+          ? "Xóa toàn bộ video local"
+          : "Xóa để giải phóng dung lượng",
         danger: true,
       });
       if (!ok) return;
       const res = await tauriApi.cleanupUploadedLocalFiles({
         includeRenderCache,
+        includeUnuploaded,
       });
       const freedMb = (res.freed_bytes / (1024 * 1024)).toFixed(1);
       const deletedFiles =
@@ -374,7 +389,7 @@ export function SettingsView() {
         `Đã xóa ${deletedFiles} file local & ${res.deleted_cache_dirs} thư mục cache (giải phóng ${freedMb} MB).`
       );
       const refreshed = await tauriApi
-        .previewUploadedLocalCleanup({ includeRenderCache })
+        .previewUploadedLocalCleanup({ includeRenderCache, includeUnuploaded })
         .catch(() => null);
       if (refreshed) setCleanupPreview(refreshed);
     } catch (err) {
@@ -936,21 +951,36 @@ export function SettingsView() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 font-semibold text-zinc-200">
               <HardDrive className="h-4 w-4 text-amber-400" />
-              Dọn dẹp file local đã lên Google Drive
+              Dọn dẹp file video local
             </div>
-            <label className="flex items-center gap-2 text-zinc-300">
-              <input
-                type="checkbox"
-                checked={includeRenderCache}
-                onChange={(e) => {
-                  const checked = e.target.checked;
-                  setIncludeRenderCache(checked);
-                  handleScanLocalCleanup(checked);
-                }}
-                className="h-3.5 w-3.5 accent-amber-500"
-              />
-              Bao gồm cache render tạm (segments, clips)
-            </label>
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="flex items-center gap-2 text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={includeRenderCache}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setIncludeRenderCache(checked);
+                    handleScanLocalCleanup(checked, includeUnuploaded);
+                  }}
+                  className="h-3.5 w-3.5 accent-amber-500"
+                />
+                Bao gồm cache render tạm (segments, clips)
+              </label>
+              <label className="flex items-center gap-2 text-rose-300">
+                <input
+                  type="checkbox"
+                  checked={includeUnuploaded}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setIncludeUnuploaded(checked);
+                    handleScanLocalCleanup(includeRenderCache, checked);
+                  }}
+                  className="h-3.5 w-3.5 accent-rose-500"
+                />
+                Bao gồm cả video chưa đăng YouTube & chưa đẩy Drive
+              </label>
+            </div>
           </div>
 
           <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
@@ -977,12 +1007,12 @@ export function SettingsView() {
                   {cleanupPreview.skipped_busy_or_changed > 0 && (
                     <span className="ml-2 text-amber-300">
                       · Giữ an toàn: {cleanupPreview.skipped_busy_or_changed} mục
-                      (đang sửa / đang dùng / chờ ghép tổng hợp)
+                      (chưa đăng YouTube / đang chạy / chờ ghép tập)
                     </span>
                   )}
                 </>
               ) : (
-                "Bấm Quét dung lượng để kiểm tra các file đã đồng bộ lên Drive."
+                "Bấm Quét dung lượng để kiểm tra các file đã đồng bộ lên cả Drive & YouTube."
               )}
             </div>
 
@@ -1008,14 +1038,20 @@ export function SettingsView() {
                   (cleanupPreview?.total_bytes ?? 0) === 0
                 }
                 onClick={handleCleanupAllLocal}
-                className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+                className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1 text-xs font-medium disabled:opacity-40 ${
+                  includeUnuploaded
+                    ? "border-rose-500/50 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                    : "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                }`}
               >
                 {cleaningAllLocal ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <Trash2 className="h-3.5 w-3.5" />
                 )}
-                Dọn dẹp toàn bộ file đã lên Drive
+                {includeUnuploaded
+                  ? "Xóa toàn bộ video local (kể cả chưa upload)"
+                  : "Dọn dẹp file đã lên Drive & YouTube"}
               </button>
             </div>
           </div>

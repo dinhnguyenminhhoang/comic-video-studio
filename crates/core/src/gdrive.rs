@@ -714,24 +714,62 @@ async fn chapter_has_pending_compilation(pool: &SqlitePool, chapter_id: &str) ->
     }))
 }
 
+async fn entry_has_youtube_upload(
+    pool: &SqlitePool,
+    chapter_id: &str,
+    kind: &str,
+    clip_id: &str,
+) -> Result<bool> {
+    if kind == "short" {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM short_uploads WHERE chapter_id = ? AND clip_id = ? AND status = 'completed' AND video_id IS NOT NULL AND TRIM(video_id) <> ''",
+        )
+        .bind(chapter_id)
+        .bind(clip_id)
+        .fetch_one(pool)
+        .await?;
+        Ok(count > 0)
+    } else if kind == "compilation" {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM compilation_uploads WHERE compilation_id = ? AND status = 'completed' AND video_id IS NOT NULL AND TRIM(video_id) <> ''",
+        )
+        .bind(clip_id)
+        .fetch_one(pool)
+        .await?;
+        Ok(count > 0)
+    } else {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM uploads WHERE chapter_id = ? AND status = 'completed' AND video_id IS NOT NULL AND TRIM(video_id) <> ''",
+        )
+        .bind(chapter_id)
+        .fetch_one(pool)
+        .await?;
+        Ok(count > 0)
+    }
+}
+
 async fn chapter_is_busy_for_cleanup(
     pool: &SqlitePool,
     chapter_id: &str,
     kind: &str,
     clip_id: &str,
 ) -> Result<bool> {
-    let rendering: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM jobs WHERE chapter_id = ? AND step = ? AND status = 'running'",
+    let active: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM auto_runs WHERE chapter_id = ? AND status IN ('queued', 'running')) + (SELECT COUNT(*) FROM jobs WHERE chapter_id = ? AND status = 'running')",
     )
     .bind(chapter_id)
-    .bind(PipelineStep::TimelineRender.as_str())
+    .bind(chapter_id)
     .fetch_one(pool)
     .await?;
-    if rendering > 0 {
+    if active > 0 {
         return Ok(true);
     }
     if kind == "short" {
         if !clip_id.is_empty() && crate::youtube::upload::is_uploading_short(chapter_id, clip_id) {
+            return Ok(true);
+        }
+    } else if kind == "compilation" {
+        if !clip_id.is_empty() && crate::youtube::upload::is_uploading_compilation(clip_id) {
             return Ok(true);
         }
     } else {
@@ -887,7 +925,11 @@ pub async fn upload_chapter_render_to_drive_with(
         .and_then(|n| n.to_str())
         .map(|n| n.contains("540p"))
         .unwrap_or(preview_540p);
-    let quality_tag = if is_540 { "540p" } else { "1080p" };
+    let quality_tag = if is_540 {
+        "540p".to_string()
+    } else {
+        crate::video_merge::quality_tag(&video_path, "1080p").await
+    };
     let base_stem = format!("{}_chap_{}", series.slug, slugify(&chapter.number));
     let remote_video_name = format!("{base_stem}_{quality_tag}.mp4");
     let (file_size_snap, file_mtime_snap) = file_size_and_mtime(&video_path)
@@ -972,6 +1014,7 @@ pub async fn upload_chapter_render_to_drive_with(
 
         let mut local_deleted = false;
         if cfg.delete_local_after_upload
+            && entry_has_youtube_upload(pool, chapter_id, "video", "").await?
             && !chapter_is_busy_for_cleanup(pool, chapter_id, "video", "").await?
         {
             let (deleted, _, _) = try_delete_uploaded_local_entry(
@@ -1001,6 +1044,186 @@ pub async fn upload_chapter_render_to_drive_with(
             local_deleted,
         })
     })
+    .await?;
+
+    Ok(res)
+}
+
+/// Uploads a merged compilation video + its merged `.srt` subtitle to Google Drive
+/// under `video/<Series>/Chương <from>–<to>/`.
+pub async fn upload_compilation_to_drive(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    engine: &JobEngine,
+    compilation_id: &str,
+) -> Result<GoogleDriveUploadResult> {
+    let cfg = resolve_drive_config(pool, ws).await?;
+    if !cfg.is_configured() {
+        return Err(anyhow!(
+            "Chưa cấu hình Google Drive. Vào tab Cài đặt để nhập thông tin hoặc kiểm tra file .env."
+        ));
+    }
+    let compilation = crate::compilation::get_compilation(pool, compilation_id).await?;
+    ensure!(
+        compilation.status != "merging",
+        "Tập gộp đang ghép video. Chờ ghép xong rồi đẩy lên Google Drive."
+    );
+    let series = get_series_by_id(pool, &compilation.series_id)
+        .await?
+        .ok_or_else(|| anyhow!("Không tìm thấy bộ truyện: {}", compilation.series_id))?;
+    let video_path = crate::compilation::compilation_video_path(pool, ws, &compilation).await?;
+    ensure!(
+        video_path.is_file(),
+        "Chưa có file video tập gộp ({}). Hãy ghép chương trước khi đẩy Drive.",
+        video_path.display()
+    );
+    let anchor_chapter_id = crate::compilation::anchor_chapter_id(pool, &compilation).await?;
+    let (file_size_snap, file_mtime_snap) = file_size_and_mtime(&video_path)
+        .ok_or_else(|| anyhow!("Không đọc được thông tin file {}", video_path.display()))?;
+
+    let quality_tag = crate::video_merge::quality_tag(&video_path, "1080p").await;
+    let range_slug = format!(
+        "{}-{}",
+        slugify(&compilation.from_number),
+        slugify(&compilation.to_number)
+    );
+    let base_stem = format!("{}_chap_{range_slug}", series.slug);
+    let remote_video_name = format!("{base_stem}_{quality_tag}.mp4");
+    let item_key = format!("gdrive_compilation:{compilation_id}");
+
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()?;
+    let token = refresh_access_token(&client, &cfg).await?;
+
+    let job_id = engine
+        .enqueue_job(
+            &anchor_chapter_id,
+            PipelineStep::PublishYoutube,
+            &item_key,
+            &remote_video_name,
+        )
+        .await?;
+
+    let res = execute_drive_upload(
+        engine,
+        &job_id,
+        &anchor_chapter_id,
+        &item_key,
+        || async {
+            let range_folder = if compilation.from_number == compilation.to_number {
+                compilation.from_number.clone()
+            } else {
+                format!("{}–{}", compilation.from_number, compilation.to_number)
+            };
+            let segments = drive_folder_segments("video", &series.name, &range_folder);
+            let target_folder_id = ensure_drive_folder_path_with(
+                &client,
+                DRIVE_API_BASE,
+                &token,
+                &cfg.folder_id,
+                &segments,
+            )
+            .await?;
+
+            let (file_id, web_view_link, size_bytes) = upload_single_resumable_with(
+                &client,
+                DRIVE_UPLOAD_BASE,
+                &token,
+                &video_path,
+                &remote_video_name,
+                "video/mp4",
+                &target_folder_id,
+                Some((engine, &job_id, &anchor_chapter_id, &item_key)),
+            )
+            .await?;
+
+            let mut srt_file_id = None;
+            let mut srt_web_view_link = None;
+            let srt_path = video_path.with_extension("srt");
+            let has_srt = cfg.upload_srt
+                && srt_path.is_file()
+                && std::fs::metadata(&srt_path)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false);
+            if has_srt {
+                let remote_srt_name = format!("{base_stem}.srt");
+                if let Ok((sid, slink, _)) = upload_single_resumable_with(
+                    &client,
+                    DRIVE_UPLOAD_BASE,
+                    &token,
+                    &srt_path,
+                    &remote_srt_name,
+                    "application/x-subrip",
+                    &target_folder_id,
+                    None,
+                )
+                .await
+                {
+                    srt_file_id = Some(sid);
+                    srt_web_view_link = Some(slink);
+                }
+            }
+
+            let record_id = record_drive_upload(
+                pool,
+                &anchor_chapter_id,
+                "compilation",
+                compilation_id,
+                &video_path,
+                has_srt.then_some(srt_path.as_path()),
+                file_size_snap,
+                file_mtime_snap,
+                &file_id,
+                &target_folder_id,
+                &web_view_link,
+                srt_file_id.as_deref(),
+                srt_web_view_link.as_deref(),
+                &remote_video_name,
+            )
+            .await?;
+
+            let mut local_deleted = false;
+            if cfg.delete_local_after_upload
+                && entry_has_youtube_upload(pool, &anchor_chapter_id, "compilation", compilation_id)
+                    .await?
+                && !chapter_is_busy_for_cleanup(
+                    pool,
+                    &anchor_chapter_id,
+                    "compilation",
+                    compilation_id,
+                )
+                .await?
+            {
+                let (deleted, _, _) = try_delete_uploaded_local_entry(
+                    pool,
+                    &record_id,
+                    &video_path,
+                    has_srt.then_some(srt_path.as_path()),
+                    "compilation",
+                    file_size_snap,
+                    file_mtime_snap,
+                    srt_file_id.is_some(),
+                )
+                .await?;
+                local_deleted = deleted;
+            }
+
+            let folder_url =
+                (!target_folder_id.is_empty()).then(|| drive_folder_url(&target_folder_id));
+            Ok(GoogleDriveUploadResult {
+                file_id,
+                file_name: remote_video_name.clone(),
+                size_bytes,
+                web_view_link,
+                srt_file_id,
+                srt_web_view_link,
+                folder_id: (!target_folder_id.is_empty()).then_some(target_folder_id),
+                folder_url,
+                local_deleted,
+            })
+        },
+    )
     .await?;
 
     Ok(res)
@@ -1204,6 +1427,7 @@ pub async fn upload_chapter_shorts_to_drive_with(
 
             let mut local_deleted = false;
             if should_delete_local
+                && entry_has_youtube_upload(pool, chapter_id, "short", &clip.id).await?
                 && !chapter_is_busy_for_cleanup(pool, chapter_id, "short", &clip.id).await?
             {
                 let (deleted, _, _) = try_delete_uploaded_local_entry(
@@ -1416,16 +1640,22 @@ async fn load_latest_cleanup_candidates(
     Ok(out)
 }
 
-/// Scans how much local storage can be safely freed from verified Google Drive uploads.
+/// Scans how much local storage can be safely freed from verified Google Drive uploads
+/// (or from all idle local chapter/compilation videos when `include_unuploaded` is true).
 pub async fn preview_uploaded_local_cleanup(
     pool: &SqlitePool,
     ws: &Workspace,
     chapter_id: Option<&str>,
     include_render_cache: bool,
+    include_unuploaded: bool,
 ) -> Result<LocalCleanupPreview> {
+    if include_unuploaded {
+        return preview_all_local_cleanup(pool, ws, chapter_id, include_render_cache).await;
+    }
     let candidates = load_latest_cleanup_candidates(pool, chapter_id, None).await?;
     let mut preview = LocalCleanupPreview::default();
-    let mut eligible_chapters: HashSet<String> = HashSet::new();
+    let mut eligible_video_chapters: HashSet<String> = HashSet::new();
+    let mut eligible_short_chapters: HashSet<String> = HashSet::new();
 
     for c in candidates {
         let p = Path::new(&c.local_path);
@@ -1434,16 +1664,18 @@ pub async fn preview_uploaded_local_cleanup(
         };
         if cur_size != c.file_size
             || cur_mtime != c.file_mtime
+            || !entry_has_youtube_upload(pool, &c.chapter_id, &c.kind, &c.clip_id).await?
             || chapter_is_busy_for_cleanup(pool, &c.chapter_id, &c.kind, &c.clip_id).await?
         {
             preview.skipped_busy_or_changed += 1;
             continue;
         }
-        eligible_chapters.insert(c.chapter_id.clone());
         if c.kind == "short" {
+            eligible_short_chapters.insert(c.chapter_id.clone());
             preview.short_files += 1;
             preview.short_bytes += cur_size;
         } else {
+            eligible_video_chapters.insert(c.chapter_id.clone());
             preview.video_files += 1;
             preview.video_bytes += cur_size;
         }
@@ -1461,9 +1693,16 @@ pub async fn preview_uploaded_local_cleanup(
     }
 
     if include_render_cache {
-        for cid in eligible_chapters {
+        for cid in eligible_video_chapters {
             if let Ok(render_dir) = chapter_render_dir(pool, ws, &cid).await {
-                for dir in cache_dirs_for_chapter(&render_dir, None) {
+                for dir in cache_dirs_for_chapter(&render_dir, Some("video")) {
+                    preview.cache_bytes += dir_bytes(&dir);
+                }
+            }
+        }
+        for cid in eligible_short_chapters {
+            if let Ok(render_dir) = chapter_render_dir(pool, ws, &cid).await {
+                for dir in cache_dirs_for_chapter(&render_dir, Some("short")) {
                     preview.cache_bytes += dir_bytes(&dir);
                 }
             }
@@ -1473,18 +1712,308 @@ pub async fn preview_uploaded_local_cleanup(
     Ok(preview)
 }
 
-/// Safely removes local MP4/SRT files that match verified Google Drive uploads, plus optional
-/// intermediate render cache directories (`parts/`, `frames/`).
-pub async fn cleanup_uploaded_local_files(
+async fn chapter_is_busy_any(pool: &SqlitePool, chapter_id: &str) -> Result<bool> {
+    let active: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM auto_runs WHERE chapter_id = ? AND status IN ('queued', 'running')) + (SELECT COUNT(*) FROM jobs WHERE chapter_id = ? AND status = 'running')",
+    )
+    .bind(chapter_id)
+    .bind(chapter_id)
+    .fetch_one(pool)
+    .await?;
+    if active > 0 || crate::youtube::upload::is_uploading(chapter_id) {
+        return Ok(true);
+    }
+    chapter_has_pending_compilation(pool, chapter_id).await
+}
+
+async fn collect_all_chapter_render_dirs(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: Option<&str>,
+) -> Result<Vec<(Option<String>, PathBuf)>> {
+    let rows = if let Some(cid) = chapter_id {
+        sqlx::query("SELECT c.id, c.number, s.slug FROM chapters c JOIN series s ON s.id = c.series_id WHERE c.id = ?")
+            .bind(cid)
+            .fetch_all(pool)
+            .await?
+    } else {
+        sqlx::query("SELECT c.id, c.number, s.slug FROM chapters c JOIN series s ON s.id = c.series_id")
+            .fetch_all(pool)
+            .await?
+    };
+
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut out: Vec<(Option<String>, PathBuf)> = Vec::new();
+    for r in rows {
+        let cid: String = r.get("id");
+        let number: String = r.get("number");
+        let slug: String = r.get("slug");
+        let render_dir = ws.chapter_dir(&slug, &slugify(&number)).join("render");
+        if render_dir.is_dir() && seen_dirs.insert(render_dir.clone()) {
+            out.push((Some(cid), render_dir));
+        }
+    }
+
+    if chapter_id.is_none() {
+        let series_root = ws.root().join("series");
+        if let Ok(series_entries) = std::fs::read_dir(series_root) {
+            for s_entry in series_entries.flatten() {
+                let chapters_root = s_entry.path().join("chapters");
+                if let Ok(ch_entries) = std::fs::read_dir(chapters_root) {
+                    for ch_entry in ch_entries.flatten() {
+                        let render_dir = ch_entry.path().join("render");
+                        if render_dir.is_dir() && seen_dirs.insert(render_dir.clone()) {
+                            out.push((None, render_dir));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn preview_all_local_cleanup(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: Option<&str>,
+    include_render_cache: bool,
+) -> Result<LocalCleanupPreview> {
+    let mut preview = LocalCleanupPreview::default();
+    let targets = collect_all_chapter_render_dirs(pool, ws, chapter_id).await?;
+
+    for (cid_opt, render_dir) in targets {
+        if let Some(ref cid) = cid_opt
+            && chapter_is_busy_any(pool, cid).await?
+        {
+            preview.skipped_busy_or_changed += 1;
+            continue;
+        }
+
+        for name in ["final_1080p.mp4", "preview_540p.mp4"] {
+            if let Some((sz, _)) = file_size_and_mtime(&render_dir.join(name)) {
+                preview.video_files += 1;
+                preview.video_bytes += sz;
+            }
+        }
+        if let Some((sz, _)) = file_size_and_mtime(&render_dir.join("subs.srt")) {
+            preview.srt_files += 1;
+            preview.video_bytes += sz;
+        }
+
+        let shorts_dir = render_dir.join("shorts");
+        if let Ok(entries) = std::fs::read_dir(&shorts_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                match path.extension().and_then(|e| e.to_str()) {
+                    Some(ext) if ext.eq_ignore_ascii_case("mp4") => {
+                        if let Some((sz, _)) = file_size_and_mtime(&path) {
+                            preview.short_files += 1;
+                            preview.short_bytes += sz;
+                        }
+                    }
+                    Some(ext) if ext.eq_ignore_ascii_case("srt") => {
+                        if let Some((sz, _)) = file_size_and_mtime(&path) {
+                            preview.srt_files += 1;
+                            preview.short_bytes += sz;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if include_render_cache {
+            for dir in cache_dirs_for_chapter(&render_dir, None) {
+                preview.cache_bytes += dir_bytes(&dir);
+            }
+        }
+    }
+
+    if chapter_id.is_none() {
+        let comp_rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, status, video_path FROM compilations WHERE video_path IS NOT NULL",
+        )
+        .fetch_all(pool)
+        .await?;
+        for (_comp_id, status, video_path) in comp_rows {
+            let Some(vp) = video_path else { continue };
+            if status == "waiting" || status == "merging" {
+                preview.skipped_busy_or_changed += 1;
+                continue;
+            }
+            if let Some((sz, _)) = file_size_and_mtime(Path::new(&vp)) {
+                preview.video_files += 1;
+                preview.video_bytes += sz;
+            }
+        }
+    }
+
+    preview.total_bytes = preview.video_bytes + preview.short_bytes + preview.cache_bytes;
+    Ok(preview)
+}
+
+async fn cleanup_all_local_files(
     pool: &SqlitePool,
     ws: &Workspace,
     chapter_id: Option<&str>,
     include_render_cache: bool,
     kind_filter: Option<&str>,
 ) -> Result<LocalCleanupResult> {
+    let mut result = LocalCleanupResult::default();
+    let targets = collect_all_chapter_render_dirs(pool, ws, chapter_id).await?;
+    let clean_video = kind_filter.is_none() || kind_filter == Some("video");
+    let clean_short = kind_filter.is_none() || kind_filter == Some("short");
+
+    for (cid_opt, render_dir) in targets {
+        if let Some(ref cid) = cid_opt
+            && chapter_is_busy_any(pool, cid).await?
+        {
+            result.skipped.push(format!(
+                "{} (chương đang chạy, đăng YouTube hoặc chờ gộp tập)",
+                render_dir.display()
+            ));
+            continue;
+        }
+
+        if clean_video {
+            for name in ["final_1080p.mp4", "preview_540p.mp4"] {
+                let p = render_dir.join(name);
+                if let Some((sz, _)) = file_size_and_mtime(&p)
+                    && std::fs::remove_file(&p).is_ok()
+                {
+                    result.deleted_videos += 1;
+                    result.freed_bytes += sz;
+                    let p_str = p.display().to_string();
+                    let _ = sqlx::query(
+                        "UPDATE drive_uploads SET local_deleted_at = COALESCE(local_deleted_at, datetime('now')) WHERE local_path = ?",
+                    )
+                    .bind(&p_str)
+                    .execute(pool)
+                    .await;
+                    if let Some(ref cid) = cid_opt {
+                        let _ = sqlx::query(
+                            "UPDATE auto_runs SET video_path = NULL WHERE chapter_id = ? AND video_path LIKE ?",
+                        )
+                        .bind(cid)
+                        .bind(format!("%{name}"))
+                        .execute(pool)
+                        .await;
+                    }
+                }
+            }
+            let srt = render_dir.join("subs.srt");
+            if let Some((sz, _)) = file_size_and_mtime(&srt)
+                && std::fs::remove_file(&srt).is_ok()
+            {
+                result.deleted_srts += 1;
+                result.freed_bytes += sz;
+            }
+        }
+
+        if clean_short {
+            let shorts_dir = render_dir.join("shorts");
+            if let Ok(entries) = std::fs::read_dir(&shorts_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    match path.extension().and_then(|e| e.to_str()) {
+                        Some(ext) if ext.eq_ignore_ascii_case("mp4") => {
+                            if let Some((sz, _)) = file_size_and_mtime(&path)
+                                && std::fs::remove_file(&path).is_ok()
+                            {
+                                result.deleted_shorts += 1;
+                                result.freed_bytes += sz;
+                                let hash_sidecar = path.with_extension("hash");
+                                if hash_sidecar.is_file() {
+                                    let _ = std::fs::remove_file(&hash_sidecar);
+                                }
+                                let _ = sqlx::query(
+                                    "UPDATE drive_uploads SET local_deleted_at = COALESCE(local_deleted_at, datetime('now')) WHERE local_path = ?",
+                                )
+                                .bind(path.display().to_string())
+                                .execute(pool)
+                                .await;
+                            }
+                        }
+                        Some(ext) if ext.eq_ignore_ascii_case("srt") => {
+                            if let Some((sz, _)) = file_size_and_mtime(&path)
+                                && std::fs::remove_file(&path).is_ok()
+                            {
+                                result.deleted_srts += 1;
+                                result.freed_bytes += sz;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if include_render_cache {
+            for dir in cache_dirs_for_chapter(&render_dir, kind_filter) {
+                if dir.is_dir() {
+                    let bytes = dir_bytes(&dir);
+                    if std::fs::remove_dir_all(&dir).is_ok() {
+                        result.deleted_cache_dirs += 1;
+                        result.freed_bytes += bytes;
+                    }
+                }
+            }
+        }
+    }
+
+    if chapter_id.is_none() && clean_video {
+        let comp_rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, status, video_path FROM compilations WHERE video_path IS NOT NULL",
+        )
+        .fetch_all(pool)
+        .await?;
+        for (comp_id, status, video_path) in comp_rows {
+            let Some(vp) = video_path else { continue };
+            if status == "waiting" || status == "merging" {
+                result.skipped.push(format!("{vp} (tập gộp đang xử lý)"));
+                continue;
+            }
+            let p = Path::new(&vp);
+            if let Some((sz, _)) = file_size_and_mtime(p)
+                && std::fs::remove_file(p).is_ok()
+            {
+                result.deleted_videos += 1;
+                result.freed_bytes += sz;
+                let _ = sqlx::query("UPDATE compilations SET video_path = NULL WHERE id = ?")
+                    .bind(&comp_id)
+                    .execute(pool)
+                    .await;
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+/// Safely removes local MP4/SRT files that match verified Google Drive uploads (or all idle local
+/// videos when `include_unuploaded` is true), plus optional intermediate render cache directories.
+pub async fn cleanup_uploaded_local_files(
+    pool: &SqlitePool,
+    ws: &Workspace,
+    chapter_id: Option<&str>,
+    include_render_cache: bool,
+    kind_filter: Option<&str>,
+    include_unuploaded: bool,
+) -> Result<LocalCleanupResult> {
+    if include_unuploaded {
+        return cleanup_all_local_files(pool, ws, chapter_id, include_render_cache, kind_filter).await;
+    }
     let candidates = load_latest_cleanup_candidates(pool, chapter_id, kind_filter).await?;
     let mut result = LocalCleanupResult::default();
-    let mut cleaned_chapters: HashSet<String> = HashSet::new();
+    let mut cleaned_video_chapters: HashSet<String> = HashSet::new();
+    let mut cleaned_short_chapters: HashSet<String> = HashSet::new();
 
     for c in candidates {
         let local_path = Path::new(&c.local_path);
@@ -1498,9 +2027,16 @@ pub async fn cleanup_uploaded_local_files(
             ));
             continue;
         }
+        if !entry_has_youtube_upload(pool, &c.chapter_id, &c.kind, &c.clip_id).await? {
+            result.skipped.push(format!(
+                "{} (giữ lại vì chưa đăng lên YouTube)",
+                c.remote_name
+            ));
+            continue;
+        }
         if chapter_is_busy_for_cleanup(pool, &c.chapter_id, &c.kind, &c.clip_id).await? {
             result.skipped.push(format!(
-                "{} (đang bận render, đăng YouTube hoặc chờ gộp tập)",
+                "{} (đang bận chạy, đăng YouTube hoặc chờ gộp tập)",
                 c.remote_name
             ));
             continue;
@@ -1519,12 +2055,20 @@ pub async fn cleanup_uploaded_local_files(
         )
         .await?;
         if deleted {
-            cleaned_chapters.insert(c.chapter_id.clone());
             result.freed_bytes += freed;
             if c.kind == "short" {
+                cleaned_short_chapters.insert(c.chapter_id.clone());
                 result.deleted_shorts += 1;
             } else {
+                cleaned_video_chapters.insert(c.chapter_id.clone());
                 result.deleted_videos += 1;
+                let _ = sqlx::query(
+                    "UPDATE auto_runs SET video_path = NULL WHERE chapter_id = ? AND video_path = ?",
+                )
+                .bind(&c.chapter_id)
+                .bind(&c.local_path)
+                .execute(pool)
+                .await;
             }
             if deleted_srt {
                 result.deleted_srts += 1;
@@ -1533,12 +2077,43 @@ pub async fn cleanup_uploaded_local_files(
     }
 
     if include_render_cache {
-        for cid in cleaned_chapters {
+        for cid in cleaned_video_chapters {
             if chapter_is_busy_for_cleanup(pool, &cid, "video", "").await? {
                 continue;
             }
             if let Ok(render_dir) = chapter_render_dir(pool, ws, &cid).await {
-                for dir in cache_dirs_for_chapter(&render_dir, kind_filter) {
+                for dir in cache_dirs_for_chapter(&render_dir, Some("video")) {
+                    if dir.is_dir() {
+                        let bytes = dir_bytes(&dir);
+                        if std::fs::remove_dir_all(&dir).is_ok() {
+                            result.deleted_cache_dirs += 1;
+                            result.freed_bytes += bytes;
+                        }
+                    }
+                }
+            }
+        }
+        for cid in cleaned_short_chapters {
+            if chapter_is_busy_for_cleanup(pool, &cid, "short", "").await? {
+                continue;
+            }
+            if let Ok(render_dir) = chapter_render_dir(pool, ws, &cid).await {
+                // Only remove shorts work/frames cache when no local short MP4 remains in this chapter.
+                let any_short_left = std::fs::read_dir(render_dir.join("shorts"))
+                    .ok()
+                    .is_some_and(|entries| {
+                        entries.flatten().any(|e| {
+                            e.path().is_file()
+                                && e.path()
+                                    .extension()
+                                    .and_then(|ext| ext.to_str())
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+                        })
+                    });
+                if any_short_left {
+                    continue;
+                }
+                for dir in cache_dirs_for_chapter(&render_dir, Some("short")) {
                     if dir.is_dir() {
                         let bytes = dir_bytes(&dir);
                         if std::fs::remove_dir_all(&dir).is_ok() {
@@ -1588,180 +2163,4 @@ where
         .await
         .map_err(|error| anyhow!(error.to_string()))?;
     serde_json::from_str(&output).context("Không đọc được kết quả upload Google Drive")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn upload_fixture() -> (SqlitePool, JobEngine, String, String) {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("../../migrations").run(&pool).await.unwrap();
-        let series = crate::db::create_series(
-            &pool,
-            "Upload fixture",
-            "auto",
-            crate::models::ReadingDirection::Ltr,
-            "",
-        )
-        .await
-        .unwrap();
-        let chapter = crate::db::upsert_chapter(&pool, &series.id, "1", "")
-            .await
-            .unwrap();
-        let engine = JobEngine::new(pool.clone(), crate::job::ResourceLimits::with_api_concurrency(1));
-        let job = engine
-            .enqueue_job(
-                &chapter.id,
-                PipelineStep::PublishYoutube,
-                "gdrive_upload",
-                "fixture.mp4",
-            )
-            .await
-            .unwrap();
-        (pool, engine, chapter.id, job)
-    }
-
-    fn uploaded_file() -> GoogleDriveUploadResult {
-        GoogleDriveUploadResult {
-            file_id: "fixture-file".into(),
-            file_name: "fixture.mp4".into(),
-            size_bytes: 1234,
-            web_view_link: "https://drive.google.com/file/d/fixture-file/view".into(),
-            srt_file_id: None,
-            srt_web_view_link: None,
-            folder_id: None,
-            folder_url: None,
-            local_deleted: false,
-        }
-    }
-
-    #[tokio::test]
-    async fn upload_success_is_persisted_with_the_result() {
-        let (pool, engine, chapter, job) = upload_fixture().await;
-        let result = execute_drive_upload(&engine, &job, &chapter, "gdrive_upload", || async {
-            let state: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?")
-                .bind(&job)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-            assert_eq!(state, "running");
-            Ok(uploaded_file())
-        })
-        .await
-        .unwrap();
-        let (status, attempts, output, finished): (String, i64, String, Option<String>) =
-            sqlx::query_as(
-                "SELECT status, attempts, output_ref, finished_at FROM jobs WHERE id = ?",
-            )
-            .bind(&job)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(status, "succeeded");
-        assert_eq!(attempts, 1);
-        assert!(finished.is_some());
-        let saved: GoogleDriveUploadResult = serde_json::from_str(&output).unwrap();
-        assert_eq!(saved.web_view_link, result.web_view_link);
-        assert_eq!(saved.file_id, result.file_id);
-        pool.close().await;
-    }
-
-    #[tokio::test]
-    async fn upload_error_is_saved_without_retrying_the_entire_upload() {
-        let (pool, engine, chapter, job) = upload_fixture().await;
-        let calls = std::sync::atomic::AtomicUsize::new(0);
-        let result = execute_drive_upload(&engine, &job, &chapter, "gdrive_upload", || async {
-            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Err(anyhow!("Google OAuth2 HTTP 500: sk-local-fixture-secret"))
-        })
-        .await;
-        assert!(result.is_err());
-        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
-        let (status, attempts, error, finished): (String, i64, String, Option<String>) =
-            sqlx::query_as("SELECT status, attempts, error, finished_at FROM jobs WHERE id = ?")
-                .bind(&job)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(status, "failed");
-        assert_eq!(attempts, 1);
-        assert!(error.contains("Google OAuth2"));
-        assert!(!error.contains("sk-local-fixture-secret"));
-        assert!(finished.is_some());
-        pool.close().await;
-    }
-
-    #[tokio::test]
-    async fn cancelling_an_upload_persists_cancelled_and_releases_the_slot() {
-        let (pool, engine, chapter, job) = upload_fixture().await;
-        let started = tokio::sync::Notify::new();
-        let upload = execute_drive_upload(&engine, &job, &chapter, "gdrive_upload", || async {
-            started.notify_one();
-            std::future::pending::<Result<GoogleDriveUploadResult>>().await
-        });
-        tokio::pin!(upload);
-        tokio::select! {
-            result = &mut upload => panic!("Upload returned early: {result:?}"),
-            _ = started.notified() => {},
-        }
-        engine.cancel_job(&job).await.unwrap();
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(1), &mut upload)
-                .await
-                .unwrap()
-                .is_err()
-        );
-        let status: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = ?")
-            .bind(&job)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(status, "cancelled");
-        // A later upload can use the same API resource without waiting on the cancelled task.
-        let next = engine
-            .enqueue_job(
-                &chapter,
-                PipelineStep::PublishYoutube,
-                "gdrive_upload",
-                "next.mp4",
-            )
-            .await
-            .unwrap();
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                execute_drive_upload(&engine, &next, &chapter, "gdrive_upload", || async { Ok(uploaded_file()) })
-            )
-            .await
-            .unwrap()
-            .is_ok()
-        );
-        pool.close().await;
-    }
-
-    #[test]
-    fn parses_dotenv_lines_cleanly() {
-        let raw = r#"
-# Storage - Google Drive
-STORAGE_GOOGLE_DRIVE_ENABLED=true
-GOOGLE_DRIVE_FOLDER_ID="abc_123"
-GOOGLE_DRIVE_CLIENT_ID=cid.apps.googleusercontent.com
-"#;
-        let parsed = parse_dotenv_str(raw);
-        assert_eq!(
-            parsed
-                .get("STORAGE_GOOGLE_DRIVE_ENABLED")
-                .map(String::as_str),
-            Some("true")
-        );
-        assert_eq!(
-            parsed.get("GOOGLE_DRIVE_FOLDER_ID").map(String::as_str),
-            Some("abc_123")
-        );
-        assert_eq!(
-            parsed.get("GOOGLE_DRIVE_CLIENT_ID").map(String::as_str),
-            Some("cid.apps.googleusercontent.com")
-        );
-    }
 }

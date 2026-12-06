@@ -19,10 +19,11 @@ pub async fn connect_and_migrate(db_path: &Path) -> Result<SqlitePool> {
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(std::time::Duration::from_secs(60))
         .foreign_keys(true);
 
     let pool = SqlitePoolOptions::new()
-        .max_connections(5)
+        .max_connections(24)
         .connect_with(options)
         .await?;
 
@@ -261,7 +262,8 @@ pub async fn get_chapter_by_id(pool: &SqlitePool, chapter_id: &str) -> Result<Op
         r#"
         SELECT c.id, c.series_id, c.number, c.title, c.status, c.summary, c.audio_mode, c.script_audio_mode, c.story_revision, c.script_story_revision, c.target_minutes,
                c.created_at, c.updated_at,
-               (SELECT COUNT(*) FROM pages p WHERE p.chapter_id = c.id) AS page_count
+               (SELECT COUNT(*) FROM pages p WHERE p.chapter_id = c.id) AS page_count,
+               EXISTS(SELECT 1 FROM uploads u WHERE u.chapter_id = c.id AND u.status = 'completed' AND u.video_id IS NOT NULL AND TRIM(u.video_id) <> '') AS youtube_uploaded
         FROM chapters c
         WHERE c.id = ?
         "#,
@@ -287,9 +289,16 @@ pub async fn get_chapter_by_id(pool: &SqlitePool, chapter_id: &str) -> Result<Op
         target_minutes: r
             .get::<Option<f64>, _>("target_minutes")
             .map(|v| v as f32),
+        youtube_uploaded: r.get::<i64, _>("youtube_uploaded") != 0,
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     }))
+}
+
+fn chapter_sort_number(number: &str) -> Option<f64> {
+    crate::story_memory::chapter_number(number)
+        .or_else(|| crate::trigger::chapter_value(number))
+        .filter(|n| n.is_finite() && *n >= 0.0)
 }
 
 pub async fn list_chapters_by_series(pool: &SqlitePool, series_id: &str) -> Result<Vec<Chapter>> {
@@ -297,17 +306,18 @@ pub async fn list_chapters_by_series(pool: &SqlitePool, series_id: &str) -> Resu
         r#"
         SELECT c.id, c.series_id, c.number, c.title, c.status, c.summary, c.audio_mode, c.script_audio_mode, c.story_revision, c.script_story_revision, c.target_minutes,
                c.created_at, c.updated_at,
-               (SELECT COUNT(*) FROM pages p WHERE p.chapter_id = c.id) AS page_count
+               (SELECT COUNT(*) FROM pages p WHERE p.chapter_id = c.id) AS page_count,
+               EXISTS(SELECT 1 FROM uploads u WHERE u.chapter_id = c.id AND u.status = 'completed' AND u.video_id IS NOT NULL AND TRIM(u.video_id) <> '') AS youtube_uploaded
         FROM chapters c
         WHERE c.series_id = ?
-        ORDER BY c.created_at DESC
+        ORDER BY c.created_at DESC, c.rowid DESC
         "#,
     )
     .bind(series_id)
     .fetch_all(pool)
     .await?;
 
-    Ok(rows
+    let mut chapters: Vec<Chapter> = rows
         .into_iter()
         .map(|r| Chapter {
             id: r.get("id"),
@@ -326,10 +336,30 @@ pub async fn list_chapters_by_series(pool: &SqlitePool, series_id: &str) -> Resu
             target_minutes: r
                 .get::<Option<f64>, _>("target_minutes")
                 .map(|v| v as f32),
+            youtube_uploaded: r.get::<i64, _>("youtube_uploaded") != 0,
             created_at: r.get("created_at"),
             updated_at: r.get("updated_at"),
         })
-        .collect())
+        .collect();
+
+    // Default order: newest / highest numeric chapter first (e.g. 591 -> 590 -> ... -> 1),
+    // keeping non-numeric special chapters after numbered chapters.
+    chapters.sort_by(|a, b| match (chapter_sort_number(&a.number), chapter_sort_number(&b.number)) {
+        (Some(na), Some(nb)) => nb
+            .total_cmp(&na)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| b.number.cmp(&a.number))
+            .then_with(|| b.id.cmp(&a.id)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b
+            .created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.number.cmp(&b.number))
+            .then_with(|| a.id.cmp(&b.id)),
+    });
+
+    Ok(chapters)
 }
 
 pub async fn list_pages(
@@ -2100,4 +2130,103 @@ pub async fn get_chapter_cost_summary(
         tokens_out: row.get("tokens_out"),
         total_cost_usd: row.get("total_cost_usd"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::Workspace;
+
+    #[tokio::test]
+    async fn list_chapters_by_series_sorts_descending_numeric_with_identical_timestamps() {
+        let dir = std::env::temp_dir().join(format!("chapter-order-test-{}", uuid::Uuid::new_v4()));
+        let ws = Workspace::new(&dir);
+        ws.ensure_initialized().unwrap();
+        let pool = connect_and_migrate(&ws.db_path()).await.unwrap();
+        let series = create_series(&pool, "Test Series", "en", ReadingDirection::Ltr, "")
+            .await
+            .unwrap();
+
+        // Insert in scrambled order with an identical created_at timestamp (simulating bulk import).
+        let input = [
+            "100", "1", "289", "10", "10.5", "2", "11", "288", "3", "101",
+        ];
+        for num in input {
+            sqlx::query(
+                "INSERT INTO chapters (id, series_id, number, title, status, created_at, updated_at) VALUES (?, ?, ?, '', 'imported', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&series.id)
+            .bind(num)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let listed: Vec<String> = list_chapters_by_series(&pool, &series.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.number)
+            .collect();
+        assert_eq!(
+            listed,
+            vec!["289", "288", "101", "100", "11", "10.5", "10", "3", "2", "1"]
+        );
+
+        let overview_numbers: Vec<String> = crate::library::series_overview(&pool, &ws, &series.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|o| o.chapter.number)
+            .collect();
+        assert_eq!(
+            overview_numbers,
+            vec!["289", "288", "101", "100", "11", "10.5", "10", "3", "2", "1"]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn list_chapters_by_series_places_non_numeric_specials_after_numeric_chapters() {
+        let dir = std::env::temp_dir().join(format!("chapter-special-test-{}", uuid::Uuid::new_v4()));
+        let ws = Workspace::new(&dir);
+        ws.ensure_initialized().unwrap();
+        let pool = connect_and_migrate(&ws.db_path()).await.unwrap();
+        let series = create_series(&pool, "Special Series", "en", ReadingDirection::Ltr, "")
+            .await
+            .unwrap();
+
+        let rows = [
+            ("Omake", "2026-01-02 00:00:00"),
+            ("Ch. 10", "2026-01-01 00:00:00"),
+            ("Prologue", "2026-01-01 00:00:00"),
+            ("2", "2026-01-03 00:00:00"),
+            ("1", "2026-01-04 00:00:00"),
+        ];
+        for (num, created_at) in rows {
+            sqlx::query(
+                "INSERT INTO chapters (id, series_id, number, title, status, created_at, updated_at) VALUES (?, ?, ?, '', 'imported', ?, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&series.id)
+            .bind(num)
+            .bind(created_at)
+            .bind(created_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let listed: Vec<String> = list_chapters_by_series(&pool, &series.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.number)
+            .collect();
+        assert_eq!(listed, vec!["Ch. 10", "2", "1", "Omake", "Prologue"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { ArrowRight, FolderOpen, Pencil, Play, Plus, Settings, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
+import { ArrowRight, ArrowUpDown, CheckSquare, ExternalLink, FolderOpen, Loader2, Pencil, Play, Plus, Settings, Square, Trash2, Zap } from "lucide-react";
 import {
   isTauriRuntime,
   tauriApi,
@@ -11,6 +11,7 @@ import {
 } from "../lib/tauriApi";
 import { confirmDialog } from "../lib/dialog";
 import { buttonClass, inputClass, secondaryButtonClass } from "../lib/projectSettings";
+import { compareChapters } from "../lib/chapterOrder";
 import { reloadChapters, reloadSeries } from "../lib/useWorkspaceSync";
 import { useAppStore, type WorkspaceTab } from "../store/useAppStore";
 import { Modal } from "./Modal";
@@ -138,17 +139,21 @@ function VideoModal({ row, onClose, onChanged, onError }: {
 }) {
   const [preview, setPreview] = useState(!row.video_1080p);
   const path = preview ? row.video_540p : row.video_1080p;
+  const finalLabel = row.video_final_label ?? "1080p";
   const remove = async () => {
     // Closing first releases the file that the player holds open.
     onClose();
-    const quality = preview ? "540p" : "1080p";
-    if (!await confirmDialog({ title: `Xóa video ${quality}`, message: `Xóa video ${quality} của chương ${row.chapter.number}? Kịch bản và giọng đọc được giữ, có thể xuất lại.`, confirmLabel: "Xóa video", danger: true })) return;
+    const quality = preview ? "540p" : finalLabel;
+    const ytWarn = !preview && !row.youtube_video_id && !row.chapter.youtube_uploaded
+      ? "\n\nLưu ý: Video chương này CHƯA được đăng lên YouTube!"
+      : "";
+    if (!await confirmDialog({ title: `Xóa video ${quality}`, message: `Xóa video ${quality} của chương ${row.chapter.number}? Kịch bản và giọng đọc được giữ, có thể xuất lại.${ytWarn}`, confirmLabel: "Xóa video", danger: true })) return;
     try { await tauriApi.deleteChapterVideo(row.chapter.id, preview); onChanged(); }
     catch (err) { onError(String(err)); }
   };
   return <Modal wide title={`Video chương ${row.chapter.number}`} onClose={onClose}>
     {row.video_1080p && row.video_540p && <div className="mb-3 flex gap-2">
-      {[false, true].map(value => <button key={String(value)} type="button" className={value === preview ? buttonClass : secondaryButtonClass} onClick={() => setPreview(value)}>{value ? "Bản 540p" : "Bản 1080p"}</button>)}
+      {[false, true].map(value => <button key={String(value)} type="button" className={value === preview ? buttonClass : secondaryButtonClass} onClick={() => setPreview(value)}>{value ? "Bản 540p" : `Bản ${finalLabel}`}</button>)}
     </div>}
     {path ? <>
       <video key={path} controls autoPlay className="aspect-video w-full rounded-lg bg-black" src={toAssetUrl(path)} />
@@ -169,11 +174,21 @@ type Dialog =
   | null;
 
 export function LibraryView() {
-  const { seriesList, selectedSeriesId, setSelectedSeriesId, setSelectedChapterId, setActiveTab } = useAppStore();
+  const {
+    seriesList,
+    selectedSeriesId,
+    setSelectedSeriesId,
+    setSelectedChapterId,
+    setActiveTab,
+    chapterSortOrder,
+    toggleChapterSortOrder,
+    setAutoRuns,
+  } = useAppStore();
   const runSignature = useAppStore(s => s.autoRuns.map(r => `${r.id}:${r.status}`).join("|"));
   const series = seriesList.find(s => s.id === selectedSeriesId) ?? null;
   const [loaded, setLoaded] = useState<{ seriesId: string; rows: ChapterOverview[] } | null>(null);
   const [search, setSearch] = useState("");
+  const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [dialog, setDialog] = useState<Dialog>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -183,11 +198,11 @@ export function LibraryView() {
     const seriesId = useAppStore.getState().selectedSeriesId;
     if (!isTauriRuntime() || !seriesId) return;
     const list = await tauriApi.getSeriesOverview(seriesId);
-    list.sort((a, b) => b.chapter.number.localeCompare(a.chapter.number, "vi", { numeric: true }));
+    list.sort((a, b) => compareChapters(a.chapter, b.chapter, useAppStore.getState().chapterSortOrder));
     setLoaded({ seriesId, rows: list });
   }, []);
 
-  useEffect(() => { setSearch(""); setNotice(null); setDialog(null); }, [selectedSeriesId]);
+  useEffect(() => { setSearch(""); setSelectedIds({}); setNotice(null); setDialog(null); }, [selectedSeriesId]);
   useEffect(() => {
     refresh().catch(err => setNotice(String(err)));
     const timer = window.setInterval(() => refresh().catch(() => {}), REFRESH_MS);
@@ -229,7 +244,107 @@ export function LibraryView() {
   };
 
   const query = search.trim().toLowerCase();
-  const visible = rows?.filter(r => !query || `${r.chapter.number} ${r.chapter.title}`.toLowerCase().includes(query));
+  const sortedRows = useMemo(
+    () => (rows ? [...rows].sort((a, b) => compareChapters(a.chapter, b.chapter, chapterSortOrder)) : null),
+    [rows, chapterSortOrder],
+  );
+  const visible = sortedRows?.filter(r => !query || `${r.chapter.number} ${r.chapter.title}`.toLowerCase().includes(query));
+  const selectedRows = useMemo(
+    () => (visible ?? []).filter((r) => !!selectedIds[r.chapter.id]),
+    [visible, selectedIds]
+  );
+
+  const selectByPredicate = (fn: (r: ChapterOverview) => boolean) => {
+    const next: Record<string, boolean> = {};
+    for (const r of visible ?? []) {
+      if (fn(r)) next[r.chapter.id] = true;
+    }
+    setSelectedIds(next);
+  };
+
+  const handleBulkProduce = async () => {
+    const eligible = selectedRows.filter((r) => r.chapter.page_count > 0);
+    if (eligible.length === 0) {
+      setNotice("Các chương đã chọn chưa có ảnh trang nào để tạo video.");
+      return;
+    }
+    if (!await confirmDialog({
+      title: `Tạo video hàng loạt (${eligible.length} chương)`,
+      message: `Xếp hàng tạo video tự động cho ${eligible.length} chương đã chọn? Các bước đã làm xong sẽ được giữ lại để tiết kiệm thời gian & chi phí.`,
+      confirmLabel: `Chạy ${eligible.length} chương`,
+    })) return;
+    setBusy(true);
+    try {
+      let queued = 0;
+      for (const r of eligible) {
+        await tauriApi.startAutoRun(r.chapter.id, true, false);
+        queued += 1;
+      }
+      setAutoRuns(await tauriApi.listAutoRuns());
+      setNotice(`Đã xếp hàng ${queued} chương vào Tiến trình tự động.`);
+      setSelectedIds({});
+    } catch (err) {
+      setNotice(`Lỗi xếp hàng loạt: ${String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBulkDeleteVideos = async () => {
+    const withVideos = selectedRows.filter((r) => !!(r.video_1080p || r.video_540p));
+    if (withVideos.length === 0) {
+      setNotice("Các chương đang chọn chưa có file video MP4 local nào.");
+      return;
+    }
+    const unuploadedCount = withVideos.filter(
+      (r) => !r.youtube_video_id && !r.chapter.youtube_uploaded
+    ).length;
+    if (!await confirmDialog({
+      title: `Xóa video local (${withVideos.length} chương)`,
+      message: `Xóa file MP4 trên ổ cứng của ${withVideos.length} chương đã chọn (giữ nguyên ảnh, kịch bản và giọng đọc)?${
+        unuploadedCount > 0 ? `\n\nLưu ý: Có ${unuploadedCount} chương CHƯA đăng lên YouTube!` : ""
+      }`,
+      confirmLabel: "Xóa video local",
+      danger: true,
+    })) return;
+    setBusy(true);
+    try {
+      for (const r of withVideos) {
+        if (r.video_1080p) await tauriApi.deleteChapterVideo(r.chapter.id, false).catch(() => {});
+        if (r.video_540p) await tauriApi.deleteChapterVideo(r.chapter.id, true).catch(() => {});
+      }
+      setNotice(`Đã xóa file video local của ${withVideos.length} chương.`);
+      setSelectedIds({});
+      changed();
+    } catch (err) {
+      setNotice(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBulkDeleteChapters = async () => {
+    if (selectedRows.length === 0) return;
+    if (!await confirmDialog({
+      title: `Xóa vĩnh viễn ${selectedRows.length} chương`,
+      message: `Xóa vĩnh viễn ${selectedRows.length} chương đã chọn cùng toàn bộ ảnh, kịch bản, giọng đọc và video của chúng? Không thể khôi phục.`,
+      confirmLabel: `Xóa ${selectedRows.length} chương`,
+      danger: true,
+    })) return;
+    setBusy(true);
+    try {
+      for (const r of selectedRows) {
+        await tauriApi.deleteChapter(r.chapter.id);
+      }
+      setNotice(`Đã xóa ${selectedRows.length} chương.`);
+      setSelectedIds({});
+      changed();
+    } catch (err) {
+      setNotice(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
   const empty = (text: string, action?: ReactNode) =>
     <div className="rounded-xl border border-dashed border-zinc-700 p-8 text-center text-sm text-zinc-400"><p>{text}</p>{action && <div className="mt-4">{action}</div>}</div>;
 
@@ -263,7 +378,75 @@ export function LibraryView() {
             <button type="button" disabled={busy || !rows} className={dangerClass} onClick={() => removeSeries(series)}><Trash2 className="h-3.5 w-3.5" />Xóa bộ truyện</button>
           </div>
         </div>
-        {rows && rows.length > 8 && <input aria-label="Tìm chương" className={inputClass} placeholder="Tìm theo số hoặc tiêu đề chương…" value={search} onChange={e => setSearch(e.target.value)} />}
+        {rows && rows.length > 0 && (
+          <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/40 p-3 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              {rows.length > 4 && (
+                <input
+                  aria-label="Tìm chương"
+                  className="min-w-48 flex-1 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+                  placeholder="Tìm theo số hoặc tiêu đề chương…"
+                  value={search}
+                  onChange={e => setSearch(e.target.value)}
+                />
+              )}
+              <button type="button" disabled={busy} className={actionClass} onClick={() => selectByPredicate(() => true)}>Chọn hết</button>
+              <button type="button" disabled={busy} className={actionClass} onClick={() => selectByPredicate(r => !r.video_1080p)}>Chưa có video</button>
+              <button type="button" disabled={busy} className={actionClass} onClick={() => selectByPredicate(r => !r.youtube_video_id && !r.chapter.youtube_uploaded)}>Chưa up YT</button>
+              {selectedRows.length > 0 && (
+                <button type="button" disabled={busy} className={actionClass} onClick={() => setSelectedIds({})}>Bỏ chọn ({selectedRows.length})</button>
+              )}
+              {rows.length > 1 && (
+                <button
+                  type="button"
+                  className={`${actionClass} ml-auto shrink-0`}
+                  onClick={toggleChapterSortOrder}
+                  title="Đổi chiều sắp xếp danh sách chương"
+                >
+                  <ArrowUpDown className="h-3.5 w-3.5" />
+                  {chapterSortOrder === "desc" ? "Mới nhất ở đầu (↓)" : "Chương 1 ở đầu (↑)"}
+                </button>
+              )}
+            </div>
+
+            {selectedRows.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 pt-2.5">
+                <span className="text-indigo-200">
+                  Đang chọn <strong>{selectedRows.length}</strong> chương
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleBulkProduce}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
+                  >
+                    {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />}
+                    Tạo video hàng loạt ({selectedRows.length})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleBulkDeleteVideos}
+                    className={actionClass}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Xóa video local
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleBulkDeleteChapters}
+                    className={dangerClass}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Xóa chương ({selectedRows.length})
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
         {rows?.length === 0 && empty("Bộ truyện này chưa có chương.",
           <button type="button" className={buttonClass} onClick={() => setActiveTab("import")}>Thêm chương đầu tiên</button>)}
         {!!rows?.length && visible?.length === 0 && empty("Không có chương nào khớp.")}
@@ -271,16 +454,48 @@ export function LibraryView() {
           {visible?.map(row => {
             const step = nextStep(row);
             const hasVideo = !!(row.video_1080p || row.video_540p);
-            return <li key={row.chapter.id} className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
+            const ytId = row.youtube_video_id || null;
+            const ytUploaded = !!(ytId || row.chapter.youtube_uploaded);
+            const checked = !!selectedIds[row.chapter.id];
+            return <li key={row.chapter.id} className={`space-y-3 rounded-xl border p-4 ${checked ? "border-indigo-500/60 bg-indigo-500/5" : "border-zinc-800 bg-zinc-900/50"}`}>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h4 className="text-sm font-semibold text-white">Chương {row.chapter.number}{row.chapter.title ? <span className="font-normal text-zinc-400"> — {row.chapter.title}</span> : null}</h4>
+                <h4 className="flex flex-wrap items-center gap-2 text-sm font-semibold text-white">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIds(prev => ({ ...prev, [row.chapter.id]: !prev[row.chapter.id] }))}
+                    className="text-zinc-300 hover:text-white"
+                    title="Chọn chương để thao tác hàng loạt"
+                  >
+                    {checked ? <CheckSquare className="h-4 w-4 text-indigo-400" /> : <Square className="h-4 w-4 text-zinc-500" />}
+                  </button>
+                  <span>Chương {row.chapter.number}{row.chapter.title ? <span className="font-normal text-zinc-400"> — {row.chapter.title}</span> : null}</span>
+                  {ytUploaded && (
+                    ytId ? (
+                      <button
+                        type="button"
+                        onClick={() => openUrl(`https://www.youtube.com/watch?v=${ytId}`).catch(err => setNotice(`Không mở được link YouTube: ${String(err)}`))}
+                        title={`Mở trên YouTube (https://youtu.be/${ytId})`}
+                        className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-0.5 text-xs font-medium text-rose-300 hover:bg-rose-500/25"
+                      >
+                        <Play className="h-3 w-3 fill-current" />
+                        Đã up YouTube
+                        <ExternalLink className="h-3 w-3 opacity-80" />
+                      </button>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-0.5 text-xs font-medium text-rose-300">
+                        <Play className="h-3 w-3 fill-current" />
+                        Đã up YouTube
+                      </span>
+                    )
+                  )}
+                </h4>
                 <div className="flex flex-wrap gap-1.5">
                   <Progress label="Ảnh" done={row.chapter.page_count} total={row.chapter.page_count} />
                   <Progress label="Dịch" done={row.lines_translated} total={row.lines_total} />
                   <Progress label="Kịch bản" done={row.segments} total={row.segments} />
                   <Progress label="Giọng đọc" done={row.segments_with_audio} total={row.segments} />
                   <span className={`rounded-full border px-2.5 py-0.5 text-xs ${hasVideo ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300" : "border-zinc-700 text-zinc-500"}`}>
-                    Video {hasVideo ? [row.video_1080p && "1080p", row.video_540p && "540p"].filter(Boolean).join(" + ") : "—"}
+                    Video {hasVideo ? [row.video_1080p && (row.video_final_label ?? "1080p"), row.video_540p && "540p"].filter(Boolean).join(" + ") : "—"}
                   </span>
                 </div>
               </div>

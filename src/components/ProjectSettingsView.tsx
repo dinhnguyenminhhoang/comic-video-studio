@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { isTauriRuntime, tauriApi, type AudioMode, type Series } from "../lib/tauriApi";
+import { defaultAutomationSettings } from "../lib/automation";
 import { defaultProjectSettings, defaultShortsSettings, defaultVideoCard, inputClass, buttonClass } from "../lib/projectSettings";
 import { useAppStore } from "../store/useAppStore";
 import { CharactersEditor } from "./CharactersEditor";
@@ -28,6 +29,10 @@ export function ProjectSettingsView() {
       project_settings: {
         ...defaultProjectSettings(),
         ...current.project_settings,
+        automation: {
+          ...defaultAutomationSettings(),
+          ...current.project_settings?.automation,
+        },
         intro: { ...defaultVideoCard(), ...current.project_settings?.intro },
         outro: { ...defaultVideoCard(), ...current.project_settings?.outro },
         shorts: {
@@ -89,6 +94,7 @@ export function ProjectSettingsView() {
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
         {tab === "characters" ? <CharactersEditor key={draft.id} seriesId={draft.id} tts={settings.tts} /> : <fieldset disabled={saving} className="space-y-4 disabled:opacity-50">
           {tab === "context" && <>
+            <label className="block space-y-1 text-xs text-zinc-400">Tên tiếng Anh (tiêu đề trên thumbnail)<input className={inputClass} maxLength={120} placeholder="Ví dụ: Magic Emperor — để trống sẽ dùng tên bộ truyện" value={settings.english_title ?? ""} onChange={e => updateSettings({ english_title: e.target.value })} /></label>
             <label className="block space-y-1 text-xs text-zinc-400">Thể loại<input className={inputClass} placeholder="Tu tiên, học đường, kinh dị…" value={settings.genre} onChange={e => updateSettings({ genre: e.target.value })} /></label>
             <label className="block space-y-1 text-xs text-zinc-400">Bối cảnh<textarea className={inputClass} rows={3} placeholder="Thời đại, thế giới, quy tắc sức mạnh…" value={settings.setting} onChange={e => updateSettings({ setting: e.target.value })} /></label>
             <label className="block space-y-1 text-xs text-zinc-400">Tóm tắt cốt truyện<textarea className={inputClass} rows={5} value={settings.plot_summary} onChange={e => updateSettings({ plot_summary: e.target.value })} /></label>
@@ -134,7 +140,7 @@ export function ProjectSettingsView() {
               onChange={(shorts) => updateSettings({ shorts })}
             />
           )}
-          {tab === "automation" && <AutomationSettingsFields value={settings.automation} onChange={automation => updateSettings({ automation })} />}
+          {tab === "automation" && <AutomationSettingsFields value={settings.automation} seriesName={draft.name} onChange={automation => updateSettings({ automation })} />}
           {tab === "voice" && <>
             <TtsSettingsFields value={settings.tts} onChange={tts => updateSettings({ tts })} />
             <div className="space-y-2 border-t border-zinc-800 pt-4">

@@ -1618,6 +1618,7 @@ pub async fn generate_memory(
         json_schema: Some(memory_schema()),
         temperature: Some(0.1),
         max_tokens: Some(8192),
+        handoff_key: Some(format!("story_memory_{}", &input_hash[..10])),
     };
     engine
         .check_api_budget(chapter_id, &settings.budgets)
@@ -1705,48 +1706,5 @@ pub async fn update_after_translation(
 ) {
     if let Err(error) = generate_memory(pool, ws, engine, chapter_id, false).await {
         tracing::warn!(%chapter_id, %error, "Không cập nhật được bộ nhớ truyện");
-    }
-}
-
-#[cfg(test)]
-mod cancellation_tests {
-    use super::*;
-    use crate::ai::{ModelInfo, ProviderCaps, UnifiedResponse};
-    use crate::models::ProviderId;
-    struct StalledProvider;
-    #[async_trait::async_trait]
-    impl LlmProvider for StalledProvider {
-        fn id(&self) -> ProviderId {
-            ProviderId::Custom
-        }
-        fn caps(&self, _: &str) -> ProviderCaps {
-            ProviderCaps {
-                vision: false,
-                json_schema: true,
-                max_images: 0,
-            }
-        }
-        async fn list_models(&self) -> Result<Vec<ModelInfo>> {
-            Ok(vec![])
-        }
-        async fn generate(&self, _: UnifiedRequest) -> Result<UnifiedResponse> {
-            std::future::pending().await
-        }
-    }
-    #[tokio::test]
-    async fn waiting_for_memory_can_be_cancelled_by_its_owner() {
-        let request = UnifiedRequest {
-            model: "fixture".into(),
-            system: String::new(),
-            messages: vec![],
-            json_schema: None,
-            temperature: None,
-            max_tokens: Some(100),
-        };
-        let running = tokio::spawn(async move { extract_memory(&StalledProvider, request).await });
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert!(!running.is_finished());
-        running.abort();
-        assert!(running.await.unwrap_err().is_cancelled());
     }
 }

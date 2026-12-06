@@ -15,6 +15,18 @@ fn existing_file(path: PathBuf) -> Option<String> {
     path.is_file().then(|| path.display().to_string())
 }
 
+/// Resolution label of the final video, read from the timeline it was rendered with.
+fn final_video_label(render: &Path) -> Option<String> {
+    let raw = std::fs::read(render.join("timeline.json")).ok()?;
+    let doc: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let height = doc["height"].as_u64()?;
+    Some(match height {
+        2160 => "4K".to_string(),
+        1440 => "2K".to_string(),
+        h => format!("{h}p"),
+    })
+}
+
 /// Every chapter of a series with how far it has got, newest first.
 pub async fn series_overview(
     pool: &SqlitePool,
@@ -38,6 +50,13 @@ pub async fn series_overview(
         .iter()
         .map(|r| (r.get("chapter_id"), (r.get("total"), r.get("voiced"))))
         .collect();
+    let youtube_videos: HashMap<String, String> = sqlx::query("SELECT u.chapter_id, u.video_id FROM uploads u JOIN chapters c ON c.id = u.chapter_id WHERE c.series_id = ? AND u.status = 'completed' AND u.video_id IS NOT NULL AND TRIM(u.video_id) <> '' ORDER BY u.rowid ASC")
+        .bind(series_id)
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(|r| (r.get("chapter_id"), r.get("video_id")))
+        .collect();
 
     Ok(db::list_chapters_by_series(pool, series_id)
         .await?
@@ -50,13 +69,18 @@ pub async fn series_overview(
                 lines.get(&chapter.id).copied().unwrap_or_default();
             let (segments, segments_with_audio) =
                 segments.get(&chapter.id).copied().unwrap_or_default();
+            let video_1080p = existing_file(render.join(FINAL_VIDEO));
             ChapterOverview {
                 lines_total,
                 lines_translated,
                 segments,
                 segments_with_audio,
-                video_1080p: existing_file(render.join(FINAL_VIDEO)),
+                video_final_label: video_1080p
+                    .as_ref()
+                    .and_then(|_| final_video_label(&render)),
+                video_1080p,
                 video_540p: existing_file(render.join(PREVIEW_VIDEO)),
+                youtube_video_id: youtube_videos.get(&chapter.id).cloned(),
                 chapter,
             }
         })
@@ -202,7 +226,10 @@ pub async fn delete_series(
 
 /// Points a stored path at the renamed chapter folder, keeping its separators.
 fn retarget(path: &str, old: &str, new: &str) -> String {
-    let mut result = path.to_string();
+    let mut result = path.replace(
+        &format!("chapters\\\\{old}\\\\"),
+        &format!("chapters\\\\{new}\\\\"),
+    );
     for before in ['/', '\\'] {
         for after in ['/', '\\'] {
             result = result.replace(
@@ -212,6 +239,18 @@ fn retarget(path: &str, old: &str, new: &str) -> String {
         }
     }
     result
+}
+
+fn retarget_json_file(path: &Path, old: &str, new: &str) -> Result<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(path)?;
+    let updated = retarget(&raw, old, new);
+    if updated != raw {
+        write_atomic(path, updated.as_bytes())?;
+    }
+    Ok(())
 }
 
 fn retarget_timeline(path: &Path, old: &str, new: &str) -> Result<()> {
@@ -279,6 +318,20 @@ async fn save_renamed_chapter(
         for (id, file) in videos {
             sqlx::query("UPDATE auto_runs SET video_path = ? WHERE id = ?")
                 .bind(retarget(&file, old, new))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let drive_rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, local_path, srt_local_path FROM drive_uploads WHERE chapter_id = ?",
+        )
+        .bind(chapter_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (id, local_path, srt_local_path) in drive_rows {
+            sqlx::query("UPDATE drive_uploads SET local_path = ?, srt_local_path = ? WHERE id = ?")
+                .bind(retarget(&local_path, old, new))
+                .bind(srt_local_path.map(|p| retarget(&p, old, new)))
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
@@ -365,6 +418,8 @@ pub async fn update_chapter(
         if retarget_timeline(&timeline, old, new).is_err() {
             let _ = std::fs::remove_file(&timeline);
         }
+        let _ = retarget_json_file(&target.join("render").join("shorts").join("shorts_plan.json"), old, new);
+        let _ = retarget_json_file(&target.join("render").join("thumbnails").join("manifest.json"), old, new);
     }
     db::get_chapter_by_id(pool, chapter_id)
         .await?
