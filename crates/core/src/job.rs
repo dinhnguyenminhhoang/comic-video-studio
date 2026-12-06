@@ -1,6 +1,9 @@
 use crate::db::{get_chapter_api_spend, get_daily_api_spend};
-use crate::models::{BudgetConfig, JobProgressEvent, JobRecord, JobStatus, PipelineStep};
+use crate::models::{
+    BudgetConfig, JobProgressEvent, JobRecord, JobStatus, PipelineStep, RunnerOrigin,
+};
 use crate::secrets::redact_secrets;
+use crate::workspace::Workspace;
 use anyhow::Result;
 use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
@@ -176,6 +179,8 @@ pub struct JobEngine {
     pool: SqlitePool,
     limits: ResourceLimits,
     retry_policy: RetryPolicy,
+    runner: RunnerOrigin,
+    workspace: Option<Workspace>,
     tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
     throttler: Arc<Mutex<ProgressThrottler>>,
     events_tx: broadcast::Sender<JobProgressEvent>,
@@ -185,11 +190,18 @@ pub struct JobEngine {
     pub(crate) image_workers: crate::worker::WorkerPool,
 }
 
+/// Holds both the in-process semaphore permit and any cross-process hardware lock (`ffmpeg`/`gpu`).
+pub struct ResourcePermit {
+    _sem: tokio::sync::OwnedSemaphorePermit,
+    _hw_lock: Option<std::fs::File>,
+}
+
 /// Ownership spans an entire manual workflow or automatic chapter, not individual requests.
 #[derive(Debug)]
 pub struct ChapterOperationGuard {
     chapter_id: String,
     operations: Arc<Mutex<HashMap<String, String>>>,
+    _file_lock: Option<std::fs::File>,
 }
 
 impl Drop for ChapterOperationGuard {
@@ -230,6 +242,8 @@ impl JobEngine {
             pool,
             limits,
             retry_policy: RetryPolicy::default(),
+            runner: RunnerOrigin::App,
+            workspace: None,
             tokens: Arc::new(Mutex::new(HashMap::new())),
             throttler: Arc::new(Mutex::new(ProgressThrottler::default())),
             events_tx,
@@ -240,6 +254,20 @@ impl JobEngine {
         }
     }
 
+    pub fn with_runner(mut self, runner: RunnerOrigin) -> Self {
+        self.runner = runner;
+        self
+    }
+
+    pub fn with_workspace(mut self, ws: Workspace) -> Self {
+        self.workspace = Some(ws);
+        self
+    }
+
+    pub fn runner(&self) -> RunnerOrigin {
+        self.runner
+    }
+
     pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
         self.retry_policy = policy;
         self
@@ -247,14 +275,25 @@ impl JobEngine {
 
     pub fn chapter_is_busy(&self, chapter_id: &str) -> bool {
         self.chapter_operations.lock().unwrap().contains_key(chapter_id)
+            || self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.is_chapter_locked_cross_process(chapter_id))
     }
 
-    /// Non-job work such as joining videos must use the same resource pool as jobs.
-    pub(crate) async fn acquire_resource(
-        &self,
-        resource: ResourceKind,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        Ok(self.limits.semaphore_for(resource).acquire_owned().await?)
+    /// Non-job work such as joining videos must use the same resource pool as jobs,
+    /// including cross-process hardware coordination for FFmpeg and GPU workloads.
+    pub(crate) async fn acquire_resource(&self, resource: ResourceKind) -> Result<ResourcePermit> {
+        let sem = self.limits.semaphore_for(resource).acquire_owned().await?;
+        let hw_lock = match (&self.workspace, resource) {
+            (Some(ws), ResourceKind::Ffmpeg) => Some(ws.acquire_hardware_lock("ffmpeg").await?),
+            (Some(ws), ResourceKind::Gpu) => Some(ws.acquire_hardware_lock("gpu").await?),
+            _ => None,
+        };
+        Ok(ResourcePermit {
+            _sem: sem,
+            _hw_lock: hw_lock,
+        })
     }
 
     /// Identical TTS requests across chapters share one cache writer and one paid request.
@@ -277,8 +316,16 @@ impl JobEngine {
         if let Some(active) = operations.get(chapter_id) {
             anyhow::bail!("Chương đang {active}. Chờ tác vụ hiện tại xong hoặc hủy trong Tiến trình tự động / Nhật ký tác vụ trước khi chạy lại.");
         }
+        let file_lock = match &self.workspace {
+            Some(ws) => Some(ws.try_acquire_chapter_lock(chapter_id)?),
+            None => None,
+        };
         operations.insert(chapter_id.to_string(), label.to_string());
-        Ok(ChapterOperationGuard { chapter_id: chapter_id.to_string(), operations: self.chapter_operations.clone() })
+        Ok(ChapterOperationGuard {
+            chapter_id: chapter_id.to_string(),
+            operations: self.chapter_operations.clone(),
+            _file_lock: file_lock,
+        })
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<JobProgressEvent> {
@@ -295,7 +342,7 @@ impl JobEngine {
     ) -> Result<Option<JobRecord>> {
         let row = sqlx::query(
             r#"
-            SELECT id, chapter_id, step, item_key, status, attempts, input_hash, output_ref, error, started_at, finished_at, created_at
+            SELECT id, chapter_id, step, item_key, runner, status, attempts, input_hash, output_ref, error, started_at, finished_at, created_at
             FROM jobs
             WHERE chapter_id = ? AND step = ? AND item_key = ? AND status = 'succeeded' AND input_hash = ?
             ORDER BY created_at DESC
@@ -314,6 +361,7 @@ impl JobEngine {
             chapter_id: r.get("chapter_id"),
             step: r.get("step"),
             item_key: r.get("item_key"),
+            runner: RunnerOrigin::from_db(r.get::<String, _>("runner").as_str()),
             status: JobStatus::from_db(r.get::<String, _>("status").as_str()),
             attempts: r.get("attempts"),
             input_hash: r.get("input_hash"),
@@ -382,14 +430,15 @@ impl JobEngine {
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
             r#"
-            INSERT INTO jobs (id, chapter_id, step, item_key, status, attempts, input_hash)
-            VALUES (?, ?, ?, ?, 'queued', 0, ?)
+            INSERT INTO jobs (id, chapter_id, step, item_key, runner, status, attempts, input_hash)
+            VALUES (?, ?, ?, ?, ?, 'queued', 0, ?)
             "#,
         )
         .bind(&id)
         .bind(chapter_id)
         .bind(step.as_str())
         .bind(item_key)
+        .bind(self.runner.as_str())
         .bind(input_hash)
         .execute(&self.pool)
         .await?;
@@ -527,6 +576,33 @@ impl JobEngine {
             }
             p = sem.acquire_owned() => p.map_err(|e| JobError::Permanent(e.to_string()))?,
         };
+        let hw_lock = match (&self.workspace, resource) {
+            (Some(ws), ResourceKind::Ffmpeg) => {
+                let lock = tokio::select! {
+                    _ = token.cancelled() => {
+                        drop(permit);
+                        self.cleanup_token(job_id);
+                        let _ = self.set_job_terminal(job_id, JobStatus::Cancelled, None, None).await;
+                        return Err(JobError::Cancelled);
+                    }
+                    r = ws.acquire_hardware_lock("ffmpeg") => r.map_err(|e| JobError::Permanent(e.to_string()))?,
+                };
+                Some(lock)
+            }
+            (Some(ws), ResourceKind::Gpu) => {
+                let lock = tokio::select! {
+                    _ = token.cancelled() => {
+                        drop(permit);
+                        self.cleanup_token(job_id);
+                        let _ = self.set_job_terminal(job_id, JobStatus::Cancelled, None, None).await;
+                        return Err(JobError::Cancelled);
+                    }
+                    r = ws.acquire_hardware_lock("gpu") => r.map_err(|e| JobError::Permanent(e.to_string()))?,
+                };
+                Some(lock)
+            }
+            _ => None,
+        };
 
         let mut attempt: u32 = 0;
         let final_result = loop {
@@ -636,6 +712,7 @@ impl JobEngine {
             }
         };
 
+        drop(hw_lock);
         drop(permit);
         self.cleanup_token(job_id);
         final_result

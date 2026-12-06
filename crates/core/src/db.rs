@@ -1,7 +1,7 @@
 use crate::models::{
     AudioMode, Chapter, ChapterCostSummary, CharacterProfile, CharacterRecord, JobRecord,
     JobStatus, NewScriptSegment, Page, PanelBbox, PanelRecord, ProviderId, ReadingDirection,
-    SceneDialogue, ScriptSegmentRecord, Series, TextRegionRecord,
+    RunnerOrigin, SceneDialogue, ScriptSegmentRecord, Series, TextRegionRecord,
 };
 use anyhow::{Context, Result};
 use sqlx::Row;
@@ -33,15 +33,30 @@ pub async fn connect_and_migrate(db_path: &Path) -> Result<SqlitePool> {
     Ok(pool)
 }
 
-/// Leaf jobs have no standalone runner after restart. Mark interrupted attempts cancelled;
-/// the automatic chapter queue (or the user) recreates only the missing work.
-pub async fn recover_interrupted_jobs(pool: &SqlitePool) -> Result<u64> {
+/// Leaf jobs have no standalone runner after restart. Mark interrupted attempts cancelled
+/// strictly for the specified runner origin so App startup never cancels live CLI/Agent jobs.
+pub async fn recover_interrupted_jobs_for(pool: &SqlitePool, runner: RunnerOrigin) -> Result<u64> {
+    let message = match runner {
+        RunnerOrigin::App => {
+            "Ứng dụng đã dừng khi tác vụ chưa xong. Chạy tiếp chương hoặc mở bước tương ứng để làm phần thiếu."
+        }
+        RunnerOrigin::Agent => {
+            "Tiến trình CLI/Agent trước đó đã dừng khi tác vụ chưa xong. Chạy lại lệnh produce để làm phần thiếu."
+        }
+    };
     let result = sqlx::query(
-        "UPDATE jobs SET status = 'cancelled', error = 'Ứng dụng đã dừng khi tác vụ chưa xong. Chạy tiếp chương hoặc mở bước tương ứng để làm phần thiếu.', finished_at = datetime('now') WHERE status IN ('running', 'queued')",
+        "UPDATE jobs SET status = 'cancelled', error = ?, finished_at = datetime('now') WHERE runner = ? AND status IN ('running', 'queued')",
     )
+    .bind(message)
+    .bind(runner.as_str())
     .execute(pool)
     .await?;
     Ok(result.rows_affected())
+}
+
+/// Convenience wrapper recovering interrupted desktop-app jobs.
+pub async fn recover_interrupted_jobs(pool: &SqlitePool) -> Result<u64> {
+    recover_interrupted_jobs_for(pool, RunnerOrigin::App).await
 }
 
 pub fn slugify(name: &str) -> String {
@@ -464,32 +479,28 @@ pub async fn delete_page(
     Ok(())
 }
 
-pub async fn list_jobs(pool: &SqlitePool, chapter_id: Option<&str>) -> Result<Vec<JobRecord>> {
-    let rows = if let Some(cid) = chapter_id {
-        sqlx::query(
-            r#"
-            SELECT id, chapter_id, step, item_key, status, attempts, input_hash, output_ref, error, started_at, finished_at, created_at
-            FROM jobs
-            WHERE chapter_id = ?
-            ORDER BY created_at DESC
-            LIMIT 200
-            "#,
-        )
-        .bind(cid)
-        .fetch_all(pool)
-        .await?
-    } else {
-        sqlx::query(
-            r#"
-            SELECT id, chapter_id, step, item_key, status, attempts, input_hash, output_ref, error, started_at, finished_at, created_at
-            FROM jobs
-            ORDER BY created_at DESC
-            LIMIT 200
-            "#,
-        )
-        .fetch_all(pool)
-        .await?
-    };
+pub async fn list_jobs(
+    pool: &SqlitePool,
+    chapter_id: Option<&str>,
+    runner: Option<RunnerOrigin>,
+) -> Result<Vec<JobRecord>> {
+    let runner_str = runner.map(|r| r.as_str());
+    let rows = sqlx::query(
+        r#"
+        SELECT id, chapter_id, step, item_key, runner, status, attempts, input_hash, output_ref, error, started_at, finished_at, created_at
+        FROM jobs
+        WHERE (? IS NULL OR chapter_id = ?)
+          AND (? IS NULL OR runner = ?)
+        ORDER BY rowid DESC
+        LIMIT 200
+        "#,
+    )
+    .bind(chapter_id)
+    .bind(chapter_id)
+    .bind(runner_str)
+    .bind(runner_str)
+    .fetch_all(pool)
+    .await?;
 
     Ok(rows
         .into_iter()
@@ -498,6 +509,7 @@ pub async fn list_jobs(pool: &SqlitePool, chapter_id: Option<&str>) -> Result<Ve
             chapter_id: r.get("chapter_id"),
             step: r.get("step"),
             item_key: r.get("item_key"),
+            runner: RunnerOrigin::from_db(r.get::<String, _>("runner").as_str()),
             status: JobStatus::from_db(r.get::<String, _>("status").as_str()),
             attempts: r.get("attempts"),
             input_hash: r.get("input_hash"),
@@ -1830,11 +1842,12 @@ pub(crate) async fn ensure_ai_speaker_bounded(
             return Ok(Some(suffix_matches[0].get("id")));
         }
     }
-    // Ambiguous aliases and fabricated IDs must not create a duplicate character.
+    // Ambiguous aliases, fabricated IDs, and unnamed generic extras must not create a character.
     if !matches.is_empty()
         || uuid::Uuid::parse_str(&name).is_ok()
         || name.starts_with("ai-")
         || name.chars().count() > 120
+        || crate::story_memory::is_unnamed_generic_speaker(&name)
     {
         return Ok(None);
     }

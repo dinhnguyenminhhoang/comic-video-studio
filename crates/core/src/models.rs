@@ -910,6 +910,39 @@ pub struct TriggerCheckResult {
     pub error: Option<String>,
 }
 
+/// Identifies whether a job or run originated from the desktop GUI app or the CLI/Chat agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerOrigin {
+    #[default]
+    App,
+    Agent,
+}
+
+impl RunnerOrigin {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Agent => "agent",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "agent" => Self::Agent,
+            _ => Self::App,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeLogSnapshot {
+    pub runner: RunnerOrigin,
+    pub log_path: String,
+    pub size_bytes: u64,
+    pub lines: Vec<String>,
+}
+
 /// One end-to-end production of a chapter.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutoRun {
@@ -920,6 +953,8 @@ pub struct AutoRun {
     pub series_name: String,
     /// `quick` (button) or `trigger`.
     pub source: String,
+    #[serde(default)]
+    pub runner: RunnerOrigin,
     pub status: JobStatus,
     pub step: String,
     pub detail: String,
@@ -1246,6 +1281,8 @@ pub struct JobRecord {
     pub chapter_id: String,
     pub step: String,
     pub item_key: String,
+    #[serde(default)]
+    pub runner: RunnerOrigin,
     pub status: JobStatus,
     pub attempts: i64,
     pub input_hash: String,

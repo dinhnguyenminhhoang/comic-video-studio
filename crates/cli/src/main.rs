@@ -9,14 +9,15 @@ use pipeline_core::ai::verify::verify_provider_key_and_list_models;
 use pipeline_core::automation::{produce_chapter_now, recover_interrupted_agent_runs};
 use pipeline_core::compilation::compile_now;
 use pipeline_core::db::{
-    connect_and_migrate, create_series, get_chapter_by_id, get_chapter_cost_summary,
+    SqlitePool, connect_and_migrate, create_series, get_chapter_by_id, get_chapter_cost_summary,
     get_series_by_id, get_series_by_slug, list_chapters_by_series, list_jobs, list_pages,
-    list_series, recover_interrupted_jobs,
+    list_series, recover_interrupted_jobs_for,
 };
 use pipeline_core::image_ops::{detect_page_text_ocr, inpaint_page_clean, split_page_panels};
 use pipeline_core::importer::import_chapter;
 use pipeline_core::job::{JobEngine, ResourceLimits};
-use pipeline_core::models::{ProviderId, ReadingDirection};
+use pipeline_core::logging::{DualLogWriter, log_file_path};
+use pipeline_core::models::{ProviderId, ReadingDirection, RunnerOrigin};
 use pipeline_core::render::{detect_ffmpeg_capabilities, render_chapter_video};
 use pipeline_core::timeline::build_chapter_timeline;
 use pipeline_core::tts::synthesize_chapter_tts;
@@ -225,10 +226,12 @@ enum Commands {
         #[arg(long)]
         base_url: Option<String>,
     },
-    /// Inspect recent jobs (optionally filtered by chapter ID)
+    /// Inspect recent jobs (optionally filtered by chapter ID and runner origin)
     Jobs {
         #[arg(long)]
         chapter: Option<String>,
+        #[arg(long)]
+        runner: Option<String>,
     },
     /// Spawn Python worker and send a ping request
     PingWorker {
@@ -242,15 +245,14 @@ enum Commands {
     },
 }
 
+fn make_cli_engine(pool: SqlitePool, ws: &Workspace) -> JobEngine {
+    JobEngine::new(pool, ResourceLimits::default())
+        .with_runner(RunnerOrigin::Agent)
+        .with_workspace(ws.clone())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
     let root = match cli.workspace {
         Some(p) => p,
@@ -258,18 +260,46 @@ async fn main() -> Result<()> {
     };
     let ws = Workspace::new(root);
 
+    let log_writer = DualLogWriter::new(true);
+    log_writer.set_log_file(log_file_path(&ws, RunnerOrigin::Agent));
+    let writer_for_sub = log_writer.clone();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(move || writer_for_sub.clone())
+        .try_init();
+
     match cli.command {
         Commands::InitWorkspace => {
             ws.ensure_initialized()?;
-            let cleaned = ws.cleanup_stale_tmp_files()?;
+            let another_agent = ws.has_active_agent_process();
+            let cleaned = if another_agent {
+                0
+            } else {
+                ws.cleanup_stale_tmp_files()?
+            };
+            let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
-            let recovered = recover_interrupted_jobs(&pool).await?;
+            let recovered = if another_agent {
+                0
+            } else {
+                recover_interrupted_jobs_for(&pool, RunnerOrigin::Agent).await?
+            };
+            tracing::info!(
+                workspace = %ws.root().display(),
+                recovered,
+                cleaned,
+                "CLI init-workspace completed"
+            );
             println!("Workspace ready: {}", ws.root().display());
             println!("SQLite DB ready: {}", ws.db_path().display());
             println!("Recovered interrupted jobs: {recovered}");
             println!("Cleaned stale *.tmp files: {cleaned}");
         }
         Commands::Doctor => {
+            tracing::info!(workspace = %ws.root().display(), "CLI doctor check");
             println!("Workspace root: {}", ws.root().display());
             println!("DB exists: {}", ws.db_path().exists());
             if let Ok(models_dir) = Workspace::default_models_dir() {
@@ -330,11 +360,19 @@ async fn main() -> Result<()> {
             input,
         } => {
             ws.ensure_initialized()?;
+            let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
             let series = get_series_by_slug(&pool, &series_slug)
                 .await?
                 .ok_or_else(|| anyhow!("Series slug not found: {series_slug}"))?;
+            tracing::info!(series = %series_slug, chapter = %number, "CLI import-chapter started");
             let res = import_chapter(&pool, &ws, &series.id, &number, &title, &input).await?;
+            tracing::info!(
+                chapter_id = %res.chapter.id,
+                imported = res.imported_count,
+                skipped = res.skipped_duplicates,
+                "CLI import-chapter completed"
+            );
             println!(
                 "Imported chapter '{}' ({}): {} pages imported, {} duplicates skipped.",
                 res.chapter.number, res.chapter.id, res.imported_count, res.skipped_duplicates
@@ -349,10 +387,12 @@ async fn main() -> Result<()> {
             min_dim,
         } => {
             ws.ensure_initialized()?;
+            let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
             let series = get_series_by_slug(&pool, &series_slug)
                 .await?
                 .ok_or_else(|| anyhow!("Series slug not found: {series_slug}"))?;
+            tracing::info!(series = %series_slug, chapter = %number, url = %url, "CLI import-url started");
             let res = import_chapter_from_url(
                 &pool,
                 &ws,
@@ -364,6 +404,12 @@ async fn main() -> Result<()> {
                 min_dim,
             )
             .await?;
+            tracing::info!(
+                chapter_id = %res.chapter.id,
+                imported = res.imported_count,
+                skipped = res.skipped_duplicates,
+                "CLI import-url completed"
+            );
             println!(
                 "Imported from URL chapter '{}' ({}): {} pages imported, {} duplicates skipped.",
                 res.chapter.number, res.chapter.id, res.imported_count, res.skipped_duplicates
@@ -375,6 +421,7 @@ async fn main() -> Result<()> {
             max_tile_size,
         } => {
             ws.ensure_initialized()?;
+            let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
             let chapter = get_chapter_by_id(&pool, &chapter_id)
                 .await?
@@ -383,7 +430,7 @@ async fn main() -> Result<()> {
                 .await?
                 .ok_or_else(|| anyhow!("Series not found: {}", chapter.series_id))?;
             let pages = list_pages(&pool, &chapter.id, ws.root()).await?;
-            let engine = JobEngine::new(pool.clone(), ResourceLimits::default());
+            let engine = make_cli_engine(pool.clone(), &ws);
             // The same choice as the app's automatic run (automation::prepare_pages).
             let lang = lang.unwrap_or_else(|| {
                 if series.project_settings.automation.local_ocr {
@@ -416,8 +463,9 @@ async fn main() -> Result<()> {
             missing_only,
         } => {
             ws.ensure_initialized()?;
+            let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
-            let engine = JobEngine::new(pool.clone(), ResourceLimits::default());
+            let engine = make_cli_engine(pool.clone(), &ws);
             let mode = if missing_only {
                 RunMode::MissingOnly
             } else {
@@ -468,11 +516,14 @@ async fn main() -> Result<()> {
         }
         Commands::Metadata { chapter_id } => {
             ws.ensure_initialized()?;
+            let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
-            let engine = JobEngine::new(pool.clone(), ResourceLimits::default());
+            let engine = make_cli_engine(pool.clone(), &ws);
+            tracing::info!(chapter_id = %chapter_id, "CLI metadata started");
             let metadata = stop_if_handoff_pending(
                 generate_chapter_metadata(&pool, &engine, &chapter_id).await,
             )?;
+            tracing::info!(chapter_id = %chapter_id, "CLI metadata completed");
             println!("{}", serde_json::to_string_pretty(&metadata)?);
         }
         Commands::Produce {
@@ -482,8 +533,15 @@ async fn main() -> Result<()> {
             no_upload,
         } => {
             ws.ensure_initialized()?;
+            let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
-            let engine = JobEngine::new(pool.clone(), ResourceLimits::default());
+            let engine = make_cli_engine(pool.clone(), &ws);
+            tracing::info!(
+                chapter_id = %chapter_id,
+                fresh,
+                no_upload,
+                "CLI produce started"
+            );
             let produced = stop_if_handoff_pending(
                 // Boxed: the whole production is a large future for the main thread's stack.
                 Box::pin(produce_chapter_now(
@@ -497,6 +555,12 @@ async fn main() -> Result<()> {
                 ))
                 .await,
             )?;
+            tracing::info!(
+                chapter_id = %chapter_id,
+                run_id = %produced.run_id,
+                video_path = %produced.video_path,
+                "CLI produce succeeded"
+            );
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -512,19 +576,23 @@ async fn main() -> Result<()> {
             step,
         } => {
             ws.ensure_initialized()?;
+            let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
-            let engine = JobEngine::new(pool.clone(), ResourceLimits::default());
+            let engine = make_cli_engine(pool.clone(), &ws);
             let series = get_series_by_slug(&pool, &series_slug)
                 .await?
                 .ok_or_else(|| anyhow!("Series slug not found: {series_slug}"))?;
+            tracing::info!(series = %series_slug, from, to, "CLI compile started");
             let joined =
                 Box::pin(compile_now(&pool, &ws, &engine, &series.id, from, to, step)).await?;
+            tracing::info!(series = %series_slug, "CLI compile completed");
             println!("{}", serde_json::to_string_pretty(&joined)?);
         }
         Commands::CompilationMetadata { compilation_id } => {
             ws.ensure_initialized()?;
+            let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
-            let engine = JobEngine::new(pool.clone(), ResourceLimits::default());
+            let engine = make_cli_engine(pool.clone(), &ws);
             let metadata = stop_if_handoff_pending(
                 generate_compilation_metadata(&pool, &engine, &compilation_id).await,
             )?;
@@ -532,8 +600,14 @@ async fn main() -> Result<()> {
         }
         Commands::RecoverAgentRuns => {
             ws.ensure_initialized()?;
+            if ws.has_active_agent_process() {
+                anyhow::bail!("Đang có tiến trình pipeline-cli khác chạy trên thư viện này.");
+            }
+            let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
             let recovered = recover_interrupted_agent_runs(&pool).await?;
+            let recovered_jobs = recover_interrupted_jobs_for(&pool, RunnerOrigin::Agent).await?;
+            tracing::info!(recovered, recovered_jobs, "CLI recover-agent-runs completed");
             println!("Recovered interrupted agent runs: {recovered}");
         }
         Commands::HandoffStatus { dir } => {
@@ -552,8 +626,9 @@ async fn main() -> Result<()> {
             skip_tts,
         } => {
             ws.ensure_initialized()?;
+            let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
-            let engine = JobEngine::new(pool.clone(), ResourceLimits::default());
+            let engine = make_cli_engine(pool.clone(), &ws);
             if !skip_tts {
                 let chapter = get_chapter_by_id(&pool, &chapter_id).await?
                     .ok_or_else(|| anyhow!("Chapter not found: {chapter_id}"))?;
@@ -576,10 +651,16 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
-        Commands::Jobs { chapter } => {
+        Commands::Jobs { chapter, runner } => {
             ws.ensure_initialized()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
-            let jobs = list_jobs(&pool, chapter.as_deref()).await?;
+            let runner_filter = match runner.as_deref() {
+                Some("app") => Some(RunnerOrigin::App),
+                Some("agent") => Some(RunnerOrigin::Agent),
+                Some(other) => anyhow::bail!("Invalid --runner '{other}'. Use 'app' or 'agent'."),
+                None => None,
+            };
+            let jobs = list_jobs(&pool, chapter.as_deref(), runner_filter).await?;
             println!("{}", serde_json::to_string_pretty(&jobs)?);
         }
         Commands::PingWorker { python } => {
@@ -618,6 +699,11 @@ fn stop_if_handoff_pending<T: serde::Serialize>(result: Result<T>) -> Result<T> 
     if pending.is_empty() {
         return result;
     }
+    tracing::info!(
+        pending_count = pending.len(),
+        dir = %dir.display(),
+        "Agent handoff pending; waiting for answers"
+    );
     let (finished, error) = match &result {
         Ok(value) => (Some(serde_json::to_value(value)?), None),
         Err(error) => (None, Some(format!("{error:#}"))),

@@ -7,8 +7,12 @@ Record ONLY confirmed facts from this chapter; never speculate about hidden iden
 
 Return valid JSON matching the exact schema with all required fields:
 - `summary`: neutral summary of the current chapter, 3–6 sentences in English, max 1800 characters.
-- `rolling_summary`: compressed cumulative story arc from the beginning through the end of this chapter, max 4000 characters. Preserve major past turning points, goals, and key statuses—do not overwrite the whole arc with just the newest chapter. If earlier chapters are missing, state the known range without inventing gaps.
-- `characters`: up to 24 characters with confirmed facts in this chapter. Each entry has:
+- `rolling_summary`: compressed cumulative story arc from the beginning through the end of this chapter. Target **3,000–5,800 characters** (hard max 8,000 characters; once cumulative history exceeds ~3,500 characters, ALWAYS actively rewrite and compress older arcs instead of appending endlessly). Use a **3-tier rolling compression structure**:
+  1. *Core Foundation & Completed Major Arcs (~1,800–3,000 chars)*: preserve protagonist identity/origin, core family/wives/sworn allies, major realm breakthroughs, and completed major arcs compressed at the **arc level** (never keep per-chapter `[Ch X]` logs for old arcs).
+  2. *Current Active Arc (~1,000–1,800 chars)*: fold chapters older than 2–3 chapters into concise arc prose rather than keeping long per-chapter paragraphs.
+  3. *Latest 1–2 Chapters (~400–800 chars)*: concise outcome and setup feeding directly into the next chapter.
+  NEVER mechanically slice characters off the start or end (`[-8000:]` or `[:8000]`). `rolling_summary` MUST start with a complete capitalized sentence establishing the protagonist/premise and end with sentence-closing punctuation (`.`, `!`, `?`, `"`, or `)`). If earlier chapters are missing, state the known range cleanly without inventing gaps.
+- `characters`: up to 24 characters with confirmed facts in this chapter. Include ONLY named individual characters or recurring titled individuals—NEVER list unnamed generic roles, extras, or collective groups (e.g., `"Sword Star Empire Array Master"`, `"Shangguan Clan Disciple"`, `"Three Venerables"`, `"Clan Elders"`, `"Imperial Guard"`, `"Bystander"`). Each entry has:
   - `name`: canonical English name (NEVER put `ai-...` IDs or UUIDs).
   - `aliases`: array of nicknames, shortened names, and original-language names (`src`) confirmed for this person.
   - `faction`, `status`: current allegiance/faction and status as of the end of this chapter.

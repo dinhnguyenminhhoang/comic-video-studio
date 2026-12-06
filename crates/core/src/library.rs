@@ -1,7 +1,7 @@
 //! Managing what is already in the workspace: progress overview, renaming and deleting.
 use crate::Workspace;
 use crate::db::{self, SqlitePool, slugify};
-use crate::models::{Chapter, ChapterOverview, Series, TimelineDocument};
+use crate::models::{Chapter, ChapterOverview, RunnerOrigin, Series, TimelineDocument};
 use crate::workspace::write_atomic;
 use anyhow::{Context, Result, anyhow, ensure};
 use sqlx::Row;
@@ -105,8 +105,12 @@ async fn load(pool: &SqlitePool, chapter_id: &str) -> Result<(Chapter, Series)> 
     Ok((chapter, series))
 }
 
-/// Refuses to change a chapter that something is working on right now.
-async fn ensure_idle(pool: &SqlitePool, chapter_id: &str) -> Result<()> {
+/// Refuses to change a chapter that something is working on right now (in this process or CLI).
+async fn ensure_idle(pool: &SqlitePool, ws: &Workspace, chapter_id: &str) -> Result<()> {
+    ensure!(
+        !ws.is_chapter_locked_cross_process(chapter_id),
+        "Chương đang được xử lý bên tiến trình khác (App hoặc Chat CLI). Chờ xong rồi thử lại."
+    );
     let busy: i64 = sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM auto_runs WHERE chapter_id = ? AND status IN ('queued', 'running')) + (SELECT COUNT(*) FROM jobs WHERE chapter_id = ? AND status = 'running')")
         .bind(chapter_id)
         .bind(chapter_id)
@@ -178,7 +182,7 @@ pub async fn delete_chapter(
     chapter_id: &str,
 ) -> Result<Vec<String>> {
     let (chapter, series) = load(pool, chapter_id).await?;
-    ensure_idle(pool, chapter_id).await?;
+    ensure_idle(pool, ws, chapter_id).await?;
     let mut folders = chapter_folder_names(pool, &chapter).await?;
     // Never remove a folder that another chapter also uses.
     for other in db::list_chapters_by_series(pool, &series.id).await? {
@@ -211,7 +215,7 @@ pub async fn delete_series(
         .await?
         .context("Không tìm thấy bộ truyện.")?;
     for chapter in db::list_chapters_by_series(pool, series_id).await? {
-        ensure_idle(pool, &chapter.id).await?;
+        ensure_idle(pool, ws, &chapter.id).await?;
     }
     sqlx::query("DELETE FROM series WHERE id = ?")
         .bind(series_id)
@@ -356,7 +360,7 @@ pub async fn update_chapter(
     ensure!(!number.is_empty(), "Số chương không được để trống.");
     let mut moved = None;
     if number != chapter.number {
-        ensure_idle(pool, chapter_id).await?;
+        ensure_idle(pool, ws, chapter_id).await?;
         ensure!(
             number.chars().any(|c| c.is_ascii_alphanumeric()),
             "Số chương cần có ít nhất một chữ số hoặc chữ cái không dấu."
@@ -434,7 +438,7 @@ pub async fn delete_chapter_video(
     preview_540p: bool,
 ) -> Result<()> {
     let (chapter, series) = load(pool, chapter_id).await?;
-    ensure_idle(pool, chapter_id).await?;
+    ensure_idle(pool, ws, chapter_id).await?;
     let name = if preview_540p {
         PREVIEW_VIDEO
     } else {
@@ -458,13 +462,26 @@ pub async fn delete_chapter_video(
     Ok(())
 }
 
-/// Removes finished entries from the production history: one run, or all when `run_id` is `None`.
+/// Removes finished entries from the production history: one run, or all finished runs for the
+/// selected runner when `run_id` is `None`. Active Agent Handoff pauses are preserved on bulk clean.
 /// Videos and chapter data are not touched.
-pub async fn delete_finished_runs(pool: &SqlitePool, run_id: Option<&str>) -> Result<u64> {
+pub async fn delete_finished_runs(
+    pool: &SqlitePool,
+    run_id: Option<&str>,
+    runner: Option<RunnerOrigin>,
+) -> Result<u64> {
+    let runner_str = runner.map(|r| r.as_str());
     let result = sqlx::query(
-        "DELETE FROM auto_runs WHERE status NOT IN ('queued', 'running') AND (? IS NULL OR id = ?)",
+        "DELETE FROM auto_runs
+         WHERE status NOT IN ('queued', 'running')
+           AND (? IS NULL OR id = ?)
+           AND (? IS NULL OR runner = ?)
+           AND (? IS NOT NULL OR NOT (runner = 'agent' AND status = 'failed' AND COALESCE(error, '') LIKE '%Agent handoff pending:%'))",
     )
     .bind(run_id)
+    .bind(run_id)
+    .bind(runner_str)
+    .bind(runner_str)
     .bind(run_id)
     .execute(pool)
     .await?;
