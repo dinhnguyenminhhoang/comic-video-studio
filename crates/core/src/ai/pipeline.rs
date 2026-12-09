@@ -1581,9 +1581,17 @@ async fn translate_chapter(
             .map(|s| lean_scene(s, &speaker_names))
             .collect();
         if for_cache {
+            let cache_continuity = if crate::ai::handoff::is_active() {
+                json!({
+                    "project": crate::project::ai_context(&series),
+                    "glossary": &series.glossary_json,
+                })
+            } else {
+                cache_context.clone()
+            };
             return json!({
                 "project": crate::project::ai_context(&series),
-                "continuity": &cache_context,
+                "continuity": cache_continuity,
                 "scenes": batch_scenes,
                 "nearby_dialogues": nearby,
                 "items": lines
@@ -2231,6 +2239,7 @@ pub(crate) async fn run_generate_script_configured(
         .max(1)
     };
 
+    let handoff_active = crate::ai::handoff::is_active();
     let hash = |u: &PageUnit<String>| {
         let (unit_scenes, lines) = material(u.page_no, u.end_page_no, u.part, &u.items);
         let identity = json!({
@@ -2242,8 +2251,8 @@ pub(crate) async fn run_generate_script_configured(
                 "temperature": profile.temperature,
                 "style": series.style_prompt,
                 "glossary": continuity["glossary"],
-                "characters": characters_json,
-                "previous": prev_text,
+                "characters": if handoff_active { serde_json::Value::Null } else { json!(characters_json) },
+                "previous": if handoff_active { "" } else { prev_text.as_str() },
                 // Preserve old per-page cache identities when resuming pre-batching work.
                 "words": if u.end_page_no == u.page_no {
                     ((target_minutes * 155.0).round().max(1.0) as usize * u.items.len() / chapter_panel_ids.len()).max(30)
@@ -2329,11 +2338,10 @@ pub(crate) async fn run_generate_script_configured(
                     .any(|id| chapter_panel_ids[..first_position].contains(id))
             })
             .collect();
-        let tail = before[before.len().saturating_sub(2)..]
+        let tail_lines: Vec<String> = before[before.len().saturating_sub(5)..]
             .iter()
-            .map(|s| s.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+            .map(|s| s.text.clone())
+            .collect();
 
         let raw_chunk_material = |page_no: usize,
                                   end_page_no: usize,
@@ -2386,7 +2394,8 @@ pub(crate) async fn run_generate_script_configured(
             let (provider, prompt, profile, series) = (&provider, &prompt, &profile, &series);
             let (schema, chapter, pages, chapter_panel_ids) =
                 (&schema, &chapter, &pages, &chapter_panel_ids);
-            let (characters_json, tail, chapter_arc) = (&characters_json, &tail, &chapter_arc);
+            let (characters_json, tail_lines, chapter_arc) =
+                (&characters_json, &tail_lines, &chapter_arc);
             let (material, raw_chunk_material, words_for) =
                 (&material, &raw_chunk_material, &words_for);
             let (bible, chapter_confirmed_cast, chapter_confirmed_refs, speaker_names) = (
@@ -2410,11 +2419,16 @@ pub(crate) async fn run_generate_script_configured(
                     |chunk, previous_parts| {
                         let (chunk_scenes, chunk_lines) = material(unit.page_no, unit.end_page_no, unit.part, chunk);
                         let (raw_scenes, raw_regions) = raw_chunk_material(unit.page_no, unit.end_page_no, unit.part, chunk);
-                        let narrated = previous_parts
-                            .iter()
-                            .flat_map(|o| o.segments.iter().map(|s| s.text.as_str()))
-                            .last()
-                            .unwrap_or(tail.as_str());
+                        let mut recent_narrated: Vec<&str> =
+                            tail_lines.iter().map(String::as_str).collect();
+                        recent_narrated.extend(
+                            previous_parts
+                                .iter()
+                                .flat_map(|o| o.segments.iter().map(|s| s.text.as_str())),
+                        );
+                        let narrated = recent_narrated
+                            [recent_narrated.len().saturating_sub(5)..]
+                            .join("\n");
                         let mut chunk_hints = Vec::new();
                         if !narrated.trim().is_empty() {
                             chunk_hints.push(narrated.to_string());
@@ -2471,7 +2485,7 @@ pub(crate) async fn run_generate_script_configured(
                             .map(|s| lean_scene(s, speaker_names))
                             .collect();
                         let payload = format!(
-                            "Bộ truyện: {} (Chương {}). Bạn đang viết lời kể cho trang {}–{} trên tổng {} trang.\n{opening} {ending}\nPhong cách riêng: {}\nĐộ dài mục tiêu cho phần này: khoảng {} từ tiếng Việt. Giữ sát mức độ dài này; gộp các khung liên tiếp vào cùng một đoạn thay vì tách thành nhiều đoạn dài lê thê. Không kéo dài các tình tiết ngắn.\nQUY TẮC VĂN PHONG ĐIỆN ẢNH BẮT BUỘC: kể chuyện nhập tâm giàu hình ảnh, nhịp điệu cuốn hút; TUYỆT ĐỐI CẤM dùng các cụm từ tả tranh máy móc như 'khung hình này', 'ở khung tiếp theo', 'bức tranh cho thấy', 'hai khung đầu không hiển thị'.\nQUY TẮC PHỦ KHUNG BẮT BUỘC: gán ĐẦY ĐỦ mọi panel_id trong danh sách bên dưới, mỗi ID xuất hiện đúng một lần và đúng thứ tự đọc, xuyên suốt các phần tử `segments` (gộp các panel_id liền nhau khi cần).\n`chapter_summary` chỉ tóm tắt diễn biến của riêng phần này trong 1–2 câu tiếng Việt có dấu đầy đủ.\nToàn cảnh mạch truyện chương này (chỉ dùng để tạo Hook mở đầu trúng cao trào và giữ nhịp — chỉ viết lời kể cho các panel_id của phần này): {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory của các chương trước): {}\nHồ sơ BẮT BUỘC của nhân vật đang xuất hiện trong phần này (active_cast_dossier — dùng đúng tên, bộc lộ chính xác 100% tính cách, khẩu khí và xưng hô): {}\nDanh sách nhân vật đã xác nhận trong cả chương (chapter_confirmed_characters): {}\nLời kể ngay trước phần này (kể nối tiếp, không lặp lại): {}\nCảnh ngay trước phần này (để bắt nhịp chuyển cảnh mượt mà khi viết song song, KHÔNG kể lại): {}\nCảnh ngay sau phần này (để khép phần này tự nhiên hướng tới diễn biến kế tiếp, KHÔNG kể lấn sang): {}\nDanh sách panel_id của phần này theo thứ tự đọc: {}\nMô tả cảnh (Vision scenes): {}\nThoại đã dịch chuẩn (Translated dialogues): {}",
+                            "Bộ truyện: {} (Chương {}). Bạn đang viết lời kể cho trang {}–{} trên tổng {} trang.\n{opening} {ending}\nPhong cách riêng: {}\nĐộ dài mục tiêu cho phần này: khoảng {} từ tiếng Việt. Giữ sát mức độ dài này; gộp các khung liên tiếp vào cùng một đoạn thay vì tách thành nhiều đoạn dài lê thê. Không kéo dài các tình tiết ngắn.\nQUY TẮC VĂN PHONG ĐIỆN ẢNH BẮT BUỘC: kể chuyện nhập tâm giàu hình ảnh, nhịp điệu cuốn hút; TUYỆT ĐỐI CẤM dùng các cụm từ tả tranh máy móc như 'khung hình này', 'ở khung tiếp theo', 'bức tranh cho thấy', 'hai khung đầu không hiển thị'.\nQUY TẮC VĂN THƠ & ĐA DẠNG DIỄN ĐẠT BẮT BUỘC: hành văn giàu chất thơ, hình ảnh và nhạc điệu cổ phong/điện ảnh, kết hợp từ Hán-Việt trang trọng với động từ gợi tả sắc bén và châm biếm thâm thúy; đối chiếu \"Lời kể ngay trước phần này\" để biến hóa linh hoạt cách mở câu, ẩn dụ và từ chuyển cảnh; TUYỆT ĐỐI không lặp từ mở đầu, không lặp tính từ cảm thán và không dùng câu cửa miệng sáo mòn.\nQUY TẮC PHỦ KHUNG BẮT BUỘC: gán ĐẦY ĐỦ mọi panel_id trong danh sách bên dưới, mỗi ID xuất hiện đúng một lần và đúng thứ tự đọc, xuyên suốt các phần tử `segments` (gộp các panel_id liền nhau khi cần).\n`chapter_summary` chỉ tóm tắt diễn biến của riêng phần này trong 1–2 câu tiếng Việt có dấu đầy đủ.\nToàn cảnh mạch truyện chương này (chỉ dùng để tạo Hook mở đầu trúng cao trào và giữ nhịp — chỉ viết lời kể cho các panel_id của phần này): {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory của các chương trước): {}\nHồ sơ BẮT BUỘC của nhân vật đang xuất hiện trong phần này (active_cast_dossier — dùng đúng tên, bộc lộ chính xác 100% tính cách, khẩu khí và xưng hô): {}\nDanh sách nhân vật đã xác nhận trong cả chương (chapter_confirmed_characters): {}\nLời kể ngay trước phần này (kể nối tiếp, không lặp lại): {}\nCảnh ngay trước phần này (để bắt nhịp chuyển cảnh mượt mà khi viết song song, KHÔNG kể lại): {}\nCảnh ngay sau phần này (để khép phần này tự nhiên hướng tới diễn biến kế tiếp, KHÔNG kể lấn sang): {}\nDanh sách panel_id của phần này theo thứ tự đọc: {}\nMô tả cảnh (Vision scenes): {}\nThoại đã dịch chuẩn (Translated dialogues): {}",
                             series.name,
                             chapter.number,
                             unit.page_no,
@@ -2535,6 +2549,23 @@ pub(crate) async fn run_generate_script_configured(
                                     return Err(format!(
                                         "Lời kể chứa cụm từ tả tranh máy móc `{banned}` — hãy viết lại tự nhiên theo mạch truyện."
                                     ));
+                                }
+                            }
+                            if !series.project_settings.language.trend_slang {
+                                for cliche in [
+                                    "vãi cả nho",
+                                    "ao trình",
+                                    "out trình",
+                                    "hết nước chấm",
+                                    "u là trời",
+                                    "xỉu ngang",
+                                    "ét o ét",
+                                ] {
+                                    if lower.contains(cliche) {
+                                        return Err(format!(
+                                            "Lời kể chứa cụm tiếng lóng lặp sáo mòn `{cliche}` — hãy viết lại giàu chất văn thơ, đa dạng cách diễn đạt và không dùng câu cửa miệng mạng."
+                                        ));
+                                    }
                                 }
                             }
                         }

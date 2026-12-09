@@ -4,7 +4,7 @@ import { defaultLanguageStyle, inputClass } from "../lib/projectSettings";
 const PROFANITY = ["Không", "Nhẹ", "Vừa", "Nặng đô (18+)"];
 
 const PRESETS: Array<{ label: string; apply: Partial<LanguageStyle> }> = [
-  { label: "Lịch sự (mặc định)", apply: { region: "standard", trend_slang: false, teencode: false, cheeky: false, profanity: 0 } },
+  { label: "Văn thơ / Điện ảnh (mặc định)", apply: { region: "standard", trend_slang: false, teencode: false, cheeky: false, profanity: 0 } },
   { label: "Trend Gen Z", apply: { trend_slang: true, teencode: false, cheeky: true, profanity: 1 } },
   { label: "Láo cá, nặng đô", apply: { trend_slang: true, teencode: false, cheeky: true, profanity: 3 } },
 ];
@@ -32,8 +32,8 @@ export function LanguageStyleFields({ value, onChange }: {
       <button type="button" className="px-2 text-xs text-zinc-500 hover:text-white" onClick={() => onChange(defaultLanguageStyle())}>Xóa hết tùy chỉnh</button>
     </div>
     <div className="grid gap-3 sm:grid-cols-3">
-      {toggle("trend_slang", "Từ lóng & trend", "u là trời, xỉu ngang, toang, flex…")}
-      {toggle("cheeky", "Láo cá, cà khịa", "Trêu chọc, mỉa mai, ví von tưng tửng.")}
+      {toggle("trend_slang", "Từ lóng & trend", "Điểm xuyết rất tiết chế ở khoảnh khắc hài hước; tắt để giữ văn thơ cổ phong.")}
+      {toggle("cheeky", "Châm biếm, cà khịa", "Trêu chọc, mỉa mai sắc sảo, biến hóa cách ví von.")}
       {toggle("teencode", "Teencode", "ko, đc, vk… trên phụ đề; giọng đọc vẫn đọc đủ chữ.")}
     </div>
     <div className="grid gap-4 sm:grid-cols-2">

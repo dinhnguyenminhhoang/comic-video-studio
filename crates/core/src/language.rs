@@ -48,14 +48,17 @@ pub enum WritingTask {
     Narration,
 }
 
-pub fn is_active(style: &LanguageStyle) -> bool {
+fn has_tone_modifiers(style: &LanguageStyle) -> bool {
     style.region != Region::Standard
         || style.trend_slang
         || style.teencode
         || style.cheeky
         || style.profanity > 0
         || style.phrases.iter().any(|p| !p.phrase.trim().is_empty())
-        || !style.avoid.trim().is_empty()
+}
+
+pub fn is_active(style: &LanguageStyle) -> bool {
+    has_tone_modifiers(style) || !style.avoid.trim().is_empty()
 }
 
 pub fn validate(style: &LanguageStyle) -> Result<()> {
@@ -119,6 +122,12 @@ pub fn instructions(style: &LanguageStyle, task: WritingTask) -> Option<String> 
     if !is_active(style) {
         return None;
     }
+    if !has_tone_modifiers(style) {
+        return Some(format!(
+            "## Từ ngữ cấm dùng bắt buộc\n- TUYỆT ĐỐI không dùng các từ/câu sau trong lời kể và bản dịch: {}.\n- Viết đầy đủ chữ tiếng Việt có dấu để giọng đọc phát âm chuẩn, không teencode, không từ tục và không lặp lại câu cửa miệng sáo mòn.",
+            style.avoid.trim()
+        ));
+    }
     let mut rules = Vec::new();
     rules.push(match task {
         WritingTask::Translation => "Chỉ đổi CÁCH NÓI của câu dịch: giữ đúng nghĩa, không thêm sự kiện hay lời bình. Mức độ suồng sã phải hợp tính cách, tuổi và vai vế người nói; nhân vật trang nghiêm hoặc trẻ em nói nhẹ hơn hẳn. Tính cách (`personality`), kiểu nói (`speech_style`) và xưng hô gốc của từng nhân vật được ưu tiên tuyệt đối hơn tiếng lóng, giọng cà khịa hay chửi thề. SFX không áp dụng.",
@@ -128,10 +137,10 @@ pub fn instructions(style: &LanguageStyle, task: WritingTask) -> Option<String> 
         rules.push(rule.to_string());
     }
     if style.cheeky {
-        rules.push("Giọng điệu láo cá, cà khịa, tưng tửng: trêu chọc, mỉa mai, ví von bựa về hành động của nhân vật, như đang kể cho bạn thân nghe.".into());
+        rules.push("Giọng điệu sắc sảo, châm biếm hóm hỉnh: trêu chọc, mỉa mai tinh tế về toan tính hay sự ngạo mạn của nhân vật, luôn biến hóa cách ví von thay vì lặp lại kiểu đùa cũ.".into());
     }
     if style.trend_slang {
-        rules.push("Chêm tiếng lóng, câu trend của giới trẻ Việt đúng ngữ cảnh (ví dụ: u là trời, xỉu ngang, ét o ét, ô dề, flex, out trình, toang, gét gô, hết nước chấm). Không dùng quá một cụm trend mỗi một đến hai câu, không dùng sai nghĩa (ví dụ: hết nước chấm chỉ để khen hay/tuyệt vời, không dùng cho cảnh hoảng sợ).".into());
+        rules.push("Chỉ điểm xuyết từ ngữ đời thường hoặc câu trend thật tiết chế (tối đa 1–2 lần trong toàn bộ một phần kịch bản ở đúng khoảnh khắc hài hước đắt giá nhất); TUYỆT ĐỐI không lặp lại bất kỳ từ lóng hay câu cảm thán nào đã xuất hiện ở phần trước, không dùng sai ngữ cảnh và tránh các cụm sáo mòn gây nhàm chán như 'vãi cả nho', 'out trình', 'ao trình'.".into());
     }
     rules.push(profanity_rule(style.profanity).to_string());
     rules.push(if style.teencode {
@@ -209,7 +218,7 @@ pub fn spoken_rules(
     characters: &[CharacterRecord],
 ) -> Vec<Pronunciation> {
     let mut rules = user_rules.to_vec();
-    if !is_active(style) {
+    if !(style.teencode || style.trend_slang) {
         return rules;
     }
     // Matching is case-sensitive, so only the exact spelling the user declared is reserved.
@@ -241,4 +250,41 @@ pub fn spoken_rules(
         );
     }
     rules
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_style_adds_no_instructions_or_spoken_abbreviations() {
+        let style = LanguageStyle::default();
+        assert!(!is_active(&style));
+        assert!(instructions(&style, WritingTask::Narration).is_none());
+        assert!(spoken_rules(&style, &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn avoid_only_emits_banned_words_without_override_or_abbreviations() {
+        let style = LanguageStyle {
+            avoid: "vãi cả nho, out trình".into(),
+            ..LanguageStyle::default()
+        };
+        assert!(is_active(&style));
+        let text = instructions(&style, WritingTask::Narration).expect("avoid instructions");
+        assert!(text.contains("## Từ ngữ cấm dùng bắt buộc"));
+        assert!(text.contains("vãi cả nho, out trình"));
+        assert!(!text.contains("ưu tiên hơn mọi quy tắc"));
+        assert!(spoken_rules(&style, &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn teencode_enables_spoken_abbreviations() {
+        let style = LanguageStyle {
+            teencode: true,
+            ..LanguageStyle::default()
+        };
+        let rules = spoken_rules(&style, &[], &[]);
+        assert!(rules.iter().any(|r| r.written == "ko" && r.spoken == "không"));
+    }
 }

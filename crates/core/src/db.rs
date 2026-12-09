@@ -1824,17 +1824,14 @@ pub(crate) async fn ensure_ai_speaker_bounded(
         && normalized.split_whitespace().count() >= 2
         && normalized.chars().count() >= 5
     {
-        let suffix = format!(" {normalized}");
-        let folded_suffix = format!(" {folded}");
         let suffix_matches = rows
             .iter()
             .filter(|row| {
                 row_names(row).into_iter().any(|full| {
-                    let norm_full = crate::ai::character_guard::normalize_name(&full);
-                    norm_full.split_whitespace().count() >= 3
-                        && (norm_full.ends_with(&suffix)
-                            || crate::ai::character_guard::strip_vietnamese_diacritics(&norm_full)
-                                .ends_with(&folded_suffix))
+                    crate::ai::character_guard::is_valid_honorific_prefixed_alias(
+                        &full,
+                        &normalized,
+                    )
                 })
             })
             .collect::<Vec<_>>();

@@ -298,16 +298,57 @@ def _issue_penalty(issue: str) -> int:
     return penalties.get(issue, 80)
 
 
+_VIENEU_MIN_FREE_VRAM_BYTES = 1_050 * 1024 * 1024
+
+
+def _clear_cuda_cache() -> None:
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _create_vieneu_instance(force_cpu: bool = False) -> Any:
+    from vieneu import Vieneu  # type: ignore[import-not-found]
+
+    if not force_cpu:
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            if torch.cuda.is_available():
+                free_vram, _total_vram = torch.cuda.mem_get_info()
+                if free_vram >= _VIENEU_MIN_FREE_VRAM_BYTES:
+                    print("[VieNeu] Đang dùng GPU CUDA (bfloat16)", file=sys.stderr)
+                    return Vieneu(
+                        mode="v3turbo",
+                        backend="pytorch",
+                        device="cuda",
+                        dtype="bfloat16",
+                    )
+                print(
+                    f"[VieNeu] VRAM trống chỉ còn {free_vram / (1024 ** 2):.0f} MB (< 1050 MB), tạm dùng ONNX/CPU.",
+                    file=sys.stderr,
+                )
+        except Exception as gpu_exc:
+            print(
+                f"[VieNeu] Không khởi tạo được GPU CUDA ({gpu_exc}), chuyển về ONNX/CPU.",
+                file=sys.stderr,
+            )
+            _clear_cuda_cache()
+    return Vieneu(mode="v3turbo", backend="onnx")
+
+
 def _try_vieneu_tts(text: str, out_path: Path, voice: str | None = None) -> int:
     """Synthesizes offline Vietnamese speech via `pnnbao97/VieNeu-TTS` (`pip install vieneu`)."""
     global _VIENEU_INSTANCE
     try:
         # Third-party SDK diagnostics must never corrupt stdout's JSON Lines protocol.
         with redirect_stdout(sys.stderr):
-            from vieneu import Vieneu  # type: ignore[import-not-found]
-
             if _VIENEU_INSTANCE is None:
-                _VIENEU_INSTANCE = Vieneu(mode="v3turbo", backend="onnx")
+                _VIENEU_INSTANCE = _create_vieneu_instance()
 
             out_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = out_path.with_suffix(".tmp.wav")
@@ -323,6 +364,7 @@ def _try_vieneu_tts(text: str, out_path: Path, voice: str | None = None) -> int:
             fatal_issues = ("audio rỗng", "audio chứa giá trị NaN/Inf", "audio quá nhỏ hoặc câm")
 
             def _infer_once(segment_text: str, temp: float, attempt_idx: int) -> Any:
+                global _VIENEU_INSTANCE
                 _seed_numpy(voice, segment_text, attempt_idx)
                 kwargs: dict[str, Any] = {
                     "text": segment_text,
@@ -334,7 +376,22 @@ def _try_vieneu_tts(text: str, out_path: Path, voice: str | None = None) -> int:
                 }
                 if voice:
                     kwargs["voice"] = voice
-                return _VIENEU_INSTANCE.infer(**kwargs)
+                try:
+                    return _VIENEU_INSTANCE.infer(**kwargs)
+                except RuntimeError as exc:
+                    msg = str(exc).lower()
+                    if getattr(_VIENEU_INSTANCE, "backend", "") == "pytorch" and (
+                        "out of memory" in msg or "cuda" in msg
+                    ):
+                        print(
+                            f"[VieNeu] Lỗi CUDA/VRAM ({exc}), tự chuyển về ONNX/CPU và thử lại...",
+                            file=sys.stderr,
+                        )
+                        _VIENEU_INSTANCE = None
+                        _clear_cuda_cache()
+                        _VIENEU_INSTANCE = _create_vieneu_instance(force_cpu=True)
+                        return _VIENEU_INSTANCE.infer(**kwargs)
+                    raise
 
             for attempt, temp in enumerate(_VIENEU_ATTEMPT_TEMPS):
                 candidate = _infer_once(text, temp, attempt)
@@ -389,6 +446,8 @@ def _try_vieneu_tts(text: str, out_path: Path, voice: str | None = None) -> int:
                 chosen_audio = best_fallback[1]
 
             _VIENEU_INSTANCE.save(chosen_audio, str(tmp))
+            if getattr(_VIENEU_INSTANCE, "backend", "") == "pytorch":
+                _clear_cuda_cache()
         if tmp.exists() and tmp.stat().st_size > 44:
             tmp.replace(out_path)
             return _wav_duration_ms(out_path)

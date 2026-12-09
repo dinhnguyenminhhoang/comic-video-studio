@@ -400,6 +400,331 @@ fn is_manual_character(c: &CharacterRecord) -> bool {
         || !c.profile.pronouns.is_empty()
 }
 
+const EN_SUFFIX_ROLE_WORDS: &[&str] = &[
+    "young",
+    "eldest",
+    "master",
+    "elder",
+    "lord",
+    "lady",
+    "king",
+    "queen",
+    "prince",
+    "princess",
+    "general",
+    "ancestor",
+    "dean",
+    "patriarch",
+    "preceptor",
+    "sect",
+    "hall",
+    "of",
+    "disciple",
+];
+
+const VI_SUFFIX_ROLE_PHRASES: &[&str] = &[
+    "trưởng lão",
+    "tướng quân",
+    "tiên vương",
+    "giao vương",
+    "huyền nữ",
+    "bà bà",
+    "xạ thủ",
+    "đại sư",
+    "đạo trưởng",
+    "tông chủ",
+    "chưởng môn",
+    "viện trưởng",
+    "đảo chủ",
+    "gia chủ",
+    "lão tổ",
+    "tiền bối",
+    "lão đại",
+    "lão nhị",
+    "lão tam",
+    "lão tứ",
+    "lão ngũ",
+    "lão lục",
+    "lão thất",
+    "lão bát",
+];
+
+const EN_DISQUALIFYING_PREFIX_WORDS: &[&str] = &[
+    "fake",
+    "false",
+    "impostor",
+    "imposter",
+    "phony",
+    "pseudo",
+    "clone",
+    "copy",
+    "shadow",
+    "puppet",
+    "reincarnation",
+    "vessel",
+    "descendant",
+    "new",
+    "former",
+    "previous",
+    "late",
+    "of",
+    "son",
+    "daughter",
+    "father",
+    "mother",
+    "brother",
+    "sister",
+    "cousin",
+    "wife",
+    "husband",
+    "grandson",
+    "granddaughter",
+    "grandfather",
+    "grandmother",
+    "uncle",
+    "aunt",
+    "nephew",
+    "niece",
+    "disciple",
+    "student",
+    "apprentice",
+    "teacher",
+    "friend",
+    "servant",
+    "maid",
+    "subordinate",
+    "enemy",
+    "killer",
+    "slayer",
+];
+
+const VI_DISQUALIFYING_PREFIX_WORDS: &[&str] = &[
+    "giả", "mạo", "ngụy", "tân", "cựu", "tiền", "của", "con", "cha", "mẹ", "anh", "chị", "em",
+    "cháu", "chồng", "vợ", "bạn", "mặc",
+];
+
+const VI_DISQUALIFYING_PREFIX_PHRASES: &[&str] = &[
+    " giả mạo ",
+    " phân thân ",
+    " khôi lỗi ",
+    " tàn hồn ",
+    " chuyển thế ",
+    " hậu duệ ",
+    " thiên kim ",
+    " phụ thân ",
+    " mẫu thân ",
+    " bào đệ ",
+    " bào huynh ",
+    " đường đệ ",
+    " đường huynh ",
+    " biểu đệ ",
+    " biểu huynh ",
+    " phu nhân ",
+    " thê tử ",
+    " sư phụ ",
+    " sư tôn ",
+    " sư huynh ",
+    " sư tỷ ",
+    " sư đệ ",
+    " sư muội ",
+    " sư thúc ",
+    " sư bá ",
+    " sư tổ ",
+    " đệ tử ",
+    " đồ đệ ",
+    " môn sinh ",
+    " học trò ",
+    " thuộc hạ ",
+    " tỳ nữ ",
+    " nô bộc ",
+    " kẻ thù ",
+];
+
+const EN_TITLE_PREFIX_ENDINGS: &[&str] = &[
+    "elder",
+    "dean",
+    "master",
+    "patriarch",
+    "ancestor",
+    "emperor",
+    "empress",
+    "king",
+    "queen",
+    "prince",
+    "princess",
+    "duke",
+    "marquis",
+    "lord",
+    "lady",
+    "general",
+    "commander",
+    "captain",
+    "marshal",
+    "protector",
+    "guardian",
+    "envoy",
+    "steward",
+    "chancellor",
+    "minister",
+    "preceptor",
+    "abbess",
+    "abbot",
+    "daoist",
+    "monk",
+    "scholar",
+    "chief",
+    "leader",
+    "head",
+    "president",
+];
+
+const VI_TITLE_PREFIX_ENDINGS: &[&str] = &[
+    "trưởng lão",
+    "viện trưởng",
+    "đảo chủ",
+    "tông chủ",
+    "chưởng môn",
+    "môn chủ",
+    "các chủ",
+    "cung chủ",
+    "điện chủ",
+    "đường chủ",
+    "lâu chủ",
+    "bang chủ",
+    "gia chủ",
+    "thành chủ",
+    "trang chủ",
+    "giáo chủ",
+    "minh chủ",
+    "thánh chủ",
+    "chưởng giáo",
+    "lão tổ",
+    "tổ sư",
+    "tiền bối",
+    "đạo trưởng",
+    "đạo nhân",
+    "đại sư",
+    "thiền sư",
+    "quốc sư",
+    "thừa tướng",
+    "tể tướng",
+    "thống lĩnh",
+    "tướng quân",
+    "hộ pháp",
+    "cung phụng",
+    "sứ giả",
+    "quản gia",
+    "tổng quản",
+    "hoàng đế",
+    "thái thượng hoàng",
+    "hoàng hậu",
+    "thái hậu",
+    "quý phi",
+    "vương gia",
+    "thái tử",
+    "hoàng tử",
+    "công chúa",
+    "quận chúa",
+    "thánh nữ",
+    "thánh tử",
+    "thần nữ",
+    "tiên tử",
+    "công tử",
+    "thiếu gia",
+    "tiểu thư",
+    "lão gia",
+    "đại nhân",
+    "tiên sinh",
+    "cô nương",
+];
+
+fn has_disqualifying_prefix(prefix_words: &[&str]) -> bool {
+    if prefix_words.iter().any(|w| {
+        EN_DISQUALIFYING_PREFIX_WORDS.contains(w)
+            || VI_DISQUALIFYING_PREFIX_WORDS.contains(w)
+            || w.ends_with("'s")
+            || w.ends_with("’s")
+    }) {
+        return true;
+    }
+    let padded = format!(" {} ", prefix_words.join(" "));
+    VI_DISQUALIFYING_PREFIX_PHRASES
+        .iter()
+        .any(|phrase| padded.contains(phrase))
+}
+
+pub fn is_impostor_or_relational_alias(alias: &str) -> bool {
+    let norm = normalize_name(alias);
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if words.len() < 2 {
+        return false;
+    }
+    has_disqualifying_prefix(&words)
+}
+
+fn ends_with_institutional_title(prefix_words: &[&str]) -> bool {
+    let Some(&last) = prefix_words.last() else {
+        return false;
+    };
+    if EN_TITLE_PREFIX_ENDINGS.contains(&last) {
+        return true;
+    }
+    let prefix_str = prefix_words.join(" ");
+    let prefix_folded = strip_vietnamese_diacritics(&prefix_str);
+    VI_TITLE_PREFIX_ENDINGS.iter().any(|title| {
+        let title_folded = strip_vietnamese_diacritics(title);
+        prefix_str == *title
+            || prefix_str.ends_with(&format!(" {title}"))
+            || prefix_folded == title_folded
+            || prefix_folded.ends_with(&format!(" {title_folded}"))
+    })
+}
+
+/// Returns true only when `full_name` is `<institutional honorific/rank title> <short_name>`,
+/// blocking impostors ("Fake Ji Tiandao"), relational labels ("Daughter of Qin Jun",
+/// "Đại đệ tử Hàn Tuyệt"), shared role titles ("Eldest Young Master Xie"), and surnames ("Cố Lâm Thiên").
+pub fn is_valid_honorific_prefixed_alias(full_name: &str, short_name: &str) -> bool {
+    let full_norm = normalize_name(full_name);
+    let short_norm = normalize_name(short_name);
+    if full_norm.is_empty()
+        || short_norm.chars().count() < 5
+        || is_generic_appearance_name(&short_norm)
+        || is_generic_appearance_name(&full_norm)
+    {
+        return false;
+    }
+    let full_words: Vec<&str> = full_norm.split_whitespace().collect();
+    let short_words: Vec<&str> = short_norm.split_whitespace().collect();
+    if short_words.len() < 2 || full_words.len() < 3 || full_words.len() <= short_words.len() {
+        return false;
+    }
+    if short_words
+        .iter()
+        .any(|w| EN_SUFFIX_ROLE_WORDS.contains(w))
+    {
+        return false;
+    }
+    if short_norm.contains(" của ")
+        || VI_SUFFIX_ROLE_PHRASES
+            .iter()
+            .any(|role| short_norm == *role || short_norm.ends_with(&format!(" {role}")))
+    {
+        return false;
+    }
+    let split_idx = full_words.len() - short_words.len();
+    let tail_norm = full_words[split_idx..].join(" ");
+    let tail_matches = tail_norm == short_norm
+        || strip_vietnamese_diacritics(&tail_norm) == strip_vietnamese_diacritics(&short_norm);
+    if !tail_matches {
+        return false;
+    }
+    let prefix_words = &full_words[..split_idx];
+    if has_disqualifying_prefix(prefix_words) {
+        return false;
+    }
+    ends_with_institutional_title(prefix_words)
+}
+
 fn two_word_suffix(name: &str) -> Option<String> {
     let norm = normalize_name(name);
     if is_generic_appearance_name(&norm) {
@@ -409,7 +734,10 @@ fn two_word_suffix(name: &str) -> Option<String> {
     if words.len() >= 3 {
         let tail = &words[words.len() - 2..];
         let suffix = tail.join(" ");
-        if suffix.chars().count() >= 5 && !tail.iter().any(|w| SHORT_NAME_DESCRIPTORS.contains(w)) {
+        if suffix.chars().count() >= 5
+            && !tail.iter().any(|w| SHORT_NAME_DESCRIPTORS.contains(w))
+            && is_valid_honorific_prefixed_alias(&norm, &suffix)
+        {
             return Some(suffix);
         }
     }
@@ -574,6 +902,10 @@ impl CharacterBible {
                 let existing = &mut bible.characters[idx];
                 if existing.id.is_none() {
                     existing.id = entry.id.clone();
+                } else if let (Some(keep_id), Some(merged_id)) = (&existing.id, &entry.id)
+                    && keep_id != merged_id
+                {
+                    bible.redirects.insert(merged_id.clone(), keep_id.clone());
                 }
                 existing.push_alias(&entry.canonical_name);
                 for a in &entry.aliases {
@@ -654,9 +986,35 @@ impl CharacterBible {
     }
 
     fn find_index_for_db_merge(&self, candidate: &BibleCharacter) -> Option<usize> {
-        for name in candidate.all_names() {
-            if let Some(idx) = self.resolve_index(name) {
-                return Some(idx);
+        let cand_norm = normalize_name(&candidate.canonical_name);
+        if cand_norm.is_empty() {
+            return None;
+        }
+        // Only merge two DB rows when they share the exact same primary canonical name
+        // (e.g. manual profile + ai-* duplicate), never via secondary aliases or suffix matching.
+        let exact: Vec<usize> = self
+            .characters
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.is_generic && normalize_name(&c.canonical_name) == cand_norm)
+            .map(|(i, _)| i)
+            .collect();
+        if exact.len() == 1 {
+            return Some(exact[0]);
+        }
+        let cand_folded = strip_vietnamese_diacritics(&cand_norm);
+        if cand_folded.chars().count() >= 4 {
+            let folded: Vec<usize> = self
+                .characters
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    !c.is_generic && strip_vietnamese_diacritics(&c.canonical_name) == cand_folded
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if folded.len() == 1 {
+                return Some(folded[0]);
             }
         }
         None
@@ -671,9 +1029,15 @@ impl CharacterBible {
         let mut matched_idx = self.resolve_index(name_trimmed);
         if matched_idx.is_none() {
             for alias in &mc.aliases {
-                if let Some(idx) = self.resolve_index(alias) {
-                    matched_idx = Some(idx);
-                    break;
+                if is_impostor_or_relational_alias(alias) {
+                    continue;
+                }
+                if let Some(idx) = self.resolve_index_without_suffix(alias) {
+                    let target = &self.characters[idx];
+                    if target.is_generic || target.id.is_none() {
+                        matched_idx = Some(idx);
+                        break;
+                    }
                 }
             }
         }
@@ -743,7 +1107,7 @@ impl CharacterBible {
         }
     }
 
-    pub fn resolve_index(&self, raw: &str) -> Option<usize> {
+    fn resolve_index_without_suffix(&self, raw: &str) -> Option<usize> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return None;
@@ -805,27 +1169,31 @@ impl CharacterBible {
             }
         }
 
-        // 5. Unambiguous 2-word suffix match (skipping generic appearance labels)
+        None
+    }
+
+    pub fn resolve_index(&self, raw: &str) -> Option<usize> {
+        if let Some(idx) = self.resolve_index_without_suffix(raw) {
+            return Some(idx);
+        }
+
+        let trimmed = raw.trim();
+        let redirected = self.redirects.get(trimmed).map(String::as_str).unwrap_or(trimmed);
+        let norm = normalize_name(redirected);
+
+        // 5. Unambiguous institutional honorific-prefixed 2-word suffix match
         if !is_generic_appearance_name(&norm)
             && norm.split_whitespace().count() >= 2
             && norm.chars().count() >= 5
         {
-            let suffix = format!(" {norm}");
-            let folded_suffix = format!(" {folded}");
             let suffix_matches: Vec<usize> = self
                 .characters
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| {
                     !c.is_generic
-                        && c.all_names().any(|n| {
-                            let n_norm = normalize_name(n);
-                            if n_norm.split_whitespace().count() < 3 {
-                                return false;
-                            }
-                            n_norm.ends_with(&suffix)
-                                || strip_vietnamese_diacritics(&n_norm).ends_with(&folded_suffix)
-                        })
+                        && c.all_names()
+                            .any(|n| is_valid_honorific_prefixed_alias(n, &norm))
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -1429,4 +1797,121 @@ pub fn validate_memory_document_characters(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_char(id: &str, name: &str, aliases: &[&str]) -> BibleCharacter {
+        BibleCharacter {
+            id: Some(id.to_string()),
+            canonical_name: name.to_string(),
+            aliases: aliases.iter().map(|s| s.to_string()).collect(),
+            appeared_before: true,
+            manual_authored: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn honorific_prefixed_alias_blocks_impostors_relations_and_surnames() {
+        for (full, short) in [
+            ("Fake Ji Tiandao", "Ji Tiandao"),
+            ("Impostor Ci Yuan'er", "Ci Yuan'er"),
+            ("Fake Wei Zhuoyan", "Wei Zhuoyan"),
+            ("Daughter of Prince Qi Qin Jun", "Qin Jun"),
+            ("Eldest Disciple of Yong Tianyun", "Yong Tianyun"),
+            ("Disciple of Daoist Jueyan", "Daoist Jueyan"),
+            ("Reincarnation of Human Ancestor", "Human Ancestor"),
+            ("New Tianlu Xuannu", "Tianlu Xuannu"),
+            ("Eldest Young Master Xie", "Young Master Xie"),
+            ("Third Hall Master of Hell", "Hall Master of Hell"),
+            ("Giả Cơ Thiên Đạo", "Cơ Thiên Đạo"),
+            ("Giả Ngụy Trác Ngôn", "Ngụy Trác Ngôn"),
+            ("Nữ tu giả mạo Từ Diên Nhi", "Từ Diên Nhi"),
+            ("Đại đệ tử Hàn Tuyệt", "Hàn Tuyệt"),
+            ("Sư phụ Vương Thần", "Vương Thần"),
+            ("Sư phụ của Tần Nguyệt", "Tần Nguyệt"),
+            ("Cháu nội Phan Ly Thiên", "Phan Ly Thiên"),
+            ("Cha Tiểu Diên Nhi", "Tiểu Diên Nhi"),
+            ("Thiên kim Kỳ Vương Tần Quân", "Tần Quân"),
+            ("Cố Lâm Thiên", "Lâm Thiên"),
+            ("Thượng Quan Trưởng Lão", "Quan Trưởng Lão"),
+            ("Thanh Minh Tiên Vương", "Minh Tiên Vương"),
+            ("Hắc Kỵ Lão Tam", "Lão Tam"),
+        ] {
+            assert!(
+                !is_valid_honorific_prefixed_alias(full, short),
+                "expected `{full}` NOT to suffix-match `{short}`"
+            );
+        }
+
+        for (full, short) in [
+            ("Second Elder Zhou Wenliang", "Zhou Wenliang"),
+            ("Beidou Academy Dean Zhou Youcai", "Zhou Youcai"),
+            ("Six Crowns King Jun Yao", "Jun Yao"),
+            ("Third Prince Liu Chen", "Liu Chen"),
+            ("Viện trưởng Chu Hữu Tài", "Chu Hữu Tài"),
+            ("Nhị trưởng lão Chu Ôn Lương", "Chu Ôn Lương"),
+            ("Đảo chủ Hoàng Thời Tiết", "Hoàng Thời Tiết"),
+            ("Tông chủ Phong Nhất Chỉ", "Phong Nhất Chỉ"),
+        ] {
+            assert!(
+                is_valid_honorific_prefixed_alias(full, short),
+                "expected `{full}` to validly honorific-match `{short}`"
+            );
+        }
+    }
+
+    #[test]
+    fn ding_fanqiu_and_lu_zhou_never_merge_and_memory_validates() {
+        let mut bible = CharacterBible::default();
+        let ding = make_char(
+            "ai-ding",
+            "Đinh Phồn Thu",
+            &["Lục trưởng lão Vân Tông", "Đinh trưởng lão", "Giả Cơ Thiên Đạo"],
+        );
+        let lu = make_char(
+            "ai-lu",
+            "Lục Châu",
+            &["Cơ Thiên Đạo", "Tổ sư gia", "Cơ lão ma"],
+        );
+        bible.characters.push(ding);
+        assert!(bible.find_index_for_db_merge(&lu).is_none());
+        bible.characters.push(lu);
+
+        assert_eq!(
+            bible.resolve_name("Lục Châu").map(|c| c.canonical_name.as_str()),
+            Some("Lục Châu")
+        );
+        assert_eq!(
+            bible.resolve_name("ai-lu").map(|c| c.canonical_name.as_str()),
+            Some("Lục Châu")
+        );
+        assert_eq!(
+            bible.resolve_name("Cơ Thiên Đạo").map(|c| c.canonical_name.as_str()),
+            Some("Lục Châu")
+        );
+        assert_eq!(
+            bible.resolve_name("Giả Cơ Thiên Đạo").map(|c| c.canonical_name.as_str()),
+            Some("Đinh Phồn Thu")
+        );
+
+        let doc = MemoryDocument {
+            summary: "Lục Châu đứng trên đỉnh Song Thạch.".into(),
+            rolling_summary: "Lục Châu trở về Kim Đình Sơn.".into(),
+            characters: vec![MemoryCharacter {
+                name: "Lục Châu".into(),
+                aliases: vec!["Cơ Thiên Đạo".into()],
+                faction: "Ma Thiên Các".into(),
+                status: "Còn sống".into(),
+                personality: "Bình tĩnh".into(),
+                speech_style: "Uy nghiêm".into(),
+                appearance: "Râu trắng".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(validate_memory_document_characters(&bible, &doc, &HashMap::new()).is_ok());
+    }
 }
