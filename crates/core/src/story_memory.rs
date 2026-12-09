@@ -218,6 +218,9 @@ async fn invalidate_later(
     series_id: &str,
     number: &str,
 ) -> Result<()> {
+    if crate::ai::handoff::is_active() {
+        return Ok(());
+    }
     let chapters: Vec<(String, String)> =
         sqlx::query_as("SELECT id, number FROM chapters WHERE series_id = ?")
             .bind(series_id)
@@ -258,7 +261,7 @@ async fn persist_memory(
     let chapter = db::get_chapter_by_id(pool, chapter_id)
         .await?
         .context("Không tìm thấy chương.")?;
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     // Acquire the writer lock before checking the revision (also protects concurrent AI runs).
     sqlx::query("UPDATE series SET story_memory_revision = story_memory_revision WHERE id = ?")
         .bind(&chapter.series_id)
@@ -327,7 +330,7 @@ pub async fn delete_memory(
     let chapter = db::get_chapter_by_id(pool, chapter_id)
         .await?
         .context("Không tìm thấy chương.")?;
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let changed = sqlx::query("UPDATE series SET story_memory_revision = story_memory_revision + 1 WHERE id = ? AND story_memory_revision = ?")
         .bind(&chapter.series_id).bind(expected_revision).execute(&mut *tx).await?;
     ensure!(
@@ -378,7 +381,7 @@ pub async fn merge_characters(
     expected_revision: i64,
 ) -> Result<CharacterRecord> {
     ensure!(source_id != target_id, "Chọn hai nhân vật khác nhau.");
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let changed = sqlx::query("UPDATE series SET story_memory_revision = story_memory_revision + 1 WHERE id = ? AND story_memory_revision = ?")
         .bind(series_id).bind(expected_revision).execute(&mut *tx).await?;
     ensure!(
@@ -839,6 +842,7 @@ fn name_match_terms(name: &str) -> Vec<String> {
                 && !words[words.len() - 2..]
                     .iter()
                     .any(|w| descriptors.contains(w))
+                && crate::ai::character_guard::is_valid_honorific_prefixed_alias(&norm, &suffix)
             {
                 let suffix_folded = crate::ai::character_guard::strip_vietnamese_diacritics(&suffix);
                 terms.push(suffix);
@@ -913,13 +917,12 @@ fn find_folded_char_index(list: &[FoldedMemoryChar], name: &str, aliases: &[Stri
             return Some(matches[0]);
         }
     }
-    // 3. Unambiguous 2-word suffix match for non-generic names
+    // 3. Unambiguous institutional honorific-prefixed 2-word suffix match for non-generic names
     let norm = crate::ai::character_guard::normalize_name(name);
     if !is_generic_appearance_name(&norm)
         && norm.split_whitespace().count() >= 2
         && norm.chars().count() >= 5
     {
-        let suffix = format!(" {norm}");
         let matches: Vec<usize> = list
             .iter()
             .enumerate()
@@ -928,8 +931,7 @@ fn find_folded_char_index(list: &[FoldedMemoryChar], name: &str, aliases: &[Stri
                     && std::iter::once(existing.mem.name.as_str())
                         .chain(existing.mem.aliases.iter().map(String::as_str))
                         .any(|en| {
-                            let en_norm = crate::ai::character_guard::normalize_name(en);
-                            en_norm.split_whitespace().count() >= 3 && en_norm.ends_with(&suffix)
+                            crate::ai::character_guard::is_valid_honorific_prefixed_alias(en, &norm)
                         })
             })
             .map(|(i, _)| i)
@@ -1058,7 +1060,9 @@ pub async fn retrieve_context(
         .into_iter()
         .filter(|m| chapter_number(&m.chapter_number).is_some_and(|n| n < number))
         .collect::<Vec<_>>();
-    let usable = previous.iter().filter(|m| !m.stale).collect::<Vec<_>>();
+    // Keep stale prior memories usable as context so parallel multi-tab runs never lose
+    // established character names or recent plot continuity from earlier chapters.
+    let usable = previous.iter().collect::<Vec<_>>();
     let (folded_chars, relationships) = fold_prior_memories(&usable);
     let mut terms = BTreeMap::new();
     for m in &usable {
@@ -1299,7 +1303,7 @@ pub async fn prompt_context(
     let usable_memories: Vec<_> = match current_num {
         Some(num) => all_memories
             .iter()
-            .filter(|m| !m.stale && chapter_number(&m.chapter_number).is_some_and(|n| n < num))
+            .filter(|m| chapter_number(&m.chapter_number).is_some_and(|n| n < num))
             .collect(),
         None => Vec::new(),
     };
@@ -1767,7 +1771,18 @@ pub async fn generate_memory(
         "Chương quá dài cho một lượt bộ nhớ; hãy chia chương trước khi tạo."
     );
     let prompt = load_prompt("story_memory");
-    let input_hash = sha256_hex(format!("{}|{}", prompt.text, source).as_bytes());
+    let input_hash = if crate::ai::handoff::is_active() {
+        let local_source = json!({
+            "series": series.name,
+            "chapter": chapter.number,
+            "translated_dialogues": lines,
+            "scenes": resolved_scenes,
+        })
+        .to_string();
+        sha256_hex(format!("{}|{}", prompt.text, local_source).as_bytes())
+    } else {
+        sha256_hex(format!("{}|{}", prompt.text, source).as_bytes())
+    };
     if !force
         && let Some(memory) = existing
         && !memory.stale
@@ -1838,8 +1853,13 @@ pub async fn generate_memory(
                 let doc = extract_memory_checked(&recorder, request.clone(), &bible, &speaker_counts)
                     .await
                     .map_err(crate::ai::pipeline::classify_llm_error)?;
+                let expected_rev = if crate::ai::handoff::is_active() {
+                    None
+                } else {
+                    Some(expected)
+                };
                 let saved =
-                    persist_memory(pool, chapter_id, &doc, &input_hash, false, Some(expected))
+                    persist_memory(pool, chapter_id, &doc, &input_hash, false, expected_rev)
                         .await
                         .map_err(|e| JobError::Permanent(e.to_string()))?;
                 serde_json::to_string(&saved).map_err(|e| JobError::Permanent(e.to_string()))
@@ -1855,7 +1875,7 @@ pub async fn approve_stale_memories(
     series_id: &str,
     expected_revision: i64,
 ) -> Result<u64> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let changed = sqlx::query(
         "UPDATE series SET story_memory_revision = story_memory_revision + 1 WHERE id = ? AND story_memory_revision = ?",
     )

@@ -66,12 +66,16 @@ impl From<CliProvider> for ProviderId {
 enum CliAiStep {
     Vision,
     Translate,
+    Memory,
     Script,
     All,
 }
 
 impl CliAiStep {
     fn includes(self, step: CliAiStep) -> bool {
+        if step == CliAiStep::Memory {
+            return self == CliAiStep::Memory;
+        }
         self == CliAiStep::All || self == step
     }
 }
@@ -491,6 +495,21 @@ async fn main() -> Result<()> {
                     let regions =
                         run_translate_chapter(&pool, &ws, &engine, &chapter_id, mode).await?;
                     println!("Step 6 translate: {} text regions total.", regions.len());
+                }
+                if step.includes(CliAiStep::Memory) {
+                    let mem = pipeline_core::story_memory::generate_memory(
+                        &pool,
+                        &ws,
+                        &engine,
+                        &chapter_id,
+                        false,
+                    )
+                    .await?;
+                    println!(
+                        "Step 6b story_memory: saved chapter {} ({} characters).",
+                        mem.chapter_number,
+                        mem.document.characters.len()
+                    );
                 }
                 if step.includes(CliAiStep::Script) {
                     let segments = run_generate_script_chapter(

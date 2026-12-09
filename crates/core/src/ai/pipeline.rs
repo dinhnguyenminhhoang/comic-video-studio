@@ -1593,9 +1593,17 @@ async fn translate_chapter(
             .map(|s| lean_scene(s, &speaker_names))
             .collect();
         if for_cache {
+            let cache_continuity = if crate::ai::handoff::is_active() {
+                json!({
+                    "project": crate::project::ai_context(&series),
+                    "glossary": &series.glossary_json,
+                })
+            } else {
+                cache_context.clone()
+            };
             return json!({
                 "project": crate::project::ai_context(&series),
-                "continuity": &cache_context,
+                "continuity": cache_continuity,
                 "scenes": batch_scenes,
                 "nearby_dialogues": nearby,
                 "items": lines
@@ -2243,6 +2251,7 @@ pub(crate) async fn run_generate_script_configured(
         .max(1)
     };
 
+    let handoff_active = crate::ai::handoff::is_active();
     let hash = |u: &PageUnit<String>| {
         let (unit_scenes, lines) = material(u.page_no, u.end_page_no, u.part, &u.items);
         let identity = json!({
@@ -2254,8 +2263,8 @@ pub(crate) async fn run_generate_script_configured(
                 "temperature": profile.temperature,
                 "style": series.style_prompt,
                 "glossary": continuity["glossary"],
-                "characters": characters_json,
-                "previous": prev_text,
+                "characters": if handoff_active { serde_json::Value::Null } else { json!(characters_json) },
+                "previous": if handoff_active { "" } else { prev_text.as_str() },
                 // Preserve old per-page cache identities when resuming pre-batching work.
                 "words": if u.end_page_no == u.page_no {
                     ((target_minutes * 155.0).round().max(1.0) as usize * u.items.len() / chapter_panel_ids.len()).max(30)
@@ -2341,11 +2350,10 @@ pub(crate) async fn run_generate_script_configured(
                     .any(|id| chapter_panel_ids[..first_position].contains(id))
             })
             .collect();
-        let tail = before[before.len().saturating_sub(2)..]
+        let tail_lines: Vec<String> = before[before.len().saturating_sub(5)..]
             .iter()
-            .map(|s| s.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+            .map(|s| s.text.clone())
+            .collect();
 
         let raw_chunk_material = |page_no: usize,
                                   end_page_no: usize,
@@ -2398,7 +2406,8 @@ pub(crate) async fn run_generate_script_configured(
             let (provider, prompt, profile, series) = (&provider, &prompt, &profile, &series);
             let (schema, chapter, pages, chapter_panel_ids) =
                 (&schema, &chapter, &pages, &chapter_panel_ids);
-            let (characters_json, tail, chapter_arc) = (&characters_json, &tail, &chapter_arc);
+            let (characters_json, tail_lines, chapter_arc) =
+                (&characters_json, &tail_lines, &chapter_arc);
             let (material, raw_chunk_material, words_for) =
                 (&material, &raw_chunk_material, &words_for);
             let (bible, chapter_confirmed_cast, chapter_confirmed_refs, speaker_names) = (
@@ -2422,11 +2431,16 @@ pub(crate) async fn run_generate_script_configured(
                     |chunk, previous_parts| {
                         let (chunk_scenes, chunk_lines) = material(unit.page_no, unit.end_page_no, unit.part, chunk);
                         let (raw_scenes, raw_regions) = raw_chunk_material(unit.page_no, unit.end_page_no, unit.part, chunk);
-                        let narrated = previous_parts
-                            .iter()
-                            .flat_map(|o| o.segments.iter().map(|s| s.text.as_str()))
-                            .last()
-                            .unwrap_or(tail.as_str());
+                        let mut recent_narrated: Vec<&str> =
+                            tail_lines.iter().map(String::as_str).collect();
+                        recent_narrated.extend(
+                            previous_parts
+                                .iter()
+                                .flat_map(|o| o.segments.iter().map(|s| s.text.as_str())),
+                        );
+                        let narrated = recent_narrated
+                            [recent_narrated.len().saturating_sub(5)..]
+                            .join("\n");
                         let mut chunk_hints = Vec::new();
                         if !narrated.trim().is_empty() {
                             chunk_hints.push(narrated.to_string());
@@ -2483,7 +2497,7 @@ pub(crate) async fn run_generate_script_configured(
                             .map(|s| lean_scene(s, speaker_names))
                             .collect();
                         let payload = format!(
-                            "Series: {} (Chapter {}). You are writing narration for pages {}–{} of {} total pages.\n{opening} {ending}\nStyle prompt: {}\nTarget length for this part: about {} English words. Stay close to this word count; combine consecutive panels into a single flowing segment rather than splitting into bloated paragraphs. Do not pad short beats.\nMANDATORY CINEMATIC NARRATION RULE: write immersive, vivid storytelling with compelling pacing; NEVER use mechanical panel-describing phrases such as 'in this panel', 'in the next panel', 'the panel shows', or 'the first two panels are blank'.\nMANDATORY PANEL COVERAGE RULE: assign EVERY panel_id listed below, each appearing once in exact reading order across `segments` (group adjacent panel_ids when needed).\n`chapter_summary` must summarize ONLY this part's events in 1–2 neutral English sentences.\nChapter arc overview (use ONLY to aim the opening hook at peak tension and keep pacing—narrate ONLY the panel_ids in this part): {}\nContext (JSON containing project, characters, glossary, prior chapter story_memory): {}\nMANDATORY active character dossiers for this part (active_cast_dossier — use exact canonical names and express 100% of each character's personality, speech style, and pronouns): {}\nChapter-confirmed character roster (chapter_confirmed_characters): {}\nNarration just before this part (continue seamlessly without repeating): {}\nScene right before this part (for smooth transition when writing in parallel, DO NOT re-narrate): {}\nScene right after this part (to close naturally toward the next beat, DO NOT narrate into it): {}\nPanel IDs for this part in reading order: {}\nVision scenes: {}\nTranslated dialogues: {}",
+                            "Series: {} (Chapter {}). You are writing narration for pages {}–{} of {} total pages.\n{opening} {ending}\nStyle prompt: {}\nTarget length for this part: about {} English words. Stay close to this word count; combine consecutive panels into a single flowing segment rather than splitting into bloated paragraphs. Do not pad short beats.\nMANDATORY CINEMATIC NARRATION RULE: write immersive, vivid storytelling with compelling pacing; NEVER use mechanical panel-describing phrases such as 'in this panel', 'in the next panel', 'the panel shows', or 'the first two panels are blank'.\nMANDATORY LITERARY VARIETY & ANTI-REPETITION RULE: write evocative, atmospheric storytelling with vivid imagery, varied sentence openings, and razor-sharp ironic wit; cross-check \"Narration just before this part\" so you NEVER repeat recent sentence structures, transitions, adjectives, or metaphors, and NEVER spam repetitive internet slang crutches.\nMANDATORY PANEL COVERAGE RULE: assign EVERY panel_id listed below, each appearing once in exact reading order across `segments` (group adjacent panel_ids when needed).\n`chapter_summary` must summarize ONLY this part's events in 1–2 neutral English sentences.\nChapter arc overview (use ONLY to aim the opening hook at peak tension and keep pacing—narrate ONLY the panel_ids in this part): {}\nContext (JSON containing project, characters, glossary, prior chapter story_memory): {}\nMANDATORY active character dossiers for this part (active_cast_dossier — use exact canonical names and express 100% of each character's personality, speech style, and pronouns): {}\nChapter-confirmed character roster (chapter_confirmed_characters): {}\nNarration just before this part (continue seamlessly without repeating): {}\nScene right before this part (for smooth transition when writing in parallel, DO NOT re-narrate): {}\nScene right after this part (to close naturally toward the next beat, DO NOT narrate into it): {}\nPanel IDs for this part in reading order: {}\nVision scenes: {}\nTranslated dialogues: {}",
                             series.name,
                             chapter.number,
                             unit.page_no,
@@ -2548,6 +2562,15 @@ pub(crate) async fn run_generate_script_configured(
                                     return Err(format!(
                                         "Narration contains mechanical panel-describing phrase `{banned}` — rewrite naturally following the story flow."
                                     ));
+                                }
+                            }
+                            if !series.project_settings.language.trend_slang {
+                                for cliche in ["deadass", "no cap", "lowkey", "bro really"] {
+                                    if lower.contains(cliche) {
+                                        return Err(format!(
+                                            "Narration contains repetitive filler slang `{cliche}` — rewrite with evocative literary phrasing and varied expression."
+                                        ));
+                                    }
                                 }
                             }
                         }

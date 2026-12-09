@@ -35,14 +35,17 @@ pub enum WritingTask {
     Narration,
 }
 
-pub fn is_active(style: &LanguageStyle) -> bool {
+fn has_tone_modifiers(style: &LanguageStyle) -> bool {
     style.region != Region::Standard
         || style.trend_slang
         || style.teencode
         || style.cheeky
         || style.profanity > 0
         || style.phrases.iter().any(|p| !p.phrase.trim().is_empty())
-        || !style.avoid.trim().is_empty()
+}
+
+pub fn is_active(style: &LanguageStyle) -> bool {
+    has_tone_modifiers(style) || !style.avoid.trim().is_empty()
 }
 
 pub fn validate(style: &LanguageStyle) -> Result<()> {
@@ -106,6 +109,12 @@ pub fn instructions(style: &LanguageStyle, task: WritingTask) -> Option<String> 
     if !is_active(style) {
         return None;
     }
+    if !has_tone_modifiers(style) {
+        return Some(format!(
+            "## Mandatory Banned Words & Phrases\n- STRICTLY avoid using these words or phrases in narration and dialogue: {}.\n- Write full, natural English words without internet shorthand, profanity, or repetitive filler slang.",
+            style.avoid.trim()
+        ));
+    }
     let mut rules = Vec::new();
     rules.push(match task {
         WritingTask::Translation => "Adjust ONLY the tone and phrasing of dialogue: preserve exact meaning without adding plot events or commentary. Match informality to the speaker's age, rank, and personality—dignified elders and children speak cleanly. Each character's `personality`, `speech_style`, and directed `pronouns` ALWAYS override slang, sarcasm, or profanity. Never apply to SFX.",
@@ -115,10 +124,10 @@ pub fn instructions(style: &LanguageStyle, task: WritingTask) -> Option<String> 
         rules.push(rule.to_string());
     }
     if style.cheeky {
-        rules.push("Cheeky, sarcastic recap voice: roast bad decisions, point out irony, and deliver witty commentary like telling a wild story to a friend.".into());
+        rules.push("Witty, incisive recap voice: roast bad decisions, highlight irony, and deliver fresh, sharp commentary without recycling the same jokes.".into());
     }
     if style.trend_slang {
-        rules.push("Use modern US recap/internet slang naturally where it fits the moment (e.g., deadass, no cap, built different, cooked, lowkey, aura, folded, wild). At most one slang phrase per 1–2 sentences, and never misuse it out of context.".into());
+        rules.push("Use modern colloquial/slang touches very sparingly as an occasional punchline (at most 1–2 times across an entire script part, only when genuinely earned); NEVER repeat any slang word already used in preceding narration, and avoid overused filler crutches.".into());
     }
     rules.push(profanity_rule(style.profanity).to_string());
     rules.push(if style.teencode {
@@ -192,7 +201,7 @@ pub fn spoken_rules(
     characters: &[CharacterRecord],
 ) -> Vec<Pronunciation> {
     let mut rules = user_rules.to_vec();
-    if !is_active(style) {
+    if !(style.teencode || style.trend_slang) {
         return rules;
     }
     // Matching is case-sensitive, so only the exact spelling the user declared is reserved.
@@ -225,4 +234,41 @@ pub fn spoken_rules(
         );
     }
     rules
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_style_adds_no_instructions_or_spoken_abbreviations() {
+        let style = LanguageStyle::default();
+        assert!(!is_active(&style));
+        assert!(instructions(&style, WritingTask::Narration).is_none());
+        assert!(spoken_rules(&style, &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn avoid_only_emits_banned_words_without_override_or_abbreviations() {
+        let style = LanguageStyle {
+            avoid: "deadass, no cap, cooked".into(),
+            ..LanguageStyle::default()
+        };
+        assert!(is_active(&style));
+        let text = instructions(&style, WritingTask::Narration).expect("avoid instructions");
+        assert!(text.contains("## Mandatory Banned Words & Phrases"));
+        assert!(text.contains("deadass, no cap, cooked"));
+        assert!(!text.contains("take priority over general style presets"));
+        assert!(spoken_rules(&style, &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn teencode_enables_spoken_abbreviations() {
+        let style = LanguageStyle {
+            teencode: true,
+            ..LanguageStyle::default()
+        };
+        let rules = spoken_rules(&style, &[], &[]);
+        assert!(rules.iter().any(|r| r.written == "ngl" && r.spoken == "not gonna lie"));
+    }
 }
