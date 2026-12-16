@@ -141,9 +141,21 @@ fn is_neutral_role_label(name: &str) -> bool {
         "cận vệ",
         "gia nhân",
         "người hầu",
+        "phục vụ",
+        "nhân viên",
+        "bồi bàn",
+        "chủ quán",
+        "thương nhân",
+        "nông dân",
+        "công nhân",
+        "thợ",
+        "tù nhân",
+        "nô lệ",
         "tân nương",
         "cô dâu",
         "chú rể",
+        "khách",
+        "vị khách",
         "khách mời",
         "khách khứa",
         "đám đông",
@@ -151,6 +163,8 @@ fn is_neutral_role_label(name: &str) -> bool {
         "bách tính",
         "lão giả",
         "lão nhân",
+        "người đàn ông",
+        "người phụ nữ",
         "nam nhân",
         "nam tử",
         "nữ nhân",
@@ -162,12 +176,36 @@ fn is_neutral_role_label(name: &str) -> bool {
         "đứa trẻ",
         "thanh niên",
         "bóng người",
+        "hình bóng",
+        "bóng dáng",
         "người qua đường",
         "người lạ",
+        "kỵ sĩ",
+        "võ sĩ",
+        "đối thủ",
+        "kẻ địch",
+        "quái vật",
+        "sinh vật",
+        "yêu thú",
+        "nhân vật",
     ];
-    NEUTRAL_ROLE_NOUNS
+    if NEUTRAL_ROLE_NOUNS
         .iter()
         .any(|noun| stripped == *noun || stripped.starts_with(&format!("{noun} ")))
+    {
+        return true;
+    }
+    const DESCRIPTIVE_CUES: &[&str] = &[
+        "(ẩn dụ)",
+        "(hồi tưởng)",
+        "bị xích",
+        "bị trói",
+        "bị thương",
+        "vô danh",
+        "chưa xác định",
+        "không rõ",
+    ];
+    DESCRIPTIVE_CUES.iter().any(|cue| norm.contains(cue))
 }
 
 pub(crate) fn validate_narration(
@@ -367,20 +405,23 @@ pub(crate) fn apply(
                     .dialogues
                     .iter()
                     .any(|d| d.speaker.as_deref().is_some_and(same_person)),
-                "Khung {} vẫn gán lời nói cho {} đang bất tỉnh/đã chết. Sửa speaker hoặc làm rõ hồi tưởng.",
+                "Khung {} vẫn gán lời nói cho {} đang bất tỉnh/đã chết. Sửa speaker hoặc làm rõ hồi tưởng, hoặc thu hẹp/bỏ inactive_intervals nếu tại khung này {} vẫn còn tỉnh táo/chưa chết.",
                 scene.panel_id,
+                state.character,
                 state.character
             );
             ensure!(
                 !active_statement(&state.character, &summary),
-                "Khung {} vẫn mô tả {} hành động khi không thể hành động. Bổ sung correction cho khung này.",
+                "Khung {} vẫn mô tả {} hành động khi không thể hành động. Bổ sung correction cho khung này, hoặc thu hẹp/bỏ inactive_intervals nếu tại khung này {} vẫn còn hành động được.",
                 scene.panel_id,
+                state.character,
                 state.character
             );
             ensure!(
                 !missing_state_qualification(&state.character, &summary),
-                "Khung {} nhắc {} nhưng bỏ mất trạng thái bất tỉnh/đã chết. Kiểm tra ai đang được cứu và ai thực hiện, rồi sửa mô tả cho rõ.",
+                "Khung {} nhắc {} nhưng bỏ mất trạng thái bất tỉnh/đã chết. Kiểm tra ai đang được cứu và ai thực hiện để sửa mô tả cho rõ, hoặc thu hẹp/bỏ inactive_intervals nếu tại khung này {} chưa bất tỉnh/chưa chết.",
                 scene.panel_id,
+                state.character,
                 state.character
             );
         }
@@ -535,6 +576,8 @@ mod tests {
             "Các học viên".into(),
             "Hai binh sĩ".into(),
             "Tân nương".into(),
+            "Người đàn ông bị xích (ẩn dụ)".into(),
+            "Khách tóc xanh".into(),
         ];
         assert!(apply(&bible, &original, &ok_review).is_ok());
 
