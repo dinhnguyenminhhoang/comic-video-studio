@@ -54,7 +54,7 @@ pub fn is_handoff_pending_error(err: Option<&str>) -> bool {
 /// Without overlap nothing may be running. With `overlap_chapters` (project automation
 /// settings), a running chapter that has finished its AI steps and has a current story memory
 /// does not block, and at most one chapter is in that later phase, so two run at most.
-fn series_free(series_id: &str) -> String {
+fn series_free(series_id: &str, candidate_number: &str) -> String {
     let overlap = format!(
         "COALESCE((SELECT json_extract(project_settings_json, '$.automation.overlap_chapters') FROM series WHERE id = {series_id}), 0) = 1"
     );
@@ -64,7 +64,9 @@ fn series_free(series_id: &str) -> String {
            SELECT 1 FROM auto_runs busy JOIN chapters bc ON bc.id = busy.chapter_id
            WHERE {active_busy} AND bc.series_id = {series_id}
              AND NOT ({overlap} AND busy.status = 'running' AND busy.step IN ({AFTER_MEMORY_STEPS})
-                      AND EXISTS (SELECT 1 FROM story_memories m WHERE m.chapter_id = busy.chapter_id AND m.stale = 0))
+                      AND EXISTS (SELECT 1 FROM story_memories m WHERE m.chapter_id = busy.chapter_id AND m.stale = 0)
+                      AND bc.number GLOB '[0-9]*' AND {candidate_number} GLOB '[0-9]*'
+                      AND CAST(bc.number AS REAL) < CAST({candidate_number} AS REAL))
          )
          AND (SELECT COUNT(*) FROM auto_runs busy JOIN chapters bc ON bc.id = busy.chapter_id
               WHERE {active_busy} AND bc.series_id = {series_id}) < CASE WHEN {overlap} THEN 2 ELSE 1 END"
@@ -690,6 +692,13 @@ async fn produce_chapter(
     if !needs_reset && narration_is_complete(pool, ws, chapter_id).await? {
         progress.warn("Giữ kịch bản đã có.").await?;
     } else {
+        let allow_stale_ai_overwrite = if confirm_overwrite || needs_reset {
+            true
+        } else {
+            let existing_segs = db::list_script_segments(pool, chapter_id).await?;
+            let audio_mode = chapter.audio_mode.unwrap_or(series.audio_mode);
+            chapter.script_audio_mode == audio_mode && existing_segs.iter().all(|s| !s.edited)
+        };
         crate::flow::generate_script_with_speech(
             pool,
             ws,
@@ -699,7 +708,7 @@ async fn produce_chapter(
                 .target_minutes
                 .unwrap_or(project.automation.target_minutes),
             run_mode,
-            confirm_overwrite || needs_reset,
+            allow_stale_ai_overwrite,
             &project.tts,
         )
         .await?;
@@ -1508,7 +1517,7 @@ impl Automation {
                  WHERE earlier.status = 'queued' AND ec.series_id = c.series_id AND earlier.rowid < r.rowid
                )
              ORDER BY r.rowid",
-            series_free("c.series_id")
+            series_free("c.series_id", "c.number")
         ))
         .fetch_all(&self.pool)
         .await?;
@@ -1537,7 +1546,10 @@ impl Automation {
                 "UPDATE auto_runs SET status = 'running', step = 'preflight', started_at = datetime('now'), finished_at = NULL, error = NULL, warnings_json = '[]'
                  WHERE id = ? AND status = 'queued'
                    AND {}",
-                series_free("(SELECT series_id FROM chapters WHERE id = auto_runs.chapter_id)")
+                series_free(
+                    "(SELECT series_id FROM chapters WHERE id = auto_runs.chapter_id)",
+                    "(SELECT number FROM chapters WHERE id = auto_runs.chapter_id)"
+                )
             ))
             .bind(&run_id)
             .execute(&self.pool)
@@ -2029,6 +2041,15 @@ mod tests {
             // The first is in its AI steps now: nothing may overtake or join it.
             assert_eq!(f.claim().await, None, "{lang}");
         }
+    }
+
+    #[tokio::test]
+    async fn overlap_blocks_earlier_chapter_from_invalidating_running_later_chapter() {
+        let f = fixture("vi", true).await;
+        // Simulate running chapter 3 (script) while chapter 1 is queued after it.
+        f.set_run(2, "running", "script").await;
+        f.add_memory(2).await;
+        assert_eq!(f.claim().await, None, "earlier chapter must wait so it does not stale running later chapter");
     }
 
     #[tokio::test]

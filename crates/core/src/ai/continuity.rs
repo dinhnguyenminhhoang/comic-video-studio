@@ -379,11 +379,21 @@ pub(crate) fn apply(
                 "Sửa lặp người nói tại khung {}.",
                 correction.panel_id
             );
+            let dlg_count = result[i].dialogues.len();
+            if dlg_count == 0 {
+                anyhow::bail!(
+                    "Khung {} không có câu thoại nào (dialogues = 0), không thể sửa dialogue_index {}. Hãy để `speakers: []`.",
+                    correction.panel_id,
+                    speaker.dialogue_index
+                );
+            }
             ensure!(
-                speaker.dialogue_index < result[i].dialogues.len(),
-                "Không có câu thoại {} để sửa tại khung {}.",
+                speaker.dialogue_index < dlg_count,
+                "Không có câu thoại dialogue_index {} tại khung {}: khung này chỉ có {} câu thoại (chỉ số 0-based hợp lệ: 0..={}).",
                 speaker.dialogue_index,
-                correction.panel_id
+                correction.panel_id,
+                dlg_count,
+                dlg_count - 1
             );
             if let Some(sp) = speaker.speaker.as_deref() {
                 ensure!(
@@ -538,7 +548,8 @@ mod tests {
         assert!(apply(&bible, &original, &changed).is_err());
         changed = review();
         changed.corrections[0].speakers[0].dialogue_index = 9;
-        assert!(apply(&bible, &original, &changed).is_err());
+        let dlg_err = apply(&bible, &original, &changed).unwrap_err().to_string();
+        assert!(dlg_err.contains("0..=0"));
         changed = review();
         changed.corrections.push(changed.corrections[0].clone());
         assert!(apply(&bible, &original, &changed).is_err());
