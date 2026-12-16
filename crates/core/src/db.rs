@@ -1116,7 +1116,6 @@ pub async fn list_previous_chapter_summaries(
         SELECT number, summary
         FROM chapters
         WHERE series_id = ? AND id != ? AND TRIM(summary) != ''
-          AND NOT EXISTS (SELECT 1 FROM story_memories m WHERE m.chapter_id = chapters.id AND m.stale = 1)
         "#,
     )
     .bind(series_id)

@@ -1454,6 +1454,16 @@ async fn review_chapter_continuity(
         hints.extend(scene.dialogues.iter().filter_map(|d| d.speaker.clone()));
     }
     let cast = bible.active_cast_dossier(&hints, true);
+    let memory = crate::story_memory::retrieve_context(pool, &series.id, chapter_id, &hints.join(" ")).await?;
+    let review_memory = json!({
+        "rolling_summary": memory["rolling_summary"],
+        "recent_chapters": memory["recent_chapters"],
+        "events": memory["events"],
+        "open_threads": memory["open_threads"],
+        "relationships": memory["relationships"],
+        "characters": memory["characters"],
+        "glossary": memory["glossary"],
+    });
     let prompt = include_str!("../../../../resources/prompts/continuity_review.v1.md");
 
     let ws_clone = ws.clone();
@@ -1466,7 +1476,12 @@ async fn review_chapter_continuity(
     .map_err(|e| anyhow!(e.to_string()))??;
 
     let mut parts = vec![ContentPart {
-        text: Some(json!({"novel_reference":plot,"cast":cast,"scenes":scenes}).to_string()),
+        text: Some(json!({
+            "novel_reference": plot,
+            "story_memory": review_memory,
+            "cast": cast,
+            "scenes": scenes,
+        }).to_string()),
         image_path: None,
     }];
     let mut image_ids = Vec::with_capacity(sheets.len());
@@ -1485,9 +1500,9 @@ async fn review_chapter_continuity(
     let source_hash = sha256_hex(serde_json::to_string(&scenes)?.as_bytes());
     let characters = list_characters(pool, &series.id).await?;
     let review_fingerprint = sha256_hex(json!({
-        "version":"continuity-review.v2",
+        "version":"continuity-review.v3",
         "prompt":prompt,"model":profile.model,"provider":provider.cache_identity(),
-        "reference":plot,"images":image_ids,
+        "reference":plot,"story_memory":review_memory,"images":image_ids,
         "profiles":crate::project::manual_ai_characters(&characters)
     }).to_string().as_bytes());
     let cache_path = chapter_dir.join("ai/continuity_review.applied.json");
@@ -1500,7 +1515,7 @@ async fn review_chapter_continuity(
         return Ok(());
     }
     let identity = sha256_hex(json!({
-        "version":"continuity-review.v2", "prompt":prompt,"model":profile.model,
+        "version":"continuity-review.v3", "prompt":prompt,"model":profile.model,
         "provider":provider.cache_identity(),"input":parts[0].text,"images":image_ids
     }).to_string().as_bytes());
     let request = UnifiedRequest {

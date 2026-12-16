@@ -794,7 +794,9 @@ impl CharacterBible {
             Some(num) => all_memories
                 .into_iter()
                 .filter(|m| {
-                    !m.stale && crate::story_memory::chapter_number(&m.chapter_number)
+                    // Keep stale prior memories so re-running an earlier chapter never erases
+                    // confirmed cast established across dozens of later chapters.
+                    crate::story_memory::chapter_number(&m.chapter_number)
                         .is_some_and(|mn| mn < num)
                 })
                 .collect(),
