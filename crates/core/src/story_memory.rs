@@ -1849,7 +1849,7 @@ pub async fn generate_memory(
         }],
         json_schema: Some(memory_schema()),
         temperature: Some(0.1),
-        max_tokens: Some(8192),
+        max_tokens: Some(crate::ai::batch::MAX_OUTPUT_TOKENS),
         handoff_key: Some(format!("story_memory_{}", &input_hash[..10])),
     };
     engine

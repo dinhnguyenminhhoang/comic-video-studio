@@ -27,7 +27,7 @@ pub const HANDOFF_SCRIPT_PANELS_PER_REQUEST: usize = 24;
 pub const TRANSLATE_LINES_PER_REQUEST: usize = 30;
 /// Dialogue lines per translation request in local Agent Handoff mode.
 pub const HANDOFF_TRANSLATE_LINES_PER_REQUEST: usize = 50;
-pub const MAX_OUTPUT_TOKENS: u32 = 16_384;
+pub const MAX_OUTPUT_TOKENS: u32 = 32_768;
 
 /// A bounded request covering one page shard or a few adjacent pages.
 #[derive(Debug, Clone, PartialEq, Eq)]
