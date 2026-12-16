@@ -625,6 +625,42 @@ fn reference_images_cross_pages_but_never_include_the_target() {
     assert_eq!(vision_neighbors(&sequence, &sequence[5..])[1].panel_id, "4");
 }
 
+#[test]
+fn continuity_contact_sheets_pack_all_story_panels_within_proxy_limit() {
+    let dir = std::env::temp_dir().join(format!("sheets-test-{}", uuid::Uuid::new_v4()));
+    let ws = Workspace::new(&dir);
+    ws.ensure_initialized().unwrap();
+    let crops_dir = ws.root().join("cache/vision_crops");
+    std::fs::create_dir_all(&crops_dir).unwrap();
+    let ch_dir = dir.join("ch");
+    std::fs::create_dir_all(ch_dir.join("ai")).unwrap();
+
+    let mut scenes = Vec::new();
+    for i in 0..10 {
+        let pid = format!("p{i}");
+        let img = image::RgbImage::from_pixel(64, 64, image::Rgb([120, 80, 40]));
+        img.save(crops_dir.join(format!("{pid}.jpg"))).unwrap();
+        scenes.push(ScenePanelSummary {
+            panel_id: pid,
+            scene_summary: format!("Scene {i}"),
+            characters: vec![],
+            emotion: "trung tính".into(),
+            dialogues: vec![],
+            is_story: i >= 2,
+            skip_reason: if i < 2 { "credit".into() } else { String::new() },
+        });
+    }
+    let sheets = build_continuity_contact_sheets(&ws, &ch_dir, &scenes).unwrap();
+    assert!(!sheets.is_empty() && sheets.len() <= MAX_CONTINUITY_SHEETS);
+    let combined_legend: String = sheets.iter().map(|(_, _, l)| l.as_str()).collect::<Vec<_>>().join(" ");
+    for i in 2..10 {
+        assert!(combined_legend.contains(&format!("panel_id=p{i}")));
+    }
+    assert!(!combined_legend.contains("panel_id=p0"));
+    assert!(!combined_legend.contains("panel_id=p1"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Step 5: Vision scene understanding (+ direct multilingual dialogue reading when local OCR is empty).
 /// Packs up to four small pages (six panels) per request. Each finished request is saved immediately to
 /// `text_regions` and `ai/scenes.json`, so one failing page does not lose the others.
@@ -1271,6 +1307,126 @@ fn chapter_state_notes(chapter_dir: &std::path::Path) -> serde_json::Value {
         .unwrap_or(serde_json::Value::Null)
 }
 
+const MAX_CONTINUITY_SHEETS: usize = 4;
+
+fn build_continuity_contact_sheets(
+    ws: &Workspace,
+    chapter_dir: &std::path::Path,
+    scenes: &[ScenePanelSummary],
+) -> Result<Vec<(PathBuf, String, String)>> {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::imageops::{self, FilterType};
+    use image::{GenericImageView, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let mut panels: Vec<(usize, &str, PathBuf)> = scenes
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.is_story)
+        .filter_map(|(idx, s)| {
+            let path = ws
+                .root()
+                .join("cache/vision_crops")
+                .join(format!("{}.jpg", s.panel_id));
+            path.is_file().then(|| (idx, s.panel_id.as_str(), path))
+        })
+        .collect();
+    if panels.is_empty() {
+        panels = scenes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| {
+                let path = ws
+                    .root()
+                    .join("cache/vision_crops")
+                    .join(format!("{}.jpg", s.panel_id));
+                path.is_file().then(|| (idx, s.panel_id.as_str(), path))
+            })
+            .collect();
+    }
+    if panels.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let sheets_dir = chapter_dir.join("ai/continuity_sheets");
+    std::fs::create_dir_all(&sheets_dir)?;
+    let per_sheet = panels.len().div_ceil(MAX_CONTINUITY_SHEETS).max(1);
+    let chunks: Vec<&[(usize, &str, PathBuf)]> = panels.chunks(per_sheet).collect();
+    let total_sheets = chunks.len();
+    let mut out = Vec::with_capacity(total_sheets);
+
+    for (sheet_idx, chunk) in chunks.iter().enumerate() {
+        let cols: usize = if chunk.len() <= 2 {
+            chunk.len().max(1)
+        } else if chunk.len() <= 6 {
+            3
+        } else {
+            4
+        };
+        let rows = chunk.len().div_ceil(cols);
+        let cell_w: u32 = if cols <= 3 { 440 } else { 360 };
+        let cell_h: u32 = if cols <= 3 { 440 } else { 360 };
+        let gap: u32 = 10;
+        let canvas_w = (cols as u32) * cell_w + ((cols as u32) + 1) * gap;
+        let canvas_h = (rows as u32) * cell_h + ((rows as u32) + 1) * gap;
+        let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, Rgb([20, 20, 24]));
+        let border = Rgb([72, 76, 90]);
+        let mut cells = Vec::with_capacity(chunk.len());
+
+        for (pos, (scene_idx, panel_id, path)) in chunk.iter().enumerate() {
+            let r = pos / cols;
+            let c = pos % cols;
+            let x0 = gap + (c as u32) * (cell_w + gap);
+            let y0 = gap + (r as u32) * (cell_h + gap);
+
+            // Thin 1px border around cell to keep adjacent panels visually distinct.
+            for x in x0..x0 + cell_w {
+                canvas.put_pixel(x, y0, border);
+                canvas.put_pixel(x, y0 + cell_h - 1, border);
+            }
+            for y in y0..y0 + cell_h {
+                canvas.put_pixel(x0, y, border);
+                canvas.put_pixel(x0 + cell_w - 1, y, border);
+            }
+
+            if let Ok(img) = image::open(path) {
+                let (iw, ih) = img.dimensions();
+                if iw > 0 && ih > 0 {
+                    let inner_w = cell_w.saturating_sub(4).max(1);
+                    let inner_h = cell_h.saturating_sub(4).max(1);
+                    let scale = (inner_w as f32 / iw as f32).min(inner_h as f32 / ih as f32);
+                    let nw = ((iw as f32 * scale).round() as u32).max(1).min(inner_w);
+                    let nh = ((ih as f32 * scale).round() as u32).max(1).min(inner_h);
+                    let resized = img.resize_exact(nw, nh, FilterType::Triangle).to_rgb8();
+                    let dx = x0 + (cell_w - nw) / 2;
+                    let dy = y0 + (cell_h - nh) / 2;
+                    imageops::overlay(&mut canvas, &resized, dx as i64, dy as i64);
+                }
+            }
+            cells.push(format!("[H{}-C{}] #{scene_idx} panel_id={panel_id}", r + 1, c + 1));
+        }
+
+        let mut buf = Cursor::new(Vec::new());
+        let mut encoder = JpegEncoder::new_with_quality(&mut buf, 86);
+        encoder.encode_image(&canvas)?;
+        let bytes = buf.into_inner();
+        let hash = sha256_hex(&bytes);
+        let sheet_path = sheets_dir.join(format!("sheet_{}.jpg", sheet_idx + 1));
+        write_atomic(&sheet_path, &bytes)?;
+        let legend = format!(
+            "Bảng ảnh kiểm chứng {}/{} (lưới {} cột × {} hàng, đọc từ trái sang phải, trên xuống dưới): {}",
+            sheet_idx + 1,
+            total_sheets,
+            cols,
+            rows,
+            cells.join(" | ")
+        );
+        out.push((sheet_path, hash, legend));
+    }
+
+    Ok(out)
+}
+
 /// A focused second pass sees the whole chapter before speaker labels become
 /// translations. It edits identities only, preserving dialogue and panel order.
 async fn review_chapter_continuity(
@@ -1299,26 +1455,37 @@ async fn review_chapter_continuity(
     }
     let cast = bible.active_cast_dossier(&hints, true);
     let prompt = include_str!("../../../../resources/prompts/continuity_review.v1.md");
-    let mut indices = std::collections::BTreeSet::new();
-    indices.insert(0usize);
-    indices.insert(scenes.len()-1);
-    for n in 1..16 { indices.insert(n * (scenes.len()-1) / 16); }
+
+    let ws_clone = ws.clone();
+    let dir_clone = chapter_dir.clone();
+    let scenes_clone = scenes.clone();
+    let sheets = tokio::task::spawn_blocking(move || {
+        build_continuity_contact_sheets(&ws_clone, &dir_clone, &scenes_clone)
+    })
+    .await
+    .map_err(|e| anyhow!(e.to_string()))??;
+
     let mut parts = vec![ContentPart {
         text: Some(json!({"novel_reference":plot,"cast":cast,"scenes":scenes}).to_string()),
         image_path: None,
     }];
-    let mut image_ids = Vec::new();
-    for i in indices {
-        let path = ws.root().join("cache/vision_crops").join(format!("{}.jpg",scenes[i].panel_id));
-        if path.is_file() {
-            image_ids.push((scenes[i].panel_id.clone(), sha256_hex(&std::fs::read(&path)?)));
-            parts.push(ContentPart { text: Some(format!("Ảnh kiểm chứng panel_id {}",scenes[i].panel_id)), image_path: None });
-            parts.push(ContentPart { text: None, image_path: Some(path) });
-        }
+    let mut image_ids = Vec::with_capacity(sheets.len());
+    for (sheet_path, hash, legend) in sheets {
+        image_ids.push((
+            sheet_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string(),
+            hash,
+        ));
+        parts.push(ContentPart { text: Some(legend), image_path: None });
+        parts.push(ContentPart { text: None, image_path: Some(sheet_path) });
     }
     let source_hash = sha256_hex(serde_json::to_string(&scenes)?.as_bytes());
     let characters = list_characters(pool, &series.id).await?;
     let review_fingerprint = sha256_hex(json!({
+        "version":"continuity-review.v2",
         "prompt":prompt,"model":profile.model,"provider":provider.cache_identity(),
         "reference":plot,"images":image_ids,
         "profiles":crate::project::manual_ai_characters(&characters)
@@ -1333,7 +1500,7 @@ async fn review_chapter_continuity(
         return Ok(());
     }
     let identity = sha256_hex(json!({
-        "version":"continuity-review.v1", "prompt":prompt,"model":profile.model,
+        "version":"continuity-review.v2", "prompt":prompt,"model":profile.model,
         "provider":provider.cache_identity(),"input":parts[0].text,"images":image_ids
     }).to_string().as_bytes());
     let request = UnifiedRequest {
@@ -1366,20 +1533,54 @@ async fn review_chapter_continuity(
         let provider=&provider;let bible=&bible;let scenes=&scenes;
         async move {
             let recorder=RecordingProvider {inner:provider,pool,job_id:&job_id,prompt_version:"continuity_review.v1"};
-            let (review,_)=generate_validated_json_with_check::<ChapterReview,_>(
-                &recorder,request,|r| continuity::apply(bible,scenes,r).map(|_| ()).map_err(|e| e.to_string())
-            ).await.map_err(classify_llm_error)?;
+            let last_parsed = std::sync::Mutex::new(None::<ChapterReview>);
+            let res = generate_validated_json_with_check::<ChapterReview,_>(
+                &recorder,request,|r| {
+                    *last_parsed.lock().unwrap() = Some(r.clone());
+                    continuity::apply(bible,scenes,r).map(|_| ()).map_err(|e| e.to_string())
+                }
+            ).await;
+            let review = match res {
+                Ok((review, _)) => review,
+                Err(err) if err.downcast_ref::<InvalidOutput>().is_some() => {
+                    if let Some(mut fallback) = last_parsed.lock().unwrap().take() {
+                        match continuity::sanitize_and_apply(bible, scenes, &mut fallback) {
+                            Ok(_) => {
+                                tracing::warn!(%chapter_id, %err, "Khôi phục kết quả đối chiếu liên tục sau khi làm sạch các mục mâu thuẫn");
+                                fallback
+                            }
+                            Err(clean_err) => return Err(JobError::Permanent(clean_err.to_string())),
+                        }
+                    } else {
+                        tracing::warn!(%chapter_id, %err, "Bỏ qua đối chiếu liên tục do AI trả sai khuôn JSON hai lần; giữ nguyên kết quả đọc ảnh gốc");
+                        ChapterReview {
+                            state_notes: String::new(),
+                            inactive_intervals: Vec::new(),
+                            corrections: Vec::new(),
+                            uncertainties: vec![format!("Bỏ qua đối chiếu tự động do lỗi định dạng phản hồi: {err}")],
+                        }
+                    }
+                }
+                Err(err) => return Err(classify_llm_error(err)),
+            };
             serde_json::to_string(&review).map_err(|e| JobError::Permanent(e.to_string()))
         }
     }).await.map_err(anyhow::Error::msg)?;
-    let review: ChapterReview=serde_json::from_str(&outcome.json)?;
-    let corrected=continuity::apply(&bible,&scenes,&review)?;
+    let mut review: ChapterReview=serde_json::from_str(&outcome.json)?;
+    let corrected=match continuity::apply(&bible,&scenes,&review) {
+        Ok(c) => c,
+        Err(_) => continuity::sanitize_and_apply(&bible,&scenes,&mut review)?,
+    };
     let regions=list_chapter_text_regions(pool,chapter_id).await?;
     let mut tx=pool.begin().await?;
     for patch in &review.corrections {
-        let scene=scenes.iter().find(|s|s.panel_id==patch.panel_id).unwrap();
+        let Some(scene) = scenes.iter().find(|s| s.panel_id == patch.panel_id) else {
+            continue;
+        };
         for speaker in &patch.speakers {
-            let dialogue=&scene.dialogues[speaker.dialogue_index];
+            let Some(dialogue) = scene.dialogues.get(speaker.dialogue_index) else {
+                continue;
+            };
             let matching:Vec<_>=regions.iter().filter(|r|
                 !r.delivery_edited && r.panel_id.as_deref()==Some(scene.panel_id.as_str())
                 && (dialogue.region_id.as_deref()==Some(r.id.as_str())

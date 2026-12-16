@@ -209,12 +209,11 @@ fn is_neutral_role_label(name: &str) -> bool {
     if DESCRIPTIVE_CUES.iter().any(|cue| norm.contains(cue)) {
         return true;
     }
-    // Any multi-word common-noun description (e.g. "Một quý tộc", "Quý tộc áo đỏ")
-    // contains lowercase words and does not end in a multi-word proper name.
+    // Any multi-word common-noun description (e.g. "Một quý tộc", "Quý tộc áo đỏ",
+    // "Lính canh của Tử tước") contains lowercase words and does not end in a
+    // multi-word proper name.
     let trimmed = name.trim();
-    if !crate::ai::character_guard::is_impostor_or_relational_alias(trimmed)
-        && !norm.contains(" của ")
-    {
+    if !crate::ai::character_guard::is_impostor_or_relational_alias(trimmed) {
         let words: Vec<&str> = trimmed
             .split_whitespace()
             .filter(|w| !w.starts_with('(') && !w.ends_with(')'))
@@ -279,6 +278,17 @@ pub(crate) fn validate_narration(
     Ok(())
 }
 
+fn is_unknown_speaker_placeholder(sp: &str) -> bool {
+    matches!(
+        normalize_name(sp).as_str(),
+        "" | "người chưa xác định" | "chưa xác định" | "không rõ" | "null" | "none" | "unknown"
+    )
+}
+
+fn clip_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
 pub(crate) fn apply(
     bible: &CharacterBible,
     scenes: &[ScenePanelSummary],
@@ -286,11 +296,11 @@ pub(crate) fn apply(
 ) -> Result<Vec<ScenePanelSummary>> {
     ensure!(
         review.state_notes.chars().count() <= 3500,
-        "Ghi chú trạng thái quá dài."
+        "Ghi chú trạng thái quá dài (tối đa 3500 ký tự)."
     );
     ensure!(
         review.uncertainties.len() <= 32,
-        "Quá nhiều ghi chú chưa xác định."
+        "Quá nhiều ghi chú chưa xác định (tối đa 32 mục)."
     );
     let lookup: HashMap<_, _> = scenes
         .iter()
@@ -395,7 +405,9 @@ pub(crate) fn apply(
                 dlg_count,
                 dlg_count - 1
             );
-            if let Some(sp) = speaker.speaker.as_deref() {
+            if let Some(sp) = speaker.speaker.as_deref()
+                && !is_unknown_speaker_placeholder(sp)
+            {
                 ensure!(
                     known(sp),
                     "Người nói chưa có trong hồ sơ tại khung {} (dialogue_index {}): {}. Hãy dùng đúng tên/ID trong hồ sơ hoặc null.",
@@ -408,7 +420,11 @@ pub(crate) fn apply(
         result[i].scene_summary = correction.scene_summary.clone();
         result[i].characters = normalized_chars;
         for speaker in &correction.speakers {
-            result[i].dialogues[speaker.dialogue_index].speaker = speaker.speaker.clone();
+            result[i].dialogues[speaker.dialogue_index].speaker = speaker
+                .speaker
+                .as_deref()
+                .filter(|sp| !is_unknown_speaker_placeholder(sp))
+                .map(str::to_string);
         }
     }
     // This catches explicit contradictions only. It does not infer who the
@@ -469,6 +485,173 @@ pub(crate) fn apply(
         }
     }
     Ok(result)
+}
+
+/// Fallback sanitizer used only after strict retries fail: preserves all valid identity fixes
+/// (upgrading disguised generic labels to known characters and dropping fabricated names or
+/// contradicted intervals) so a single minor formatting/offset glitch never halts the chapter.
+pub(crate) fn sanitize_and_apply(
+    bible: &CharacterBible,
+    scenes: &[ScenePanelSummary],
+    review: &mut ChapterReview,
+) -> Result<Vec<ScenePanelSummary>> {
+    review.state_notes = clip_chars(review.state_notes.trim(), 3500);
+    review.uncertainties.truncate(30);
+
+    let lookup: HashMap<_, _> = scenes
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.panel_id.as_str(), i))
+        .collect();
+    let existing_names: HashSet<_> = scenes
+        .iter()
+        .flat_map(|s| {
+            s.characters
+                .iter()
+                .map(String::as_str)
+                .chain(s.dialogues.iter().filter_map(|d| d.speaker.as_deref()))
+        })
+        .map(normalize_name)
+        .filter(|n| !n.is_empty())
+        .collect();
+    let known = |name: &str| {
+        bible.resolve_name(name).is_some() || existing_names.contains(&normalize_name(name))
+    };
+    let prior_pool: Vec<&BibleCharacter> = bible
+        .characters
+        .iter()
+        .filter(|c| !c.is_generic && (c.appeared_before || c.manual_authored))
+        .collect();
+
+    let mut seen_panels = HashSet::new();
+    let mut kept_corrections = Vec::with_capacity(review.corrections.len());
+    for mut corr in std::mem::take(&mut review.corrections) {
+        let Some(&idx) = lookup.get(corr.panel_id.as_str()) else {
+            continue;
+        };
+        if !seen_panels.insert(corr.panel_id.clone()) {
+            continue;
+        }
+        corr.scene_summary = clip_chars(corr.scene_summary.trim(), 700);
+        if corr.scene_summary.is_empty() {
+            corr.scene_summary = scenes[idx].scene_summary.clone();
+        }
+        let mut clean_chars = Vec::new();
+        for name in &corr.characters {
+            if is_raw_id_or_uuid(name) || contains_raw_character_id(name) {
+                if let Some(bc) = bible.resolve_name(name) {
+                    clean_chars.push(bc.canonical_name.clone());
+                }
+            } else if known(name) {
+                clean_chars.push(name.clone());
+            } else if is_neutral_role_label(name) {
+                if crate::story_memory::is_generic_appearance_name(name)
+                    && let Some(matched) = bible.resolve_generic_by_appearance(name, &prior_pool)
+                {
+                    clean_chars.push(matched.canonical_name.clone());
+                } else {
+                    clean_chars.push(name.clone());
+                }
+            } else if review.uncertainties.len() < 32 {
+                review.uncertainties.push(format!(
+                    "Đã bỏ tên chưa có bằng chứng ở {}: {}",
+                    corr.panel_id, name
+                ));
+            }
+        }
+        corr.characters = clean_chars;
+
+        let dlg_len = scenes[idx].dialogues.len();
+        let mut seen_dlg = HashSet::new();
+        let mut clean_speakers = Vec::new();
+        for mut sp in corr.speakers {
+            if sp.dialogue_index >= dlg_len || !seen_dlg.insert(sp.dialogue_index) {
+                continue;
+            }
+            if let Some(name) = sp.speaker.as_deref() {
+                if is_unknown_speaker_placeholder(name) {
+                    sp.speaker = None;
+                } else if !known(name) {
+                    if review.uncertainties.len() < 32 {
+                        review.uncertainties.push(format!(
+                            "Đã đặt speaker=null cho tên chưa rõ ở {}: {}",
+                            corr.panel_id, name
+                        ));
+                    }
+                    sp.speaker = None;
+                }
+            }
+            clean_speakers.push(sp);
+        }
+        corr.speakers = clean_speakers;
+        kept_corrections.push(corr);
+    }
+    review.corrections = kept_corrections;
+
+    let mut candidate_scenes = scenes.to_vec();
+    for corr in &review.corrections {
+        if let Some(&idx) = lookup.get(corr.panel_id.as_str()) {
+            candidate_scenes[idx].scene_summary = corr.scene_summary.clone();
+            candidate_scenes[idx].characters = corr.characters.clone();
+            for sp in &corr.speakers {
+                candidate_scenes[idx].dialogues[sp.dialogue_index].speaker = sp.speaker.clone();
+            }
+        }
+    }
+
+    let mut kept_intervals = Vec::new();
+    for state in std::mem::take(&mut review.inactive_intervals) {
+        if !known(&state.character) {
+            continue;
+        }
+        let Some(&start) = lookup.get(state.from_panel_id.as_str()) else {
+            continue;
+        };
+        let end = match state.to_panel_id.as_deref() {
+            Some(id) => match lookup.get(id) {
+                Some(&e) => e,
+                None => continue,
+            },
+            None => candidate_scenes.len() - 1,
+        };
+        if start > end {
+            continue;
+        }
+        let canonical = normalize_name(&state.character);
+        let subject = bible.resolve_name(&state.character);
+        let contradicted = candidate_scenes[start..=end].iter().any(|scene| {
+            let summary = normalize_name(&scene.scene_summary);
+            if summary.contains("hồi tưởng") || summary.contains("trong ký ức") {
+                return false;
+            }
+            let same_person = |name: &str| {
+                normalize_name(name) == canonical
+                    || subject
+                        .zip(bible.resolve_name(name))
+                        .is_some_and(|(a, b)| a.id.is_some() && a.id == b.id)
+            };
+            scene
+                .dialogues
+                .iter()
+                .any(|d| d.speaker.as_deref().is_some_and(same_person))
+                || active_statement(&state.character, &summary)
+                || missing_state_qualification(&state.character, &summary)
+        });
+        if contradicted {
+            if review.uncertainties.len() < 32 {
+                review.uncertainties.push(format!(
+                    "Đã bỏ khoảng inactive_intervals mâu thuẫn cho {} (có thể do lệch chương truyện chữ).",
+                    state.character
+                ));
+            }
+            continue;
+        }
+        kept_intervals.push(state);
+    }
+    review.inactive_intervals = kept_intervals;
+    review.uncertainties.truncate(32);
+
+    apply(bible, scenes, review)
 }
 
 #[cfg(test)]
@@ -652,5 +835,67 @@ mod tests {
         let mut injured = review();
         injured.corrections[0].scene_summary = "Tiêu Khinh Vương đỡ Lý Vân Tiêu trọng thương rời đi.".into();
         assert!(apply(&bible, &original, &injured).is_ok());
+    }
+    #[test]
+    fn sanitize_and_apply_preserves_valid_fixes_and_drops_contradictions() {
+        let mut bible = CharacterBible::default();
+        bible.characters.push(BibleCharacter {
+            id: Some("id-to-tuong".into()),
+            canonical_name: "Tô Tường".into(),
+            aliases: vec![],
+            appearance: "Nam nhân cao lớn, tóc vàng dài, mặc áo xanh".into(),
+            personality: String::new(),
+            speech_style: String::new(),
+            faction: String::new(),
+            status: String::new(),
+            gender: "Nam".into(),
+            age: String::new(),
+            pronouns: vec![],
+            appeared_before: true,
+            appearance_count: 2,
+            last_seen_chapter: None,
+            manual_authored: true,
+            is_generic: false,
+        });
+        let original = vec![scene()];
+        let mut messy = ChapterReview {
+            state_notes: "a".repeat(3600),
+            inactive_intervals: vec![InactiveInterval {
+                character: "Lý Vân Tiêu".into(),
+                from_panel_id: "p1".into(),
+                to_panel_id: None,
+                evidence: "Lệch chương".into(),
+            }],
+            corrections: vec![SceneCorrection {
+                panel_id: "p1".into(),
+                scene_summary: "Tiêu Khinh Vương nói chuyện cùng Tô Tường và Lý Vân Tiêu.".into(),
+                characters: vec![
+                    "Tiêu Khinh Vương".into(),
+                    "Nam nhân tóc vàng dài mặc áo xanh trắng".into(),
+                    "Tên Bịa Hoàn Toàn".into(),
+                ],
+                speakers: vec![
+                    SpeakerCorrection {
+                        dialogue_index: 0,
+                        speaker: Some("Người chưa xác định".into()),
+                    },
+                    SpeakerCorrection {
+                        dialogue_index: 9,
+                        speaker: Some("Tiêu Khinh Vương".into()),
+                    },
+                ],
+                reason: "test".into(),
+            }],
+            uncertainties: vec![],
+        };
+        let corrected = sanitize_and_apply(&bible, &original, &mut messy).unwrap();
+        assert_eq!(
+            corrected[0].characters,
+            vec!["Tiêu Khinh Vương".to_string(), "Tô Tường".to_string()]
+        );
+        assert_eq!(corrected[0].dialogues[0].speaker, None);
+        assert!(messy.inactive_intervals.is_empty());
+        assert!(messy.state_notes.chars().count() <= 3500);
+        assert!(!messy.uncertainties.is_empty());
     }
 }
