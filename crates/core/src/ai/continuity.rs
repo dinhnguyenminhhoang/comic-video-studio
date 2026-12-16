@@ -154,6 +154,7 @@ fn is_neutral_role_label(name: &str) -> bool {
         "tân nương",
         "cô dâu",
         "chú rể",
+        "quý tộc",
         "khách",
         "vị khách",
         "khách mời",
@@ -205,7 +206,38 @@ fn is_neutral_role_label(name: &str) -> bool {
         "chưa xác định",
         "không rõ",
     ];
-    DESCRIPTIVE_CUES.iter().any(|cue| norm.contains(cue))
+    if DESCRIPTIVE_CUES.iter().any(|cue| norm.contains(cue)) {
+        return true;
+    }
+    // Any multi-word common-noun description (e.g. "Một quý tộc", "Quý tộc áo đỏ")
+    // contains lowercase words and does not end in a multi-word proper name.
+    let trimmed = name.trim();
+    if !crate::ai::character_guard::is_impostor_or_relational_alias(trimmed)
+        && !norm.contains(" của ")
+    {
+        let words: Vec<&str> = trimmed
+            .split_whitespace()
+            .filter(|w| !w.starts_with('(') && !w.ends_with(')'))
+            .collect();
+        let has_lowercase_word = words.iter().any(|w| {
+            w.chars()
+                .find(|c| c.is_alphabetic())
+                .is_some_and(char::is_lowercase)
+        });
+        let trailing_title_words = words
+            .iter()
+            .rev()
+            .take_while(|w| {
+                w.chars()
+                    .find(|c| c.is_alphabetic())
+                    .is_some_and(char::is_uppercase)
+            })
+            .count();
+        if words.len() >= 2 && has_lowercase_word && trailing_title_words < 2 {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn validate_narration(
@@ -578,6 +610,8 @@ mod tests {
             "Tân nương".into(),
             "Người đàn ông bị xích (ẩn dụ)".into(),
             "Khách tóc xanh".into(),
+            "Một quý tộc".into(),
+            "Quý tộc trẻ tuổi".into(),
         ];
         assert!(apply(&bible, &original, &ok_review).is_ok());
 
@@ -592,12 +626,16 @@ mod tests {
         assert!(err.contains("Tô Tường"));
         assert!(err.contains("p1"));
 
-        // Fabricated proper names must be rejected with panel_id and offending name.
+        // Fabricated proper names (and relational phrases ending in them) must be rejected.
         let mut fabricated = review();
         fabricated.corrections[0].characters.push("Huỳnh Dương Bịa".into());
         let err = apply(&bible, &original, &fabricated).unwrap_err().to_string();
         assert!(err.contains("p1"));
         assert!(err.contains("Huỳnh Dương Bịa"));
+
+        let mut relational = review();
+        relational.corrections[0].characters.push("Bạn của Huỳnh Dương Bịa".into());
+        assert!(apply(&bible, &original, &relational).is_err());
 
         // Injured/rescued wording satisfies state qualification without false positive.
         let mut injured = review();
