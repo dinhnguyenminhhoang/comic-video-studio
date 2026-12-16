@@ -273,12 +273,34 @@ pub fn appearance_overlap_score(generic_label: &str, appearance: &str) -> usize 
     score
 }
 
-fn has_hair_color_overlap(generic_label: &str, appearance: &str) -> bool {
-    let label_tokens = extract_appearance_tokens(generic_label);
-    let app_tokens = extract_appearance_tokens(appearance);
-    label_tokens
-        .intersection(&app_tokens)
-        .any(|tok| HAIR_COLOR_CUES.contains(&tok.as_str()))
+fn gender_hint(text: &str) -> Option<bool> {
+    let text = format!(" {} ", normalize_name(text));
+    let female = [" nữ ", " nữ tử ", " thiếu nữ ", " phụ nữ ", " cô gái ", " bà lão ", " nữ nhân "]
+        .iter().any(|term| text.contains(term));
+    let male = [" nam ", " nam tử ", " nam nhân ", " chàng trai ", " ông lão ", " lão giả "]
+        .iter().any(|term| text.contains(term));
+    (female != male).then_some(female)
+}
+
+// One garment, hair colour or age label is not enough for an automatic speaker change.
+fn reliable_match(label: &str, c: &BibleCharacter) -> bool {
+    if let (Some(a), Some(b)) = (gender_hint(label), gender_hint(&c.gender))
+        && a != b
+    {
+        return false;
+    }
+    let cues = extract_appearance_tokens(label);
+    let profile = extract_appearance_tokens(&c.appearance);
+    let categories: HashSet<_> = cues.intersection(&profile).filter_map(|cue| {
+        if cue.contains("tóc") { Some("hair") }
+        else if cue.contains("mặt nạ") { Some("mask") }
+        else if cue.contains("mắt") { Some("eyes") }
+        else if cue.contains("râu") { Some("beard") }
+        else if cue.contains("sẹo") { Some("scar") }
+        else if cue.contains("áo") || cue.contains("váy") || cue.contains("y phục") { Some("clothes") }
+        else { None }
+    }).collect();
+    categories.len() >= 2
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -322,7 +344,7 @@ impl BibleCharacter {
             return;
         }
         let norm = normalize_name(&cleaned);
-        if norm == normalize_name(&self.canonical_name) {
+        if is_role_alias(&norm) || norm == normalize_name(&self.canonical_name) {
             return;
         }
         if self.aliases.iter().any(|a| normalize_name(a) == norm) {
@@ -772,9 +794,8 @@ impl CharacterBible {
             Some(num) => all_memories
                 .into_iter()
                 .filter(|m| {
-                    !m.stale
-                        && crate::story_memory::chapter_number(&m.chapter_number)
-                            .is_some_and(|mn| mn < num)
+                    !m.stale && crate::story_memory::chapter_number(&m.chapter_number)
+                        .is_some_and(|mn| mn < num)
                 })
                 .collect(),
             None => Vec::new(),
@@ -929,11 +950,27 @@ impl CharacterBible {
             }
         }
 
+        // An explicit profile can link a past identity to a current one. A second
+        // real ID always wins over alias matching. Never merge traits via an alias.
+        let profile_names: HashSet<_> = bible.characters.iter()
+            .map(|c| normalize_name(&c.canonical_name)).collect();
+        let mut profile_aliases = HashMap::<String, HashSet<usize>>::new();
+        for (i, c) in bible.characters.iter().enumerate() {
+            for alias in &c.aliases {
+                profile_aliases.entry(normalize_name(alias)).or_default().insert(i);
+            }
+        }
         // Fold prior non-stale memories in ascending chapter order.
         let mut folded_rels: BTreeMap<(String, String), MemoryRelationship> = BTreeMap::new();
         for m in &prior_memories {
             let m_num = crate::story_memory::chapter_number(&m.chapter_number);
             for mc in &m.document.characters {
+                let name = normalize_name(&mc.name);
+                if !profile_names.contains(&name)
+                    && profile_aliases.get(&name).is_some_and(|owners| owners.len() == 1)
+                {
+                    continue;
+                }
                 bible.fold_memory_character(mc, m_num);
             }
             for rel in &m.document.relationships {
@@ -956,6 +993,17 @@ impl CharacterBible {
                 updated.to = to_canon.clone();
                 folded_rels.insert((normalize_name(&from_canon), normalize_name(&to_canon)), updated);
             }
+        }
+
+        // Do not feed ambiguous titles or another person's name into dossiers.
+        let mut owners = HashMap::<String, HashSet<usize>>::new();
+        for (i, c) in bible.characters.iter().enumerate() {
+            for n in c.all_names() {
+                owners.entry(normalize_name(n)).or_default().insert(i);
+            }
+        }
+        for c in &mut bible.characters {
+            c.aliases.retain(|a| owners.get(&normalize_name(a)).is_some_and(|ids| ids.len() == 1));
         }
 
         // Attach memory relationships as pronouns when manual pronouns didn't already cover that target.
@@ -986,38 +1034,8 @@ impl CharacterBible {
     }
 
     fn find_index_for_db_merge(&self, candidate: &BibleCharacter) -> Option<usize> {
-        let cand_norm = normalize_name(&candidate.canonical_name);
-        if cand_norm.is_empty() {
-            return None;
-        }
-        // Only merge two DB rows when they share the exact same primary canonical name
-        // (e.g. manual profile + ai-* duplicate), never via secondary aliases or suffix matching.
-        let exact: Vec<usize> = self
-            .characters
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| !c.is_generic && normalize_name(&c.canonical_name) == cand_norm)
-            .map(|(i, _)| i)
-            .collect();
-        if exact.len() == 1 {
-            return Some(exact[0]);
-        }
-        let cand_folded = strip_vietnamese_diacritics(&cand_norm);
-        if cand_folded.chars().count() >= 4 {
-            let folded: Vec<usize> = self
-                .characters
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| {
-                    !c.is_generic && strip_vietnamese_diacritics(&c.canonical_name) == cand_folded
-                })
-                .map(|(i, _)| i)
-                .collect();
-            if folded.len() == 1 {
-                return Some(folded[0]);
-            }
-        }
-        None
+        let id = candidate.id.as_ref()?;
+        self.characters.iter().position(|c| c.id.as_ref() == Some(id))
     }
 
     fn fold_memory_character(&mut self, mc: &MemoryCharacter, chap_num: Option<f64>) {
@@ -1026,22 +1044,13 @@ impl CharacterBible {
             return;
         }
         let incoming_generic = is_generic_appearance_name(name_trimmed);
-        let mut matched_idx = self.resolve_index(name_trimmed);
-        if matched_idx.is_none() {
-            for alias in &mc.aliases {
-                if is_impostor_or_relational_alias(alias) {
-                    continue;
-                }
-                if let Some(idx) = self.resolve_index_without_suffix(alias) {
-                    let target = &self.characters[idx];
-                    if target.is_generic || target.id.is_none() {
-                        matched_idx = Some(idx);
-                        break;
-                    }
-                }
-            }
+        let norm = normalize_name(name_trimmed);
+        let mut matches = self.characters.iter().enumerate()
+            .filter(|(_, c)| normalize_name(&c.canonical_name) == norm);
+        let matched_idx = matches.next().map(|(i, _)| i);
+        if matches.next().is_some() {
+            return; // Same display name, distinct IDs. Never guess ownership.
         }
-
         if let Some(idx) = matched_idx {
             let entry = &mut self.characters[idx];
             if entry.is_generic && !incoming_generic {
@@ -1128,6 +1137,14 @@ impl CharacterBible {
             return None;
         }
 
+        let mut primary = self.characters.iter().enumerate()
+            .filter(|(_, c)| normalize_name(&c.canonical_name) == norm);
+        if let Some((i, _)) = primary.next() {
+            return primary.next().is_none().then_some(i);
+        }
+        if is_role_alias(&norm) {
+            return None;
+        }
         // 2. Exact normalized name or alias match
         let exact: Vec<usize> = self
             .characters
@@ -1140,6 +1157,9 @@ impl CharacterBible {
             return Some(exact[0]);
         }
 
+        if exact.len() > 1 {
+            return None;
+        }
         // 3. Honorific-stripped exact match
         if let Some(stripped) = strip_honorific_prefix(&norm) {
             let hon_matches: Vec<usize> = self
@@ -1181,6 +1201,10 @@ impl CharacterBible {
         let redirected = self.redirects.get(trimmed).map(String::as_str).unwrap_or(trimmed);
         let norm = normalize_name(redirected);
 
+        if is_role_alias(&norm) || self.characters.iter()
+            .filter(|c| c.all_names().any(|n| normalize_name(n) == norm)).take(2).count() > 1 {
+            return None;
+        }
         // 5. Unambiguous institutional honorific-prefixed 2-word suffix match
         if !is_generic_appearance_name(&norm)
             && norm.split_whitespace().count() >= 2
@@ -1218,19 +1242,18 @@ impl CharacterBible {
             return None;
         }
         let mut seen = HashSet::new();
-        let mut scored: Vec<(&BibleCharacter, usize, bool)> = candidate_pool
+        let mut scored: Vec<(&BibleCharacter, usize)> = candidate_pool
             .iter()
             .filter(|c| !c.is_generic && !c.appearance.trim().is_empty())
             .filter(|c| seen.insert(normalize_name(&c.canonical_name)))
             .filter_map(|c| {
                 let score = appearance_overlap_score(generic_label, &c.appearance);
-                let hair = has_hair_color_overlap(generic_label, &c.appearance);
-                (score > 0).then_some((*c, score, hair))
+                (score > 0).then_some((*c, score))
             })
             .collect();
         scored.sort_by(|a, b| b.1.cmp(&a.1));
-        let (best, best_score, best_hair) = *scored.first()?;
-        if !(best_score >= 2 || (best_score >= 1 && best_hair)) {
+        let (best, best_score) = *scored.first()?;
+        if !reliable_match(generic_label, best) {
             return None;
         }
         let second_score = scored.get(1).map_or(0, |s| s.1);
@@ -1372,7 +1395,8 @@ impl CharacterBible {
             .collect()
     }
 
-    pub fn visual_roster_json(&self) -> Vec<Value> {
+    pub fn visual_roster_json(&self, plot: &str) -> Vec<Value> {
+        let plot = normalize_name(plot);
         let max_seen = self
             .characters
             .iter()
@@ -1392,8 +1416,9 @@ impl CharacterBible {
             let b_recent = b
                 .last_seen_chapter
                 .is_some_and(|n| max_seen > 0.0 && n >= max_seen - 45.0);
-            b_recent
-                .cmp(&a_recent)
+            let priority = |c: &BibleCharacter| plot.contains(&normalize_name(&c.canonical_name));
+            priority(b).cmp(&priority(a))
+                .then_with(|| b_recent.cmp(&a_recent))
                 .then_with(|| {
                     b.last_seen_chapter
                         .unwrap_or(-1.0)
@@ -1413,6 +1438,12 @@ impl CharacterBible {
                     obj.insert("id".into(), json!(id));
                 }
                 obj.insert("name".into(), json!(c.canonical_name));
+                if !c.gender.trim().is_empty() {
+                    obj.insert("gender".into(), json!(c.gender));
+                }
+                if !c.age.trim().is_empty() {
+                    obj.insert("age".into(), json!(c.age));
+                }
                 if !c.aliases.is_empty() {
                     obj.insert(
                         "aliases".into(),
@@ -1446,7 +1477,7 @@ impl CharacterBible {
     }
 }
 
-fn is_raw_id_or_uuid(s: &str) -> bool {
+pub(crate) fn is_raw_id_or_uuid(s: &str) -> bool {
     let trimmed = s.trim();
     trimmed.starts_with("ai-") || uuid::Uuid::parse_str(trimmed).is_ok()
 }
@@ -1472,6 +1503,53 @@ fn find_leaked_generic_phrases(text: &str) -> Vec<String> {
         .unwrap()
     });
     re.find_iter(text).map(|m| m.as_str().to_string()).collect()
+}
+
+/// Remove unsupported visual gender labels, without guessing a name or
+/// rewriting any dialogue. Mixed or unidentified casts remain untouched.
+pub(crate) fn neutralize_conflicting_description(
+    bible: &CharacterBible, names: &[String], summary: &mut String,
+) {
+    let mut gender = None;
+    for name in names {
+        let Some(current) = bible.resolve_name(name).and_then(|c| gender_hint(&c.gender)) else {
+            return;
+        };
+        if gender.is_some_and(|prior| prior != current) {
+            return;
+        }
+        gender = Some(current);
+    }
+    static FEMALE: OnceLock<Regex> = OnceLock::new();
+    static MALE: OnceLock<Regex> = OnceLock::new();
+    let labels = match gender {
+        Some(false) => FEMALE.get_or_init(|| Regex::new(r"(?i)\b(?:người phụ nữ|phụ nữ|nữ tử|thiếu nữ|cô gái|nữ nhân)\b").unwrap()),
+        Some(true) => MALE.get_or_init(|| Regex::new(r"(?i)\b(?:người đàn ông|đàn ông|nam tử|nam nhân|chàng trai)\b").unwrap()),
+        None => return,
+    };
+    if labels.is_match(summary) {
+        *summary = labels.replace_all(summary, |m: &regex::Captures<'_>| {
+            if m.get(0).unwrap().start() == 0 { "Người" } else { "người" }
+        }).into_owned();
+    }
+}
+
+#[test]
+fn gender_conflict_preserves_action_and_mixed_cast() {
+    let mut bible = CharacterBible::default();
+    for (name, gender) in [("Lý Vân Tiêu", "Nam"), ("Trần Đại Sinh", "Nam"), ("Lạc Vân Thường", "Nữ")] {
+        bible.characters.push(BibleCharacter {
+            canonical_name: name.into(), gender: gender.into(), ..Default::default()
+        });
+    }
+    let mut names = vec!["Lý Vân Tiêu".into(), "Trần Đại Sinh".into()];
+    let mut summary = "Đoàn quân di chuyển trên đường; Lý Vân Tiêu trò chuyện với những người trên xe, trong khi một phụ nữ áo trắng bước ra phía trước và mọi người kinh ngạc nhìn theo.".to_string();
+    neutralize_conflicting_description(&bible, &names, &mut summary);
+    assert_eq!(summary, "Đoàn quân di chuyển trên đường; Lý Vân Tiêu trò chuyện với những người trên xe, trong khi một người áo trắng bước ra phía trước và mọi người kinh ngạc nhìn theo.");
+    names.push("Lạc Vân Thường".into());
+    let mut mixed = "Nữ tử áo đỏ lên tiếng.".to_string();
+    neutralize_conflicting_description(&bible, &names, &mut mixed);
+    assert_eq!(mixed, "Nữ tử áo đỏ lên tiếng.");
 }
 
 pub fn validate_vision_characters(
@@ -1536,7 +1614,7 @@ pub fn validate_vision_characters(
                 for cand in &prior_pool {
                     if bible.matches_text(cand, &d_norm, &d_folded)
                         && !cand.appearance.trim().is_empty()
-                        && appearance_overlap_score(speaker, &cand.appearance) >= 3
+                        && reliable_match(speaker, cand)
                         && !panel.characters.iter().any(|c| {
                             normalize_name(c) == normalize_name(&cand.canonical_name)
                         })
@@ -1732,11 +1810,112 @@ pub fn validate_script_characters(
     Ok(())
 }
 
+/// Validate saved data too, including manual edits and resumed jobs.
+pub async fn check_production_cast(pool: &SqlitePool, chapter_id: &str) -> Result<()> {
+    let broken: Option<i64> = sqlx::query_scalar(
+        "SELECT s.idx FROM script_segments s JOIN chapters c ON c.id=s.chapter_id
+         LEFT JOIN text_regions t ON t.id=s.source_region_id
+         LEFT JOIN pages p ON p.id=t.page_id
+         LEFT JOIN characters ch ON ch.id=s.speaker_id AND ch.series_id=c.series_id
+         WHERE s.chapter_id=? AND (
+           (s.speaker_id IS NOT NULL AND ch.id IS NULL)
+           OR (s.source_region_id IS NOT NULL AND
+              (p.chapter_id IS NOT s.chapter_id OR t.speaker_id IS NOT s.speaker_id))
+         ) LIMIT 1")
+        .bind(chapter_id).fetch_optional(pool).await?;
+    if let Some(idx) = broken {
+        anyhow::bail!("Đoạn {} thiếu hồ sơ hoặc lệch người nói so với thoại gốc. Kiểm tra trước khi tạo giọng và video.", idx+1);
+    }
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT document_json, stale FROM story_memories WHERE chapter_id=?")
+        .bind(chapter_id).fetch_optional(pool).await?;
+    if let Some((raw, stale)) = row {
+        if stale != 0 {
+            anyhow::bail!("Bộ nhớ chương này đã cũ. Kiểm tra và lưu lại hoặc tạo lại bộ nhớ trước khi sản xuất.");
+        }
+        let doc: MemoryDocument = serde_json::from_str(&raw)?;
+        validate_alias_ownership(&CharacterBible::default(), &doc).map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn is_role_alias(name: &str) -> bool {
+    matches!(normalize_name(name).as_str(),
+        "sư phụ" | "sư tôn" | "sư huynh" | "sư đệ" | "sư tỷ" | "sư muội" |
+        "đại sư huynh" | "đại sư tỷ" | "tiểu sư muội" | "tiểu sư đệ" |
+        "trưởng lão" | "đại trưởng lão" | "thiếu chủ" | "chưởng môn" |
+        "tông chủ" | "môn chủ" | "các chủ" | "gia chủ" | "thành chủ" | "tiền bối")
+}
+
+/// Aliases inferred by AI are optional. Discard ambiguous ones from every
+/// claimant, independent of order, without changing any canonical identity.
+pub(crate) fn clean_generated_aliases(bible: &CharacterBible, doc: &mut MemoryDocument) {
+    let mut owners = HashMap::<String, HashSet<String>>::new();
+    for c in &bible.characters {
+        for term in c.all_names() {
+            owners.entry(normalize_name(term)).or_default().insert(normalize_name(&c.canonical_name));
+        }
+    }
+    for c in &doc.characters {
+        for term in std::iter::once(&c.name).chain(&c.aliases) {
+            owners.entry(normalize_name(term)).or_default().insert(normalize_name(&c.name));
+        }
+    }
+    for c in &mut doc.characters {
+        let name = normalize_name(&c.name);
+        let mut seen = HashSet::new();
+        c.aliases.retain(|alias| {
+            let key = normalize_name(alias);
+            !key.is_empty() && key != name && !is_role_alias(&key)
+                && !is_raw_id_or_uuid(alias) && !contains_raw_character_id(alias)
+                && owners.get(&key).is_some_and(|set| set.len() == 1)
+                && seen.insert(key)
+        });
+    }
+}
+
+pub(crate) fn validate_alias_ownership(
+    bible: &CharacterBible, doc: &MemoryDocument,
+) -> std::result::Result<(), String> {
+    let mut owners: HashMap<String, HashSet<String>> = HashMap::new();
+    for c in &bible.characters {
+        for name in c.all_names() {
+            owners.entry(normalize_name(name)).or_default().insert(normalize_name(&c.canonical_name));
+        }
+    }
+    let mut seen = HashSet::new();
+    for c in &doc.characters {
+        let name = normalize_name(&c.name);
+        if name.is_empty() || !seen.insert(name.clone()) {
+            return Err(format!("Tên nhân vật trống hoặc trùng trong chương: {}", c.name));
+        }
+        owners.entry(name.clone()).or_default().insert(name);
+    }
+    for c in &doc.characters {
+        let name = normalize_name(&c.name);
+        for alias in &c.aliases {
+            if is_raw_id_or_uuid(alias) || contains_raw_character_id(alias) {
+                return Err(format!("Bí danh của {} chứa mã ID.", c.name));
+            }
+            if is_role_alias(alias) {
+                continue;
+            }
+            let entries = owners.entry(normalize_name(alias)).or_default();
+            if let Some(other) = entries.iter().find(|owner| **owner != name) {
+                return Err(format!("Bí danh '{alias}' của {} trùng với hồ sơ '{other}'. Bỏ bí danh gây nhầm, không gộp hai người.", c.name));
+            }
+            entries.insert(name.clone());
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_memory_document_characters(
     bible: &CharacterBible,
     doc: &MemoryDocument,
     dialogue_speaker_counts: &HashMap<String, usize>,
 ) -> std::result::Result<(), String> {
+    validate_alias_ownership(bible, doc)?;
     if contains_raw_character_id(&doc.summary) || contains_raw_character_id(&doc.rolling_summary) {
         return Err(
             "Tóm tắt và mạch truyện không được chứa mã ID `ai-...` hay UUID. Hãy dùng tên tiếng Việt."
@@ -1862,6 +2041,72 @@ mod tests {
                 "expected `{full}` to validly honorific-match `{short}`"
             );
         }
+    }
+
+    #[test]
+    fn visual_identity_needs_independent_evidence() {
+        let mut c = make_char("a", "Trần Đại Sinh", &[]);
+        c.gender = "Nam".into();
+        c.appearance = "Tóc vàng, áo xanh, đeo mặt nạ".into();
+        assert!(!reliable_match("Nam nhân áo xanh", &c));
+        assert!(!reliable_match("Nam nhân đeo mặt nạ", &c));
+        assert!(!reliable_match("Nữ tử tóc vàng áo xanh", &c));
+        assert!(reliable_match("Nam nhân tóc vàng áo xanh", &c));
+        let mut bible = CharacterBible::default();
+        bible.characters.push(c);
+        assert_eq!(bible.visual_roster_json("Trần Đại Sinh")[0]["gender"], "Nam");
+    }
+
+    #[test]
+    fn generated_titles_are_dropped_without_losing_identities() {
+        let mut bible = CharacterBible::default();
+        bible.characters.push(make_char("a", "Lão thành chủ", &[]));
+        bible.characters.push(make_char("b", "Hải Loa", &["Thập đồ đệ"]));
+        let mut doc = MemoryDocument::default();
+        for (name, aliases) in [
+            ("Lão thành chủ Vô Quy Thành", vec!["Lão thành chủ", "Lão gia", "Thành chủ già"]),
+            ("Tiểu Diên Nhi", vec!["Hải Loa", "Thập đồ đệ", "Lão gia", "Diên Nhi", "diên nhi"]),
+        ] {
+            doc.characters.push(MemoryCharacter {
+                name: name.into(), aliases: aliases.into_iter().map(String::from).collect(),
+                ..Default::default()
+            });
+        }
+        assert!(validate_alias_ownership(&bible, &doc).is_err());
+        clean_generated_aliases(&bible, &mut doc);
+        assert_eq!(doc.characters[0].aliases, ["Thành chủ già"]);
+        assert_eq!(doc.characters[1].aliases, ["Diên Nhi"]);
+        assert!(validate_memory_document_characters(&bible, &doc, &HashMap::new()).is_ok());
+        doc.characters.push(doc.characters[0].clone());
+        clean_generated_aliases(&bible, &mut doc);
+        assert!(validate_alias_ownership(&bible, &doc).is_err());
+    }
+
+    #[test]
+    fn shared_titles_do_not_merge_people_or_override_ids() {
+        let mut bible = CharacterBible::default();
+        for (a, b, role) in [
+            ("Tiểu Diên Nhi", "Hải Loa", "Tiểu sư muội"),
+            ("Vu Chính Hải", "Giang Ái Kiếm", "Đại sư huynh"),
+        ] {
+            for name in [a, b] {
+                bible.fold_memory_character(&MemoryCharacter {
+                    name: name.into(), aliases: vec![role.into()], ..Default::default()
+                }, Some(507.0));
+                assert_eq!(bible.resolve_name(name).unwrap().canonical_name, name);
+            }
+            assert!(bible.resolve_name(role).is_none());
+            let doc = MemoryDocument {
+                characters: vec![MemoryCharacter {
+                    name: a.into(), aliases: vec![b.into()], ..Default::default()
+                }], ..Default::default()
+            };
+            assert!(validate_alias_ownership(&bible, &doc).is_err());
+        }
+        bible.characters.push(make_char("id-a", "Trùng tên", &[]));
+        bible.characters.push(make_char("id-b", "Trùng tên", &[]));
+        assert!(bible.resolve_name("Trùng tên").is_none());
+        assert_eq!(bible.resolve_name("id-b").unwrap().id.as_deref(), Some("id-b"));
     }
 
     #[test]

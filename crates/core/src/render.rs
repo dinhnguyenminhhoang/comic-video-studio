@@ -1624,6 +1624,7 @@ pub async fn render_chapter_video(
         )
     })?;
 
+    crate::ai::character_guard::check_production_cast(pool, chapter_id).await?;
     let timeline: TimelineDocument = load_chapter_timeline(pool, ws, chapter_id)
         .await?
         .ok_or_else(|| anyhow!("Chưa có timeline.json. Hãy bấm 'Tạo Timeline' trước."))?;

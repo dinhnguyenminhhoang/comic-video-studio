@@ -45,6 +45,8 @@ export function defaultAutomationSettings(): AutomationSettings {
   };
 }
 
+export const MAX_GROUP_SIZE = 100;
+
 export function defaultGrouping(seriesId: string): SeriesGrouping {
   return { series_id: seriesId, group_size: 1, range_start: null, range_end: null, merge_partial: false };
 }

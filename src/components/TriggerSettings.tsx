@@ -9,7 +9,7 @@ import {
   type TriggerMode,
   type TriggerSource,
 } from "../lib/tauriApi";
-import { defaultGrouping, defaultTrigger, defaultTriggerSource } from "../lib/automation";
+import { defaultGrouping, defaultTrigger, defaultTriggerSource, MAX_GROUP_SIZE } from "../lib/automation";
 import { buttonClass, inputClass, secondaryButtonClass } from "../lib/projectSettings";
 import { confirmDialog } from "../lib/dialog";
 
@@ -541,7 +541,7 @@ export function TriggerSettings({ seriesId }: { seriesId: string }) {
             <input
               type="number"
               min={1}
-              max={50}
+              max={MAX_GROUP_SIZE}
               className={inputClass}
               value={grouping.group_size || ""}
               onChange={(e) => regroup({ group_size: Math.trunc(Number(e.target.value)) })}

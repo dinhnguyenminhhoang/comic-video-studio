@@ -102,22 +102,6 @@ fn region_rule(region: Region) -> Option<&'static str> {
     }
 }
 
-fn profanity_rule(level: u8) -> &'static str {
-    match level {
-        0 => "Không chửi thề, không từ tục.",
-        1 => {
-            "Chửi thề mức NHẸ: chỉ cảm thán đời thường như vãi, đỉnh vãi chưởng, trời đất ơi, má ơi, toang thật rồi. Không chửi thẳng mặt."
-        }
-        2 => {
-            "Chửi thề mức VỪA: được dùng từ gắt như vãi cả nồi, đậu má, mẹ nó, khốn nạn, thằng chó, ngu như bò khi cảnh đáng chửi. Khoảng vài câu một lần."
-        }
-        _ => {
-            "Chửi thề mức NẶNG ĐÔ cho khán giả người lớn: được chửi thẳng như dân giang hồ nói chuyện (đéo, đệch mợ, vãi cả đái, mẹ kiếp, thằng chó đẻ) ở cao trào, cãi vã, đánh nhau. Không nhồi vào mọi câu."
-        }
-    }
-}
-
-/// Extra instructions for the writing model, or `None` for the default style.
 pub fn instructions(style: &LanguageStyle, task: WritingTask) -> Option<String> {
     if !is_active(style) {
         return None;
@@ -142,7 +126,22 @@ pub fn instructions(style: &LanguageStyle, task: WritingTask) -> Option<String> 
     if style.trend_slang {
         rules.push("Chỉ điểm xuyết từ ngữ đời thường hoặc câu trend thật tiết chế (tối đa 1–2 lần trong toàn bộ một phần kịch bản ở đúng khoảnh khắc hài hước đắt giá nhất); TUYỆT ĐỐI không lặp lại bất kỳ từ lóng hay câu cảm thán nào đã xuất hiện ở phần trước, không dùng sai ngữ cảnh và tránh các cụm sáo mòn gây nhàm chán như 'vãi cả nho', 'out trình', 'ao trình'.".into());
     }
-    rules.push(profanity_rule(style.profanity).to_string());
+    if !style.trend_slang {
+        rules.push("Tắt trend. Tránh tiếng lóng mạng và câu cửa miệng lan truyền. Mức chửi thề được đặt riêng, độc lập với trend và teencode.".into());
+    }
+    match (task, style.profanity) {
+        (WritingTask::Narration, 3) => rules.push(
+            "Chửi thề mức 3 – NẶNG ĐÔ. Khi có cảnh phản bội trắng trợn, bắt nạt kẻ yếu, gáy sớm rồi bị quật ngược hoặc một cú thoát chết khó tin, chọn khoảnh khắc đắt nhất và chốt bằng một câu bình ngắn, có từ chửi thẳng, tự nhiên như “đéo”, “mẹ kiếp”, “khốn nạn”. Cho thấy hành động và hậu quả trước để câu bình có điểm rơi. Nhắm đúng hành vi hoặc sự trớ trêu. Không nói giảm, không che chữ bằng ký hiệu, không chép lại ví dụ hay lặp một kiểu chửi. Đây là giọng người kể, không gán thành thoại nhân vật. Cảnh yên bình, giải thích, mất mát hay chia ly thì để câu chuyện tự nói, không cố chửi cho đủ lượt.".into()
+        ),
+        (WritingTask::Narration, 2) => rules.push(
+            "Chửi thề mức VỪA. Khi gặp hành động đáng giận hay cú lật kèo, dùng lời bình gắt vừa đủ như “mẹ nó” hoặc “khốn nạn”. Giữ khoảng lặng cho cảnh buồn và đoạn giải thích.".into()
+        ),
+        (WritingTask::Translation, 2 | 3) => rules.push(format!(
+            "Mức chửi thề {}/3. Giữ độ gắt của lời mắng trong bản gốc nếu hợp vai, không tự thêm lời chửi vào câu trung tính. Không đưa lời bình của người kể vào thoại.", style.profanity
+        )),
+        (_, 1) => rules.push("Chửi thề mức NHẸ. Chỉ cảm thán như “trời đất ơi”, “má ơi”, không chửi thẳng mặt.".into()),
+        _ => rules.push("Không chửi thề, không từ tục.".into()),
+    }
     rules.push(if style.teencode {
         let allowed = SPOKEN_ABBREVIATIONS
             .iter()
@@ -262,6 +261,27 @@ mod tests {
         assert!(!is_active(&style));
         assert!(instructions(&style, WritingTask::Narration).is_none());
         assert!(spoken_rules(&style, &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn strong_narration_works_without_trends_or_teencode() {
+        let mut style = LanguageStyle {
+            profanity: 3,
+            cheeky: true,
+            avoid: "hết nước chấm".into(),
+            ..LanguageStyle::default()
+        };
+        let prompt = system_prompt("Kể chuyện", &style, WritingTask::Narration);
+        for expected in ["NẶNG ĐÔ", "Tắt trend", "không teencode", "hết nước chấm", "đéo"] {
+            assert!(prompt.contains(expected));
+        }
+        let translation = system_prompt("", &style, WritingTask::Translation);
+        assert!(!translation.contains("đéo"));
+        assert!(translation.contains("không tự thêm lời chửi"));
+        style.profanity = 0;
+        let clean = system_prompt("", &style, WritingTask::Narration);
+        assert!(clean.contains("Không chửi thề"));
+        assert!(!clean.contains("đéo"));
     }
 
     #[test]

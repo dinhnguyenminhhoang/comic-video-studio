@@ -995,6 +995,19 @@ async fn get_story_memory(state: State<'_, AppState>, series_id: String) -> Resu
 }
 
 #[tauri::command]
+async fn get_novel_plot(state: State<'_, AppState>, chapter_id: String) -> Result<String, String> {
+    let ctx = state.get_or_init().await?;
+    pipeline_core::story_memory::novel_plot(&ctx.pool, &chapter_id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_novel_plot(state: State<'_, AppState>, chapter_id: String, plot: String, expected_revision: i64) -> Result<(), String> {
+    let ctx = state.get_or_init().await?;
+    let _operation = ctx.job_engine.try_begin_chapter_operation(&chapter_id, "lưu tham khảo truyện chữ").map_err(|e| e.to_string())?;
+    pipeline_core::story_memory::save_novel_plot(&ctx.pool, &chapter_id, &plot, expected_revision).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn generate_story_memory(state: State<'_, AppState>, chapter_id: String, force: bool) -> Result<pipeline_core::story_memory::ChapterMemory, String> {
     let ctx = state.get_or_init().await?;
     let _operation = ctx.job_engine.try_begin_chapter_operation(&chapter_id, "ghi Bộ nhớ truyện").map_err(|e| e.to_string())?;
@@ -2507,6 +2520,8 @@ pub fn run() {
             run_inpaint_page,
             list_characters,
             get_story_memory,
+            get_novel_plot,
+            save_novel_plot,
             generate_story_memory,
             save_story_memory,
             delete_story_memory,

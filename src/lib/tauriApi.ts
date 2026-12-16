@@ -1063,6 +1063,8 @@ export const tauriApi = {
   }) => invoke<PageCleanInfo>("run_inpaint_page", params),
   listCharacters: (seriesId: string) =>
     invoke<CharacterRecord[]>("list_characters", { seriesId }),
+  getNovelPlot: (chapterId: string) => invoke<string>("get_novel_plot", { chapterId }),
+  saveNovelPlot: (chapterId: string, plot: string, expectedRevision: number) => invoke<void>("save_novel_plot", { chapterId, plot, expectedRevision }),
   getStoryMemory: (seriesId: string) => invoke<StoryMemoryState>("get_story_memory", { seriesId }),
   generateStoryMemory: (chapterId: string, force = false) => invoke<ChapterMemory>("generate_story_memory", { chapterId, force }),
   saveStoryMemory: (chapterId: string, document: MemoryDocument, expectedRevision: number) => invoke<ChapterMemory>("save_story_memory", { chapterId, document, expectedRevision }),

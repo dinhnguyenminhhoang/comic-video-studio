@@ -13,6 +13,16 @@ Phe, trạng thái và quan hệ trong bộ nhớ thuộc **chương phát sinh*
 
 Tên nhân vật mới trong bộ nhớ được đăng ký vào danh sách hồ sơ để có thể gán giọng hoặc gộp trùng. Các bí danh, phe và trạng thái do AI trích xuất vẫn được giữ theo chương, không tự chuyển thành thông tin cố định dùng cho các chương trước.
 
+### Cốt truyện chữ theo chương
+
+Chọn chương trong **Cốt truyện**, nhập tối đa 4.000 ký tự vào **Cốt truyện chữ tương ứng chương** rồi bấm **Lưu tham khảo** trước khi chạy **Hiểu ảnh**. Dùng đoạn khớp sự kiện trong ảnh vì số chương truyện chữ có thể khác bản truyện tranh. Ghi rõ ai đang có mặt, ai nói với ai và dấu hiệu phân biệt những người cùng vai vế. Để trống và lưu để bỏ tham khảo.
+
+Khi chạy AI, phần này được gửi cùng ngữ cảnh của riêng chương cho bước hiểu ảnh, dịch, ghi nhớ và viết lời kể. Ảnh và thoại được ưu tiên nếu hai bản khác nhau. Lưu thay đổi sẽ đánh dấu bộ nhớ từ chương này cần cập nhật. Để áp dụng cho video đã xử lý, chạy lại từ **Hiểu ảnh**. Chức năng tạo bù bộ nhớ chỉ đọc dữ liệu đã có.
+
+### Kiểm tra danh tính
+
+Các hồ sơ có ID khác nhau được giữ riêng. Trùng danh xưng như “Đại sư huynh” không đủ để hợp nhất nhân vật. Khi bị báo xung đột bí danh, đối chiếu khung tranh và bỏ biệt danh gây nhầm. Chỉ dùng **Gộp trùng** khi đã xác nhận hai hồ sơ là cùng một người. Trước bước tạo giọng và render, ứng dụng kiểm tra tình trạng bộ nhớ, bí danh trong chương và sự khớp nhau giữa người nói của đoạn lồng tiếng với câu thoại nguồn.
+
 ## Thứ tự và phạm vi
 
 - Chỉ dùng bộ nhớ có số chương **nhỏ hơn** số chương hiện tại. Không dựa vào thời điểm nhập hoặc làm lại chương.

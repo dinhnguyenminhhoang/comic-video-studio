@@ -216,7 +216,7 @@ def _audio_quality_issue(audio: Any, sample_rate: int, text: str) -> str | None:
         if raw_jumps > jump_limit or norm_jumps > jump_limit:
             return "audio bị rè/nhiễu xung"
     words = len(text.split())
-    if words >= 5 and duration_s < max(0.75, words * 0.16):
+    if words >= 5 and duration_s < max(0.75, words * 0.21):
         return "audio bị cụt bất thường"
     if words >= 4 and duration_s > max(6.0, words * 1.15):
         return "audio bị kéo dài/lặp bất thường"
@@ -245,7 +245,7 @@ def _audio_quality_issue(audio: Any, sample_rate: int, text: str) -> str | None:
                 tail_samples = max(1, int(sr * 0.025))
                 tail_rms = float(np.sqrt(np.mean(arr[-tail_samples:] ** 2)))
                 active_rms = float(np.mean(env20[active_idx]))
-                if tail_rms > active_rms * 0.35:
+                if tail_rms > active_rms * 0.30:
                     return "audio bị cắt cụt cuối câu"
     return None
 
@@ -341,6 +341,46 @@ def _create_vieneu_instance(force_cpu: bool = False) -> Any:
     return Vieneu(mode="v3turbo", backend="onnx")
 
 
+def _split_vieneu_chunks(text: str, max_chars: int = 210) -> list[str]:
+    """Split long narration segments into natural 1-2 sentence chunks so VieNeu-TTS never drops trailing clauses."""
+    raw_sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
+    if not raw_sents:
+        return [text.strip()] if text.strip() else []
+
+    # Break any unusually long single sentence (> 260 chars) on semicolon or comma near its midpoint.
+    pieces: list[str] = []
+    for sent in raw_sents:
+        if len(sent) <= 260:
+            pieces.append(sent)
+            continue
+        clauses = [p.strip() for p in re.split(r"(?<=[;,])\s+", sent) if p.strip()]
+        if len(clauses) <= 1:
+            pieces.append(sent)
+            continue
+        buf = ""
+        for cl in clauses:
+            if buf and len(buf) + 1 + len(cl) > max_chars:
+                pieces.append(buf)
+                buf = cl
+            else:
+                buf = f"{buf} {cl}".strip() if buf else cl
+        if buf:
+            pieces.append(buf)
+
+    # Merge tiny adjacent sentences so short lines don't sound choppy.
+    chunks: list[str] = []
+    cur = ""
+    for piece in pieces:
+        if cur and len(cur) + 1 + len(piece) > max_chars:
+            chunks.append(cur)
+            cur = piece
+        else:
+            cur = f"{cur} {piece}".strip() if cur else piece
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 def _try_vieneu_tts(text: str, out_path: Path, voice: str | None = None) -> int:
     """Synthesizes offline Vietnamese speech via `pnnbao97/VieNeu-TTS` (`pip install vieneu`)."""
     global _VIENEU_INSTANCE
@@ -393,57 +433,73 @@ def _try_vieneu_tts(text: str, out_path: Path, voice: str | None = None) -> int:
                         return _VIENEU_INSTANCE.infer(**kwargs)
                     raise
 
-            for attempt, temp in enumerate(_VIENEU_ATTEMPT_TEMPS):
-                candidate = _infer_once(text, temp, attempt)
-                issue = _audio_quality_issue(candidate, sample_rate, text)
-                if issue is None:
-                    chosen_audio = _safe_peak_normalize(candidate, sample_rate)
-                    break
-                last_issue = issue
-                print(
-                    f"[VieNeu] Lần thử {attempt + 1}/{len(_VIENEU_ATTEMPT_TEMPS)} có vấn đề ({issue}), đang tạo lại...",
-                    file=sys.stderr,
-                )
-                if issue not in fatal_issues:
-                    score = _issue_penalty(issue)
-                    if best_fallback is None or score < best_fallback[0]:
-                        best_fallback = (score, _safe_peak_normalize(candidate, sample_rate))
+            def _synth_single(seg_text: str, seed_base: int = 0) -> tuple[Any | None, tuple[int, Any] | None, str | None]:
+                local_best: tuple[int, Any] | None = None
+                local_issue: str | None = None
+                for attempt, temp in enumerate(_VIENEU_ATTEMPT_TEMPS):
+                    candidate = _infer_once(seg_text, temp, seed_base + attempt)
+                    issue = _audio_quality_issue(candidate, sample_rate, seg_text)
+                    if issue is None:
+                        return _safe_peak_normalize(candidate, sample_rate), local_best, None
+                    local_issue = issue
+                    print(
+                        f"[VieNeu] Lần thử {attempt + 1}/{len(_VIENEU_ATTEMPT_TEMPS)} có vấn đề ({issue}), đang tạo lại...",
+                        file=sys.stderr,
+                    )
+                    if issue not in fatal_issues:
+                        score = _issue_penalty(issue)
+                        if local_best is None or score < local_best[0]:
+                            local_best = (score, _safe_peak_normalize(candidate, sample_rate))
+                return None, local_best, local_issue
 
-            if chosen_audio is None and len(text) > 120:
-                sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
-                if len(sentences) >= 2:
-                    try:
-                        import numpy as np
+            # Proactively split long multi-sentence segments up front so VieNeu never drops trailing sentences.
+            chunks = _split_vieneu_chunks(text, max_chars=210)
+            if len(chunks) >= 2:
+                try:
+                    import numpy as np
 
-                        joined_parts: list[Any] = []
-                        silence_gap = np.zeros(int(sample_rate * 0.20), dtype=np.float32)
-                        split_ok = True
-                        for s_idx, sent in enumerate(sentences):
-                            sent_audio: Any = None
-                            for sub_attempt, sub_temp in enumerate((0.45, 0.30)):
-                                cand = _infer_once(sent, sub_temp, 100 + s_idx * 10 + sub_attempt)
-                                if _audio_quality_issue(cand, sample_rate, sent) is None:
-                                    norm_cand = _safe_peak_normalize(cand, sample_rate)
-                                    arr_cand = np.asarray(norm_cand, dtype=np.float32).reshape(-1)
-                                    sent_audio = _apply_cosine_edge_fades(arr_cand, sample_rate, fade_ms=8.0)
-                                    break
-                            if sent_audio is None or sent_audio.size == 0:
-                                split_ok = False
-                                break
-                            if joined_parts:
-                                joined_parts.append(silence_gap)
-                            joined_parts.append(sent_audio)
-                        if split_ok and joined_parts:
-                            chosen_audio = _safe_peak_normalize(np.concatenate(joined_parts), sample_rate)
-                    except ImportError:
-                        pass
+                    joined_parts: list[Any] = []
+                    silence_gap = np.zeros(int(sample_rate * 0.18), dtype=np.float32)
+                    split_ok = True
+                    for c_idx, chunk_text in enumerate(chunks):
+                        part_audio, part_fb, part_issue = _synth_single(chunk_text, seed_base=100 + c_idx * 10)
+                        if part_audio is None and part_fb is not None:
+                            part_audio = part_fb[1]
+                        if part_audio is None:
+                            last_issue = part_issue
+                            split_ok = False
+                            break
+                        arr_part = np.asarray(part_audio, dtype=np.float32).reshape(-1)
+                        if arr_part.size == 0:
+                            split_ok = False
+                            break
+                        if joined_parts:
+                            joined_parts.append(silence_gap)
+                        joined_parts.append(_apply_cosine_edge_fades(arr_part, sample_rate, fade_ms=8.0))
+                    if split_ok and joined_parts:
+                        tail_pad = np.zeros(int(sample_rate * 0.06), dtype=np.float32)
+                        joined_parts.append(tail_pad)
+                        chosen_audio = _safe_peak_normalize(np.concatenate(joined_parts), sample_rate)
+                except ImportError:
+                    pass
 
             if chosen_audio is None:
-                if best_fallback is None:
+                chosen_audio, best_fallback, last_issue = _synth_single(text, seed_base=0)
+                if chosen_audio is None and best_fallback is not None:
+                    chosen_audio = best_fallback[1]
+                if chosen_audio is None:
                     raise RuntimeError(
                         f"VieNeu tạo audio lỗi sau {len(_VIENEU_ATTEMPT_TEMPS)} lần thử: {last_issue or 'không rõ lỗi'}"
                     )
-                chosen_audio = best_fallback[1]
+                try:
+                    import numpy as np
+
+                    arr_chosen = np.asarray(chosen_audio, dtype=np.float32).reshape(-1)
+                    if arr_chosen.size > 0:
+                        tail_pad = np.zeros(int(sample_rate * 0.06), dtype=np.float32)
+                        chosen_audio = np.concatenate([arr_chosen, tail_pad])
+                except ImportError:
+                    pass
 
             _VIENEU_INSTANCE.save(chosen_audio, str(tmp))
             if getattr(_VIENEU_INSTANCE, "backend", "") == "pytorch":

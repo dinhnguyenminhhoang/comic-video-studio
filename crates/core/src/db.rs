@@ -1702,6 +1702,15 @@ pub(crate) async fn ensure_ai_speaker_bounded(
         return Ok(Some(row.get("id")));
     }
 
+    let primary: Vec<_> = rows.iter().filter(|row| {
+        crate::ai::character_guard::normalize_name(row.get::<&str, _>("name")) == normalized
+    }).collect();
+    if primary.len() == 1 {
+        return Ok(Some(primary[0].get("id")));
+    }
+    if primary.len() > 1 || crate::ai::character_guard::is_role_alias(&normalized) {
+        return Ok(None);
+    }
     let row_names = |row: &sqlx::sqlite::SqliteRow| -> Vec<String> {
         let aliases: Vec<String> =
             serde_json::from_str(&row.get::<String, _>("aliases_json")).unwrap_or_default();
@@ -1760,7 +1769,7 @@ pub(crate) async fn ensure_ai_speaker_bounded(
             }
         }
 
-        // Prior non-stale story_memories alias lookup (strictly < max_chapter when bounded)
+        // Prior story_memories alias lookup (strictly < max_chapter when bounded; exclude stale)
         let mem_rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT m.document_json, c.number FROM story_memories m JOIN chapters c ON c.id = m.chapter_id WHERE c.series_id = ? AND m.stale = 0",
         )
@@ -1794,6 +1803,11 @@ pub(crate) async fn ensure_ai_speaker_bounded(
                     candidate_canonical_names.push(mc.name);
                 }
             }
+        }
+        candidate_canonical_names.sort();
+        candidate_canonical_names.dedup();
+        if candidate_canonical_names.len() > 1 {
+            return Ok(None);
         }
         if !candidate_canonical_names.is_empty() {
             let mem_db_matches = rows
@@ -1839,6 +1853,25 @@ pub(crate) async fn ensure_ai_speaker_bounded(
             return Ok(Some(suffix_matches[0].get("id")));
         }
     }
+    // Recover truncated UUIDs (e.g. LLM dropped 1-2 hex chars) by matching a unique ID prefix.
+    let looks_like_hex_id = name.len() >= 12
+        && name.contains('-')
+        && name.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    if looks_like_hex_id {
+        let lower_id = name.to_ascii_lowercase();
+        let prefix_matches: Vec<String> = rows
+            .iter()
+            .filter_map(|row| {
+                let cid: String = row.get("id");
+                cid.to_ascii_lowercase().starts_with(&lower_id).then_some(cid)
+            })
+            .collect();
+        if prefix_matches.len() == 1 {
+            return Ok(Some(prefix_matches[0].clone()));
+        }
+        return Ok(None);
+    }
+
     // Ambiguous aliases, fabricated IDs, and unnamed generic extras must not create a character.
     if !matches.is_empty()
         || uuid::Uuid::parse_str(&name).is_ok()

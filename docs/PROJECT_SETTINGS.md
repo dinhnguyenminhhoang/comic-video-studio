@@ -168,7 +168,7 @@ Mỗi chương vẫn được dựng thành `final_1080p.mp4` riêng như bình 
 
 ### Tự động từ link (theo bước nhảy)
 
-**Cài đặt bộ truyện → Tự động:** nhập link, đặt **Số chương mỗi video** từ 2 đến 50, tùy chọn **Từ chương** / **Đến chương**, bật **kiểm tra định kỳ**, bấm **Lưu & kiểm tra ngay**.
+Trong **Cài đặt bộ truyện → Tự động**, nhập link, đặt **Số chương mỗi video** từ 2 đến 100, tùy chọn **Từ chương** / **Đến chương**, bật **kiểm tra định kỳ**, bấm **Lưu & kiểm tra ngay**.
 
 - App tải đủ một nhóm, xếp hàng dựng từng chương, ghép video, rồi tải nhóm tiếp theo. Hết chương thì chờ chương mới theo chu kỳ kiểm tra.
 - Nhóm tính theo **số lượng chương** theo thứ tự (chương lẻ như 5.5 cũng tính là một chương).
@@ -179,7 +179,7 @@ Mỗi chương vẫn được dựng thành `final_1080p.mp4` riêng như bình 
 
 ### Gộp tay
 
-**Tiến trình tự động → Gộp chương thành một video:** chọn bộ truyện, **Từ chương**, **Đến chương**, tùy chọn **Bước nhảy**. Chỉ gộp chương đã tải; chương thiếu video sẽ được tạo. Một video tối đa 50 chương.
+Trong **Tiến trình tự động → Gộp chương thành một video**, chọn bộ truyện, **Từ chương**, **Đến chương** và tùy chọn **Bước nhảy**. Ứng dụng chỉ gộp chương đã tải và tự tạo video còn thiếu. Một video gộp tối đa 100 chương. Nếu chọn hơn 100 chương, hãy chọn bước nhảy để chia thành nhiều video.
 
 ### Kết quả
 

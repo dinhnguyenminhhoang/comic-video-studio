@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod character_guard;
+pub(crate) mod continuity;
 pub mod handoff;
 pub mod pipeline;
 pub mod pricing;

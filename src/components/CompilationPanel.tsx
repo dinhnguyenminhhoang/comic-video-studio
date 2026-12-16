@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { CloudUpload, ExternalLink, Loader2 } from "lucide-react";
 import { compareChapters } from "../lib/chapterOrder";
+import { MAX_GROUP_SIZE } from "../lib/automation";
 import { confirmDialog } from "../lib/dialog";
 import { buttonClass, inputClass } from "../lib/projectSettings";
 import {
@@ -21,7 +22,7 @@ const STATUS: Record<Compilation["status"], { label: string; className: string }
   cancelled: { label: "Đã hủy", className: "bg-zinc-800 text-zinc-400" },
 };
 
-const STEP_OPTIONS = [2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 50];
+const STEP_OPTIONS = [2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 50, MAX_GROUP_SIZE];
 const smallButton = "rounded bg-zinc-800 px-2 py-1 hover:bg-zinc-700";
 
 function extractChapterValue(raw: string): number | null {
@@ -193,7 +194,9 @@ export function CompilationPanel() {
     fromNumber >= 0 &&
     fromNumber <= toNumber &&
     selectedRangeChapters.length > 0 &&
-    (stepNumber === null || (Number.isInteger(stepNumber) && stepNumber >= 1 && stepNumber <= 50));
+    (stepNumber === null
+      ? selectedRangeChapters.length <= MAX_GROUP_SIZE
+      : Number.isInteger(stepNumber) && stepNumber >= 1 && stepNumber <= MAX_GROUP_SIZE);
 
   const readyInRange = selectedRangeChapters.filter((r) => !!r.video_1080p).length;
 
@@ -324,7 +327,7 @@ export function CompilationPanel() {
 
         <label className="space-y-1 text-xs text-zinc-400">Bước nhảy (tùy chọn)
           <select className={inputClass} value={step} onChange={(e) => setStep(e.target.value)}>
-            <option value="">Gộp hết thành 1 video</option>
+            <option value="">Gộp hết (tối đa {MAX_GROUP_SIZE} chương)</option>
             {STEP_OPTIONS.map((n) => (
               <option key={n} value={String(n)}>
                 Mỗi video {n} chương
@@ -349,6 +352,11 @@ export function CompilationPanel() {
         )}
       </div>
 
+      {stepNumber === null && selectedRangeChapters.length > MAX_GROUP_SIZE && (
+        <p role="status" className="mt-2 text-xs text-amber-300">
+          Mỗi video gộp tối đa {MAX_GROUP_SIZE} chương. Chọn bước nhảy để chia thành nhiều video.
+        </p>
+      )}
       {notice && <p role="status" className="mt-3 rounded-lg bg-indigo-500/10 p-3 text-xs text-indigo-200">{notice}</p>}
 
       {items.length > 0 && <ul className="mt-4 divide-y divide-zinc-800">

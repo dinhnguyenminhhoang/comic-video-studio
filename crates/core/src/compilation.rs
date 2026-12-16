@@ -15,7 +15,7 @@ use sqlx::Row;
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
 use std::path::{Path, PathBuf};
 
-pub const MAX_GROUP_SIZE: u32 = 50;
+pub const MAX_GROUP_SIZE: u32 = 100;
 /// Automatic retries of a stopped group before it waits for the user.
 const MAX_AUTO_RETRIES: i64 = 3;
 /// Passes on its own when the day changes, so it does not count as a retry.

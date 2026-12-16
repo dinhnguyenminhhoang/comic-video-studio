@@ -24,6 +24,9 @@ export function StoryMemoryView() {
 
 function MemoryWorkspace({ series, chapter }: { series: Series; chapter: Chapter }) {
   const [state, setState] = useState<StoryMemoryState | null>(null);
+  const [plot, setPlot] = useState("");
+  const [savedPlot, setSavedPlot] = useState("");
+  const plotChanged = plot.trim() !== savedPlot;
   const [draft, setDraft] = useState<MemoryDocument>(emptyDocument(chapter.summary));
   const [dirty, setDirty] = useState(false);
   const [tab, setTab] = useState<MemoryTab>("summary");
@@ -35,8 +38,12 @@ function MemoryWorkspace({ series, chapter }: { series: Series; chapter: Chapter
   const active = useRef(true);
   const stored = state?.memories.find(m => m.chapter_id === chapter.id);
   const refresh = async () => {
-    const [next, chapters] = await Promise.all([tauriApi.getStoryMemory(series.id), tauriApi.listChapters(series.id)]);
+    const [next, chapters, reference] = await Promise.all([
+      tauriApi.getStoryMemory(series.id), tauriApi.listChapters(series.id), tauriApi.getNovelPlot(chapter.id),
+    ]);
     if (!active.current) return;
+    setPlot(reference);
+    setSavedPlot(reference);
     setState(next);
     setDraft(next.memories.find(m => m.chapter_id === chapter.id)?.document ?? emptyDocument(chapters.find(c => c.id === chapter.id)?.summary));
     setDirty(false);
@@ -50,7 +57,7 @@ function MemoryWorkspace({ series, chapter }: { series: Series; chapter: Chapter
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const update = (patch: Partial<MemoryDocument>) => { setDraft(d => ({ ...d, ...patch })); setDirty(true); };
-  const discard = async () => !dirty || await confirmDialog({ title: "Bản sửa chưa lưu", message: "Bỏ các thay đổi chưa lưu của bộ nhớ chương này?", confirmLabel: "Bỏ thay đổi" });
+  const discard = async () => (!dirty && !plotChanged) || await confirmDialog({ title: "Bản sửa chưa lưu", message: "Bỏ các thay đổi chưa lưu của bộ nhớ chương này?", confirmLabel: "Bỏ thay đổi" });
   const run = async (work: () => Promise<void>) => {
     setBusy(true); setError(""); setNotice("");
     try { await work(); } catch (err) { if (active.current) setError(String(err)); }
@@ -106,6 +113,14 @@ function MemoryWorkspace({ series, chapter }: { series: Series; chapter: Chapter
   };
   const missingCount = useAppStore(s => s.chapters.filter(c => c.page_count > 0 && !state?.memories.some(m => m.chapter_id === c.id && !m.stale)).length);
   const ready = isTauriRuntime() && !!state;
+  const savePlot = async () => {
+    if (!state || dirty || !plotChanged) return;
+    await run(async () => {
+      await tauriApi.saveNovelPlot(chapter.id, plot, state.revision);
+      await refresh();
+      if (active.current) setNotice("Đã cập nhật tham khảo. Chạy lại từ bước Hiểu ảnh để áp dụng cho chương này.");
+    });
+  };
   const names = [...new Set(draft.characters.flatMap(c => [c.name, ...c.aliases]).filter(Boolean))];
 
   return <div className="space-y-5">
@@ -130,6 +145,24 @@ function MemoryWorkspace({ series, chapter }: { series: Series; chapter: Chapter
         <button className={`${secondaryButtonClass} text-red-300`} disabled={busy || !ready || (!stored && !chapter.summary)} onClick={remove}><Trash2 className="mr-1 inline h-3.5 w-3.5" />Xóa bộ nhớ</button>
       </div>
     </div>
+    <section className={cardClass} aria-label="Tham khảo truyện chữ">
+      <label htmlFor="novel-plot" className="block text-sm font-medium text-zinc-200">
+        Cốt truyện chữ tương ứng chương {chapter.number} (tùy chọn)
+      </label>
+      <p id="novel-help" className="my-2 text-xs text-zinc-400">
+        Dán tóm tắt đoạn truyện chữ khớp với ảnh, gồm tên nhân vật, ai nói với ai và sự kiện chính.
+        AI sẽ đối chiếu khi hiểu ảnh, dịch, ghi nhớ và viết kịch bản. Để trống rồi lưu để bỏ tham khảo.
+      </p>
+      <textarea id="novel-plot" aria-describedby="novel-help" rows={4} maxLength={4000}
+        className={inputClass} value={plot} disabled={busy || !ready || dirty}
+        onChange={e => setPlot(e.target.value)} />
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs text-zinc-400">{plot.length}/4000 · {dirty ? "Lưu bản sửa bộ nhớ trước" : plotChanged ? "Chưa lưu" : savedPlot ? "Đã lưu" : "Chưa dùng"}</span>
+        <button type="button" className={secondaryButtonClass} disabled={busy || !ready || dirty || !plotChanged}
+          onClick={savePlot}>Lưu tham khảo</button>
+      </div>
+      {plotChanged && <p className="mt-2 text-xs text-amber-300">Khi lưu, bộ nhớ chương này và các chương sau sẽ cần kiểm tra lại.</p>}
+    </section>
     {notice && <p role="status" className="whitespace-pre-line text-sm text-indigo-300">{notice}</p>}
     {error && <p role="alert" className="whitespace-pre-line rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">{error}</p>}
     {!isTauriRuntime() && <p className="text-sm text-amber-300">Mở ứng dụng desktop để tải và lưu bộ nhớ truyện.</p>}
@@ -143,8 +176,8 @@ function MemoryWorkspace({ series, chapter }: { series: Series; chapter: Chapter
         setMergeVersion(v => v + 1);
         tauriApi.getStoryMemory(series.id).then(next => { if (active.current) setState(next); }).catch(err => { if (active.current) setError(String(err)); });
       }} />
-      <MergeCharacters key={`merge:${mergeVersion}`} series={series} hasUnsavedMemory={dirty} onChanged={async () => { await refresh(); if (active.current) { setProfilesVersion(v => v + 1); setMergeVersion(v => v + 1); setNotice("Đã gộp nhân vật. Tạo lại audio để dùng hồ sơ giọng đã gộp."); } }} />
-    </div> : <fieldset disabled={busy || !ready} className="space-y-4 disabled:opacity-60">
+      <MergeCharacters key={`merge:${mergeVersion}`} series={series} hasUnsavedMemory={dirty || plotChanged} onChanged={async () => { await refresh(); if (active.current) { setProfilesVersion(v => v + 1); setMergeVersion(v => v + 1); setNotice("Đã gộp nhân vật. Tạo lại audio để dùng hồ sơ giọng đã gộp."); } }} />
+    </div> : <fieldset disabled={busy || !ready || plotChanged} className="space-y-4 disabled:opacity-60">
       {tab === "summary" && <>
         <label className="block space-y-2 text-sm text-zinc-300">Tóm tắt chương {chapter.number}<textarea className={inputClass} rows={5} maxLength={1800} value={draft.summary} onChange={e => update({ summary: e.target.value })} /><span className="block text-xs text-zinc-500">{draft.summary.length}/1800 ký tự · Diễn biến riêng của chương này</span></label>
         <label className="block space-y-2 text-sm text-zinc-300">Mạch truyện từ đầu đến hết chương {chapter.number}<textarea className={inputClass} rows={9} maxLength={8000} value={draft.rolling_summary} onChange={e => update({ rolling_summary: e.target.value })} /><span className="block text-xs text-zinc-500">{draft.rolling_summary.length}/8000 ký tự · Giữ các bước ngoặt cũ, mục tiêu và thông tin đã được xác nhận</span></label>

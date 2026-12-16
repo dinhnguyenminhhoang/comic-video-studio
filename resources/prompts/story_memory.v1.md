@@ -22,3 +22,5 @@ Trả JSON đúng schema, đầy đủ các trường:
 - events: tối đa 12 sự kiện hoặc thay đổi trạng thái quan trọng của chương này.
 - open_threads: danh sách đầy đủ, đã nén, tối đa 20 tuyến truyện còn dở tính đến cuối chương. Kế thừa tuyến trước; bỏ tuyến đã được giải quyết. Không thêm câu hỏi tò mò do người kể tự đặt ra.
 Mỗi dữ kiện tối đa 500 ký tự. Không dùng văn phong review, tiếng lóng, Markdown hoặc lời bình.
+
+Chỉ ghi bí danh riêng có bằng chứng cùng một người. Không dùng cách xưng hô chung (đại sư huynh, tiểu sư muội, sư phụ, trưởng lão), tên tập thể hoặc tên của người khác làm bí danh. Không chép danh sách bí danh, ngoại hình hay tính cách của nhân vật khác từ ngữ cảnh. Nếu có novel_reference, chỉ đối chiếu với ảnh và thoại chương này, không thêm sự kiện từ bản chữ.

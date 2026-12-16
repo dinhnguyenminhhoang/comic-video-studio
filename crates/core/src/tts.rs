@@ -1288,6 +1288,7 @@ pub async fn synthesize_segment_tts(
     segment_id: &str,
     cfg: &TtsConfig,
 ) -> Result<ScriptSegmentRecord> {
+    crate::ai::character_guard::check_production_cast(pool, chapter_id).await?;
     let requested_config = cfg.clone();
     let chapter = get_chapter_by_id(pool, chapter_id)
         .await?

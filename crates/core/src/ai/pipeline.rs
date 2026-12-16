@@ -607,6 +607,24 @@ struct VisionItem {
     identity: String,
 }
 
+fn vision_neighbors<'a>(sequence: &'a [VisionItem], chunk: &[VisionItem]) -> &'a [VisionItem] {
+    let Some(first) = chunk.first() else { return &[] };
+    let Some(i) = sequence.iter().position(|item| item.panel_id == first.panel_id) else { return &[] };
+    &sequence[i.saturating_sub(2)..i]
+}
+
+#[test]
+fn reference_images_cross_pages_but_never_include_the_target() {
+    let sequence: Vec<_> = (0..6).map(|i| VisionItem {
+        panel_id: i.to_string(), page_id: (i / 4).to_string(), db_panel_id: None,
+        crop_path: PathBuf::new(), ocr_desc: String::new(), identity: i.to_string(),
+    }).collect();
+    assert!(vision_neighbors(&sequence, &sequence[..4]).is_empty());
+    let prev = vision_neighbors(&sequence, &sequence[4..]);
+    assert_eq!(prev.iter().map(|i| i.panel_id.as_str()).collect::<Vec<_>>(), ["2","3"]);
+    assert_eq!(vision_neighbors(&sequence, &sequence[5..])[1].panel_id, "4");
+}
+
 /// Step 5: Vision scene understanding (+ direct multilingual dialogue reading when local OCR is empty).
 /// Packs up to four small pages (six panels) per request. Each finished request is saved immediately to
 /// `text_regions` and `ai/scenes.json`, so one failing page does not lose the others.
@@ -660,7 +678,8 @@ async fn vision_chapter(
     let memory_hints = crate::story_memory::chapter_hints(pool, ws, chapter_id).await?;
     let mut continuity =
         crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
-    let visual_roster = bible.visual_roster_json();
+    let plot = continuity["novel_reference"]["plot"].as_str().unwrap_or_default();
+    let visual_roster = bible.visual_roster_json(plot);
     if !visual_roster.is_empty() {
         continuity["visual_character_roster"] = json!(visual_roster);
     }
@@ -823,6 +842,8 @@ async fn vision_chapter(
     } else {
         VISION_PANELS_PER_REQUEST
     };
+    // Preserve adjacent images across page boundaries and split/retry requests.
+    let sequence: Vec<_> = page_items.iter().flat_map(|(_, items)| items.iter().cloned()).collect();
     let units = page_units(page_items, vision_max);
 
     let char_context = continuity.to_string();
@@ -864,15 +885,14 @@ async fn vision_chapter(
     });
 
     let hash = |u: &PageUnit<VisionItem>| {
-        let identity = u
-            .items
-            .iter()
+        let identity = vision_neighbors(&sequence, &u.items)
+            .iter().chain(&u.items)
             .map(|i| i.identity.as_str())
             .collect::<Vec<_>>()
             .join("|");
         let hash = sha256_hex(
             format!(
-                "vision-cache.v2|{}|{}|{}|{}|{}|{cache_context}|{identity}",
+                "vision-cache.v3|{}|{}|{}|{}|{}|{cache_context}|{identity}",
                 provider.cache_identity(),
                 profile.model,
                 profile.temperature,
@@ -925,6 +945,7 @@ async fn vision_chapter(
     let mut jobs = Vec::with_capacity(units.len());
     for ((unit, (key, input_hash)), reused) in units.iter().zip(&keys).zip(reused) {
         let (provider, prompt, profile, series) = (&provider, &prompt, &profile, &series);
+        let sequence = &sequence;
         let (schema, char_context, budgets) = (&schema, &char_context, &settings.budgets);
         let bible = &bible;
         jobs.push(async move {
@@ -946,6 +967,16 @@ async fn vision_chapter(
                             )),
                             image_path: None,
                         }];
+                        for neighbor in vision_neighbors(sequence, chunk) {
+                            parts.push(ContentPart {
+                                text: Some("ẢNH THAM CHIẾU TRƯỚC LÔ. Chỉ đối chiếu nhân vật, không xuất panel hay chép thoại của ảnh này.".into()),
+                                image_path: None,
+                            });
+                            parts.push(ContentPart {
+                                text: None,
+                                image_path: Some(neighbor.crop_path.clone()),
+                            });
+                        }
                         for item in chunk {
                             parts.push(ContentPart {
                                 text: Some(format!(
@@ -1022,12 +1053,17 @@ async fn vision_chapter(
                     .map(|p| (p.panel_id.clone(), p.into()))
                     .collect();
                 // Only panels that were requested, in request order.
-                let result: Vec<ScenePanelSummary> = unit
+                let mut result: Vec<ScenePanelSummary> = unit
                     .items
                     .iter()
                     .filter_map(|i| answered.remove(&i.panel_id))
                     .collect();
 
+                for scene in &mut result {
+                    crate::ai::character_guard::neutralize_conflicting_description(
+                        bible, &scene.characters, &mut scene.scene_summary,
+                    );
+                }
                 serde_json::to_string(&result).map_err(|e| JobError::Permanent(e.to_string()))
             };
             let outcome = run_unit(
@@ -1226,6 +1262,152 @@ async fn vision_chapter(
     Ok(ordered(&reconciled))
 }
 
+
+fn chapter_state_notes(chapter_dir: &std::path::Path) -> serde_json::Value {
+    std::fs::read_to_string(chapter_dir.join("ai/continuity_review.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .map(|value| json!({"state_notes": value["state_notes"], "inactive_intervals":value["inactive_intervals"], "uncertainties": value["uncertainties"]}))
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// A focused second pass sees the whole chapter before speaker labels become
+/// translations. It edits identities only, preserving dialogue and panel order.
+async fn review_chapter_continuity(
+    pool: &SqlitePool, ws: &Workspace, engine: &JobEngine, chapter_id: &str,
+) -> Result<()> {
+    use crate::ai::continuity::{self, ChapterReview};
+    let chapter = get_chapter_by_id(pool, chapter_id).await?
+        .ok_or_else(|| anyhow!("Không tìm thấy chương."))?;
+    let series = get_series_by_id(pool, &chapter.series_id).await?
+        .ok_or_else(|| anyhow!("Không tìm thấy bộ truyện."))?;
+    let chapter_dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
+    let scenes_path = chapter_dir.join("ai/scenes.json");
+    let scenes: Vec<ScenePanelSummary> = std::fs::read_to_string(&scenes_path)
+        .ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
+    if scenes.is_empty() { return Ok(()); }
+    let plot = crate::story_memory::novel_plot(pool, chapter_id).await?;
+    let settings = load_settings(pool).await?;
+    // Use the configured narration model for independent semantic reasoning.
+    let profile = require_profile(&settings.task_profiles, "script")?;
+    let provider = HttpLlmProvider::from_profile(&settings, &profile)?;
+    let bible = crate::ai::character_guard::CharacterBible::load(pool, &series.id, chapter_id).await?;
+    let mut hints = vec![plot.clone()];
+    for scene in &scenes {
+        hints.extend(scene.characters.clone());
+        hints.extend(scene.dialogues.iter().filter_map(|d| d.speaker.clone()));
+    }
+    let cast = bible.active_cast_dossier(&hints, true);
+    let prompt = include_str!("../../../../resources/prompts/continuity_review.v1.md");
+    let mut indices = std::collections::BTreeSet::new();
+    indices.insert(0usize);
+    indices.insert(scenes.len()-1);
+    for n in 1..16 { indices.insert(n * (scenes.len()-1) / 16); }
+    let mut parts = vec![ContentPart {
+        text: Some(json!({"novel_reference":plot,"cast":cast,"scenes":scenes}).to_string()),
+        image_path: None,
+    }];
+    let mut image_ids = Vec::new();
+    for i in indices {
+        let path = ws.root().join("cache/vision_crops").join(format!("{}.jpg",scenes[i].panel_id));
+        if path.is_file() {
+            image_ids.push((scenes[i].panel_id.clone(), sha256_hex(&std::fs::read(&path)?)));
+            parts.push(ContentPart { text: Some(format!("Ảnh kiểm chứng panel_id {}",scenes[i].panel_id)), image_path: None });
+            parts.push(ContentPart { text: None, image_path: Some(path) });
+        }
+    }
+    let source_hash = sha256_hex(serde_json::to_string(&scenes)?.as_bytes());
+    let characters = list_characters(pool, &series.id).await?;
+    let review_fingerprint = sha256_hex(json!({
+        "prompt":prompt,"model":profile.model,"provider":provider.cache_identity(),
+        "reference":plot,"images":image_ids,
+        "profiles":crate::project::manual_ai_characters(&characters)
+    }).to_string().as_bytes());
+    let cache_path = chapter_dir.join("ai/continuity_review.applied.json");
+    let applied = std::fs::read_to_string(&cache_path).ok()
+        .and_then(|raw|serde_json::from_str::<serde_json::Value>(&raw).ok());
+    if applied.as_ref().is_some_and(|cached|
+        cached["fingerprint"].as_str()==Some(review_fingerprint.as_str())
+        && cached["output_hash"].as_str()==Some(source_hash.as_str()))
+    {
+        return Ok(());
+    }
+    let identity = sha256_hex(json!({
+        "version":"continuity-review.v1", "prompt":prompt,"model":profile.model,
+        "provider":provider.cache_identity(),"input":parts[0].text,"images":image_ids
+    }).to_string().as_bytes());
+    let request = UnifiedRequest {
+        model:profile.model.clone(),system:prompt.into(),
+        messages:vec![ChatMessage {role:"user".into(),parts}],
+        json_schema:Some(json!({
+            "type":"object","properties":{
+                "state_notes":{"type":"string","maxLength":3500},
+                "inactive_intervals":{"type":"array","items":{"type":"object","properties":{
+                    "character":{"type":"string"},"from_panel_id":{"type":"string"},
+                    "to_panel_id":{"type":["string","null"]},"evidence":{"type":"string"}
+                },"required":["character","from_panel_id","to_panel_id","evidence"]}},
+                "corrections":{"type":"array","items":{"type":"object","properties":{
+                    "panel_id":{"type":"string"},"scene_summary":{"type":"string"},
+                    "characters":{"type":"array","items":{"type":"string"}},
+                    "speakers":{"type":"array","items":{"type":"object","properties":{
+                        "dialogue_index":{"type":"integer","minimum":0},"speaker":{"type":["string","null"]}
+                    },"required":["dialogue_index","speaker"]}},
+                    "reason":{"type":"string"}
+                },"required":["panel_id","scene_summary","characters","speakers","reason"]}},
+                "uncertainties":{"type":"array","maxItems":32,"items":{"type":"string"}}
+            },"required":["state_notes","inactive_intervals","corrections","uncertainties"]
+        })),
+        temperature:Some(0.1),max_tokens:Some(MAX_OUTPUT_TOKENS),
+        handoff_key:Some(format!("continuity_review_{}", &identity[..12])),
+    };
+    let outcome = run_unit(engine,&settings.budgets,chapter_id,PipelineStep::VisionScene,
+        "chapter_continuity",&identity,None,RunMode::MissingOnly,|job_id| {
+        let request=request.clone();
+        let provider=&provider;let bible=&bible;let scenes=&scenes;
+        async move {
+            let recorder=RecordingProvider {inner:provider,pool,job_id:&job_id,prompt_version:"continuity_review.v1"};
+            let (review,_)=generate_validated_json_with_check::<ChapterReview,_>(
+                &recorder,request,|r| continuity::apply(bible,scenes,r).map(|_| ()).map_err(|e| e.to_string())
+            ).await.map_err(classify_llm_error)?;
+            serde_json::to_string(&review).map_err(|e| JobError::Permanent(e.to_string()))
+        }
+    }).await.map_err(anyhow::Error::msg)?;
+    let review: ChapterReview=serde_json::from_str(&outcome.json)?;
+    let corrected=continuity::apply(&bible,&scenes,&review)?;
+    let regions=list_chapter_text_regions(pool,chapter_id).await?;
+    let mut tx=pool.begin().await?;
+    for patch in &review.corrections {
+        let scene=scenes.iter().find(|s|s.panel_id==patch.panel_id).unwrap();
+        for speaker in &patch.speakers {
+            let dialogue=&scene.dialogues[speaker.dialogue_index];
+            let matching:Vec<_>=regions.iter().filter(|r|
+                !r.delivery_edited && r.panel_id.as_deref()==Some(scene.panel_id.as_str())
+                && (dialogue.region_id.as_deref()==Some(r.id.as_str())
+                    || crate::ai::character_guard::normalize_name(&dialogue.text_original)
+                        ==crate::ai::character_guard::normalize_name(&r.src_text))
+            ).collect();
+            if matching.len()!=1 { continue; }
+            let target=speaker.speaker.as_deref().and_then(|s|bible.resolve_name(s)).and_then(|c|c.id.as_deref());
+            if speaker.speaker.is_some() && target.is_none() { continue; }
+            sqlx::query("UPDATE text_regions SET speaker_id=? WHERE id=? AND delivery_edited=0 AND speaker_id IS NOT ?")
+                .bind(target).bind(&matching[0].id).bind(target).execute(&mut *tx).await?;
+        }
+    }
+    tx.commit().await?;
+    write_atomic(&scenes_path,serde_json::to_string_pretty(&corrected)?.as_bytes())?;
+    write_atomic(&chapter_dir.join("ai/continuity_review.json"),outcome.json.as_bytes())?;
+    write_atomic(&cache_path, json!({
+        "fingerprint":review_fingerprint,"input_hash":source_hash,
+        "output_hash":sha256_hex(serde_json::to_string(&corrected)?.as_bytes())
+    }).to_string().as_bytes())?;
+    if !review.corrections.is_empty() {
+        let _=engine.mark_downstream_stale(chapter_id,PipelineStep::VisionScene).await;
+    }
+    tracing::info!(%chapter_id, corrections=review.corrections.len(), uncertainties=?review.uncertainties,
+        "Đã đối chiếu danh tính và trạng thái xuyên suốt chương");
+    Ok(())
+}
+
 /// Step 6: Translates unedited dialogue lines using series glossary & character context.
 /// Sends one page per request and saves each page as soon as it returns.
 pub async fn run_translate_chapter(
@@ -1247,22 +1429,13 @@ pub async fn run_vision_translate_chapter(
     chapter_id: &str,
     mode: RunMode,
 ) -> Result<Vec<TextRegionRecord>> {
-    // In Agent Handoff mode, finish Vision completely first so all visual exclusions and
-    // chapter_confirmed_characters are settled before emitting a single clean round of Translate requests.
-    if crate::ai::handoff::is_active() {
+    // When a novel is supplied, resolve the entire visual cast before translating.
+    // Concurrent arrivals otherwise make previous scenes disappear from some requests.
+    if crate::ai::handoff::is_active() || !crate::story_memory::novel_plot(pool, chapter_id).await?.is_empty() {
         vision_chapter(pool, ws, engine, chapter_id, mode, None).await?;
-        translate_chapter(pool, ws, engine, chapter_id, mode, None).await?;
-        reconcile_chapter_characters(
-            pool,
-            ws,
-            &updated_series_id(pool, chapter_id).await?,
-            chapter_id,
-        )
-        .await?;
-        let updated = list_chapter_text_regions(pool, chapter_id).await?;
-        save_translation_file(pool, ws, chapter_id, &updated).await?;
-        crate::story_memory::update_after_translation(pool, ws, engine, chapter_id).await;
-        return Ok(updated);
+        review_chapter_continuity(pool, ws, engine, chapter_id).await?;
+        // translate_chapter already reconciles, saves and updates memory in whole-chapter mode.
+        return translate_chapter(pool, ws, engine, chapter_id, mode, None).await;
     }
 
     let apply = Mutex::new(());
@@ -1338,7 +1511,7 @@ pub async fn run_vision_translate_chapter(
         .await?;
     updated = list_chapter_text_regions(pool, chapter_id).await?;
     save_translation_file(pool, ws, chapter_id, &updated).await?;
-    crate::story_memory::update_after_translation(pool, ws, engine, chapter_id).await;
+    crate::story_memory::update_after_translation(pool, ws, engine, chapter_id).await?;
     Ok(updated)
 }
 
@@ -1425,6 +1598,8 @@ async fn translate_chapter(
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
+    let mut continuity = continuity;
+    continuity["chapter_state"] = chapter_state_notes(&chapter_dir);
     let chapter_confirmed_cast = bible.chapter_confirmed_cast(&scenes, &regions, true);
     let chapter_confirmed_refs = bible.chapter_confirmed_refs(&scenes, &regions);
     // While Vision runs, pages keep dropping out of the story, so a single page is numbered
@@ -1470,7 +1645,7 @@ async fn translate_chapter(
         return Ok(Vec::new());
     }
     if units.is_empty() {
-        crate::story_memory::update_after_translation(pool, ws, engine, chapter_id).await;
+        crate::story_memory::update_after_translation(pool, ws, engine, chapter_id).await?;
         return Ok(regions);
     }
 
@@ -1580,19 +1755,26 @@ async fn translate_chapter(
             .filter(|s| panel_ids.contains(&&s.panel_id) || page_ids.contains(&&s.panel_id))
             .map(|s| lean_scene(s, &speaker_names))
             .collect();
+        let mut adjacent_scenes = Vec::new();
+        if only.is_none() {
+            let targets = |s: &ScenePanelSummary| panel_ids.contains(&&s.panel_id) || page_ids.contains(&&s.panel_id);
+            if let (Some(first), Some(last)) = (scenes.iter().position(targets), scenes.iter().rposition(targets)) {
+                for (side, window) in [
+                    ("before", &scenes[first.saturating_sub(3)..first]),
+                    ("after", &scenes[last+1..(last+3).min(scenes.len())]),
+                ] {
+                    for scene in window {
+                        adjacent_scenes.push(json!({"side":side,"scene":lean_scene(scene, &speaker_names)}));
+                    }
+                }
+            }
+        }
         if for_cache {
-            let cache_continuity = if crate::ai::handoff::is_active() {
-                json!({
-                    "project": crate::project::ai_context(&series),
-                    "glossary": &series.glossary_json,
-                })
-            } else {
-                cache_context.clone()
-            };
+            let cache_continuity = cache_context.clone();
             return json!({
                 "project": crate::project::ai_context(&series),
                 "continuity": cache_continuity,
-                "scenes": batch_scenes,
+                "scenes": batch_scenes, "adjacent_scenes": adjacent_scenes,
                 "nearby_dialogues": nearby,
                 "items": lines
                     .iter()
@@ -1633,7 +1815,7 @@ async fn translate_chapter(
             "continuity": &continuity,
             "active_cast_dossier": active_cast_dossier,
             "chapter_confirmed_characters": &chapter_confirmed_cast,
-            "scenes": batch_scenes,
+            "scenes": batch_scenes, "adjacent_scenes": adjacent_scenes,
             "nearby_dialogues": nearby,
             "items": lines
                 .iter()
@@ -1880,7 +2062,7 @@ async fn translate_chapter(
     reconcile_chapter_characters(pool, ws, &series.id, chapter_id).await?;
     let updated = list_chapter_text_regions(pool, chapter_id).await?;
     save_translation_file(pool, ws, chapter_id, &updated).await?;
-    crate::story_memory::update_after_translation(pool, ws, engine, chapter_id).await;
+    crate::story_memory::update_after_translation(pool, ws, engine, chapter_id).await?;
     Ok(updated)
 }
 
@@ -1939,7 +2121,6 @@ pub(crate) async fn run_generate_script_configured(
     let audio_mode = chapter.audio_mode.unwrap_or(series.audio_mode);
     let existing = list_script_segments(pool, chapter_id).await?;
     let mode_changed = chapter.script_audio_mode != audio_mode;
-    let selection_changed = chapter.story_revision != chapter.script_story_revision;
     if crate::project::script_replacement_needs_confirmation(&chapter, audio_mode, &existing)
         && !confirm_mode_change
     {
@@ -1947,6 +2128,17 @@ pub(crate) async fn run_generate_script_configured(
             "Chế độ audio hoặc phần nội dung giữ/bỏ đã thay đổi. Cần xác nhận tạo lại kịch bản và audio, kể cả các đoạn sửa tay."
         ));
     }
+    if !crate::story_memory::novel_plot(pool, chapter_id).await?.is_empty() {
+        review_chapter_continuity(pool, ws, engine, chapter_id).await?;
+        if crate::story_memory::list_memories(pool, &series.id).await?.iter()
+            .any(|m|m.chapter_id==chapter_id && m.stale)
+        {
+            crate::story_memory::update_after_translation(pool,ws,engine,chapter_id).await?;
+        }
+    }
+    let chapter = get_chapter_by_id(pool, chapter_id).await?
+        .ok_or_else(||anyhow!("Không tìm thấy chương."))?;
+    let selection_changed = chapter.story_revision != chapter.script_story_revision;
     let story = crate::story::load_story_material(pool, ws, chapter_id).await?;
     if story.pages.is_empty() {
         return Err(anyhow!(
@@ -2026,6 +2218,10 @@ pub(crate) async fn run_generate_script_configured(
     let continuity =
         crate::story_memory::prompt_context(pool, &series, chapter_id, &memory_hints).await?;
     let mut script_continuity = continuity.clone();
+    let state_dir = ws.ensure_chapter_dirs(&series.slug, &slugify(&chapter.number))?;
+    script_continuity["chapter_state"] = chapter_state_notes(&state_dir);
+    let state_review = std::fs::read_to_string(state_dir.join("ai/continuity_review.json"))
+        .ok().and_then(|raw| serde_json::from_str::<crate::ai::continuity::ChapterReview>(&raw).ok());
     if let Some(arr) = script_continuity["characters"].as_array_mut() {
         for item in arr {
             if let Some(obj) = item.as_object_mut() {
@@ -2239,7 +2435,6 @@ pub(crate) async fn run_generate_script_configured(
         .max(1)
     };
 
-    let handoff_active = crate::ai::handoff::is_active();
     let hash = |u: &PageUnit<String>| {
         let (unit_scenes, lines) = material(u.page_no, u.end_page_no, u.part, &u.items);
         let identity = json!({
@@ -2251,8 +2446,8 @@ pub(crate) async fn run_generate_script_configured(
                 "temperature": profile.temperature,
                 "style": series.style_prompt,
                 "glossary": continuity["glossary"],
-                "characters": if handoff_active { serde_json::Value::Null } else { json!(characters_json) },
-                "previous": if handoff_active { "" } else { prev_text.as_str() },
+                "characters": json!(characters_json),
+                "previous": prev_text.as_str(),
                 // Preserve old per-page cache identities when resuming pre-batching work.
                 "words": if u.end_page_no == u.page_no {
                     ((target_minutes * 155.0).round().max(1.0) as usize * u.items.len() / chapter_panel_ids.len()).max(30)
@@ -2406,6 +2601,7 @@ pub(crate) async fn run_generate_script_configured(
             );
             let system = &system;
             let scenes = &scenes;
+            let state_review = &state_review;
             async move {
                 let recorder = RecordingProvider {
                     inner: provider,
@@ -2485,7 +2681,7 @@ pub(crate) async fn run_generate_script_configured(
                             .map(|s| lean_scene(s, speaker_names))
                             .collect();
                         let payload = format!(
-                            "Bộ truyện: {} (Chương {}). Bạn đang viết lời kể cho trang {}–{} trên tổng {} trang.\n{opening} {ending}\nPhong cách riêng: {}\nĐộ dài mục tiêu cho phần này: khoảng {} từ tiếng Việt. Giữ sát mức độ dài này; gộp các khung liên tiếp vào cùng một đoạn thay vì tách thành nhiều đoạn dài lê thê. Không kéo dài các tình tiết ngắn.\nQUY TẮC VĂN PHONG ĐIỆN ẢNH BẮT BUỘC: kể chuyện nhập tâm giàu hình ảnh, nhịp điệu cuốn hút; TUYỆT ĐỐI CẤM dùng các cụm từ tả tranh máy móc như 'khung hình này', 'ở khung tiếp theo', 'bức tranh cho thấy', 'hai khung đầu không hiển thị'.\nQUY TẮC VĂN THƠ & ĐA DẠNG DIỄN ĐẠT BẮT BUỘC: hành văn giàu chất thơ, hình ảnh và nhạc điệu cổ phong/điện ảnh, kết hợp từ Hán-Việt trang trọng với động từ gợi tả sắc bén và châm biếm thâm thúy; đối chiếu \"Lời kể ngay trước phần này\" để biến hóa linh hoạt cách mở câu, ẩn dụ và từ chuyển cảnh; TUYỆT ĐỐI không lặp từ mở đầu, không lặp tính từ cảm thán và không dùng câu cửa miệng sáo mòn.\nQUY TẮC PHỦ KHUNG BẮT BUỘC: gán ĐẦY ĐỦ mọi panel_id trong danh sách bên dưới, mỗi ID xuất hiện đúng một lần và đúng thứ tự đọc, xuyên suốt các phần tử `segments` (gộp các panel_id liền nhau khi cần).\n`chapter_summary` chỉ tóm tắt diễn biến của riêng phần này trong 1–2 câu tiếng Việt có dấu đầy đủ.\nToàn cảnh mạch truyện chương này (chỉ dùng để tạo Hook mở đầu trúng cao trào và giữ nhịp — chỉ viết lời kể cho các panel_id của phần này): {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory của các chương trước): {}\nHồ sơ BẮT BUỘC của nhân vật đang xuất hiện trong phần này (active_cast_dossier — dùng đúng tên, bộc lộ chính xác 100% tính cách, khẩu khí và xưng hô): {}\nDanh sách nhân vật đã xác nhận trong cả chương (chapter_confirmed_characters): {}\nLời kể ngay trước phần này (kể nối tiếp, không lặp lại): {}\nCảnh ngay trước phần này (để bắt nhịp chuyển cảnh mượt mà khi viết song song, KHÔNG kể lại): {}\nCảnh ngay sau phần này (để khép phần này tự nhiên hướng tới diễn biến kế tiếp, KHÔNG kể lấn sang): {}\nDanh sách panel_id của phần này theo thứ tự đọc: {}\nMô tả cảnh (Vision scenes): {}\nThoại đã dịch chuẩn (Translated dialogues): {}",
+                            "Bộ truyện: {} (Chương {}). Bạn đang viết lời kể cho trang {}–{} trên tổng {} trang.\n{opening} {ending}\nPhong cách riêng: {}\nĐộ dài mục tiêu cho phần này: khoảng {} từ tiếng Việt. Giữ sát mức độ dài này; gộp các khung liên tiếp vào cùng một đoạn thay vì tách thành nhiều đoạn dài lê thê. Không kéo dài các tình tiết ngắn.\nNhịp kể theo cảnh. Kể rõ ai làm gì và vì sao. Giữ một nét thơ ở cảnh tĩnh, chuyển sang câu ngắn khi giao tranh. Chỗ đáng giận hoặc lật kèo thì bình thẳng theo đúng mức chửi thề và cà khịa đã chọn trong phần Ngôn ngữ và giọng điệu. Ưu tiên mức này khi ghi chú văn phong mâu thuẫn. Tránh lặp cách mở câu và câu bình của đoạn trước. Không tả khung tranh hay thao tác đọc ảnh.\nQUY TẮC PHỦ KHUNG BẮT BUỘC: gán ĐẦY ĐỦ mọi panel_id trong danh sách bên dưới, mỗi ID xuất hiện đúng một lần và đúng thứ tự đọc, xuyên suốt các phần tử `segments` (gộp các panel_id liền nhau khi cần).\n`chapter_summary` chỉ tóm tắt diễn biến của riêng phần này trong 1–2 câu tiếng Việt có dấu đầy đủ.\nToàn cảnh mạch truyện chương này (chỉ dùng để tạo Hook mở đầu trúng cao trào và giữ nhịp — chỉ viết lời kể cho các panel_id của phần này): {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory của các chương trước): {}\nHồ sơ BẮT BUỘC của nhân vật đang xuất hiện trong phần này (active_cast_dossier — dùng đúng tên, bộc lộ chính xác 100% tính cách, khẩu khí và xưng hô): {}\nNhân vật dự kiến từ nhận diện toàn chương, cần đối chiếu lại theo từng cảnh (chapter_confirmed_characters): {}\nLời kể ngay trước phần này (kể nối tiếp, không lặp lại): {}\nCảnh ngay trước phần này (để bắt nhịp chuyển cảnh mượt mà khi viết song song, KHÔNG kể lại): {}\nCảnh ngay sau phần này (để khép phần này tự nhiên hướng tới diễn biến kế tiếp, KHÔNG kể lấn sang): {}\nDanh sách panel_id của phần này theo thứ tự đọc: {}\nMô tả cảnh (Vision scenes): {}\nThoại đã dịch (Translated dialogues), kiểm tra lại nhãn người nói theo quan hệ và lời đáp: {}",
                             series.name,
                             chapter.number,
                             unit.page_no,
@@ -2563,7 +2759,7 @@ pub(crate) async fn run_generate_script_configured(
                                 ] {
                                     if lower.contains(cliche) {
                                         return Err(format!(
-                                            "Lời kể chứa cụm tiếng lóng lặp sáo mòn `{cliche}` — hãy viết lại giàu chất văn thơ, đa dạng cách diễn đạt và không dùng câu cửa miệng mạng."
+                                            "Lời kể chứa cụm tiếng lóng lặp sáo mòn `{cliche}` — bỏ câu cửa miệng mạng, giữ nhịp cảnh và độ gắt theo cấu hình."
                                         ));
                                     }
                                 }
@@ -2583,7 +2779,11 @@ pub(crate) async fn run_generate_script_configured(
                             &raw_scenes,
                             &raw_regions,
                             chapter_confirmed_refs,
-                        )
+                        )?;
+                        if let Some(review) = state_review {
+                            crate::ai::continuity::validate_narration(review, scenes, &raw_segs)?;
+                        }
+                        Ok(())
                     },
                 )
                 .await
