@@ -30,7 +30,7 @@ use crate::models::{
 use crate::settings::load_settings;
 use crate::workspace::{Workspace, sha256_hex, write_atomic};
 use anyhow::{Result, anyhow};
-use futures_util::stream::{self, FuturesUnordered, StreamExt};
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -1307,7 +1307,7 @@ fn chapter_state_notes(chapter_dir: &std::path::Path) -> serde_json::Value {
         .unwrap_or(serde_json::Value::Null)
 }
 
-const MAX_CONTINUITY_SHEETS: usize = 4;
+const MAX_CONTINUITY_SHEETS: usize = 5;
 
 fn build_continuity_contact_sheets(
     ws: &Workspace,
@@ -1364,8 +1364,8 @@ fn build_continuity_contact_sheets(
             4
         };
         let rows = chunk.len().div_ceil(cols);
-        let cell_w: u32 = if cols <= 3 { 440 } else { 360 };
-        let cell_h: u32 = if cols <= 3 { 440 } else { 360 };
+        let cell_w: u32 = if cols <= 3 { 480 } else { 420 };
+        let cell_h: u32 = if cols <= 3 { 480 } else { 420 };
         let gap: u32 = 10;
         let canvas_w = (cols as u32) * cell_w + ((cols as u32) + 1) * gap;
         let canvas_h = (rows as u32) * cell_h + ((rows as u32) + 1) * gap;
@@ -1636,8 +1636,9 @@ pub async fn run_translate_chapter(
     translate_chapter(pool, ws, engine, chapter_id, mode, None).await
 }
 
-/// Runs AI Vision and translation together: each page is translated as soon as Vision has
-/// saved it, while other pages are still being analysed.
+/// Runs AI Vision, full-chapter continuity review, and full-chapter translation sequentially so
+/// every series (with or without a novel reference) receives complete cross-panel character names,
+/// physical-state checks, `adjacent_scenes`, and consistent chapter-wide dialogue translations.
 pub async fn run_vision_translate_chapter(
     pool: &SqlitePool,
     ws: &Workspace,
@@ -1645,97 +1646,9 @@ pub async fn run_vision_translate_chapter(
     chapter_id: &str,
     mode: RunMode,
 ) -> Result<Vec<TextRegionRecord>> {
-    // When a novel is supplied, resolve the entire visual cast before translating.
-    // Concurrent arrivals otherwise make previous scenes disappear from some requests.
-    if crate::ai::handoff::is_active() || !crate::story_memory::novel_plot(pool, chapter_id).await?.is_empty() {
-        vision_chapter(pool, ws, engine, chapter_id, mode, None).await?;
-        review_chapter_continuity(pool, ws, engine, chapter_id).await?;
-        // translate_chapter already reconciles, saves and updates memory in whole-chapter mode.
-        return translate_chapter(pool, ws, engine, chapter_id, mode, None).await;
-    }
-
-    let apply = Mutex::new(());
-    let changed = AtomicBool::new(false);
-    let earlier_jobs: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(rowid), 0) FROM jobs")
-        .fetch_one(pool)
-        .await?;
-    let (ready, mut pages) = mpsc::unbounded_channel();
-    let feed = PageFeed {
-        ready,
-        apply: &apply,
-    };
-    // The feed closes when Vision returns, which tells the translator to finish.
-    let vision = vision_chapter(pool, ws, engine, chapter_id, mode, Some(feed));
-    let translator = async {
-        let mut running = FuturesUnordered::new();
-        let mut open = true;
-        let mut errors = Vec::new();
-        while open || !running.is_empty() {
-            tokio::select! {
-                next = pages.recv(), if open => match next {
-                    Some((page_id, mut fresh)) => {
-                        let mut page_ids = vec![page_id];
-                        while page_ids.len() < 4 {
-                            let Ok((id, new)) = pages.try_recv() else { break; };
-                            page_ids.push(id);
-                            fresh |= new;
-                        }
-                        let page = OnePage { page_ids, fresh, apply: &apply, changed: &changed };
-                        running.push(translate_chapter(
-                            pool, ws, engine, chapter_id, mode, Some(page),
-                        ));
-                    }
-                    None => open = false,
-                },
-                Some(result) = running.next(), if !running.is_empty() => {
-                    if let Err(error) = result {
-                        errors.push(error.to_string());
-                    }
-                }
-            }
-        }
-        errors
-    };
-    let (analysed, errors) = tokio::join!(vision, translator);
-    // A page that Vision excludes later marks every translation stale. Those made in this run
-    // belong to pages that did not change, so they remain current.
-    sqlx::query(
-        "UPDATE jobs SET status = 'succeeded' WHERE rowid > ? AND chapter_id = ? AND step = ? AND status = 'stale'",
-    )
-    .bind(earlier_jobs)
-    .bind(chapter_id)
-    .bind(PipelineStep::Translate.as_str())
-    .execute(pool)
-    .await?;
-
-    let mut updated = list_chapter_text_regions(pool, chapter_id).await?;
-    save_translation_file(pool, ws, chapter_id, &updated).await?;
-    if changed.load(Ordering::Relaxed) {
-        let _ = engine
-            .mark_downstream_stale(chapter_id, PipelineStep::Translate)
-            .await;
-    }
-    analysed?;
-    if !errors.is_empty() {
-        return Err(anyhow!(
-            "Hiểu ảnh xong nhưng {} trang dịch lỗi:\n{}\nBấm “Dịch phần thiếu” để làm tiếp.",
-            errors.len(),
-            errors.join("\n")
-        ));
-    }
-    reconcile_chapter_characters(pool, ws, &updated_series_id(pool, chapter_id).await?, chapter_id)
-        .await?;
-    updated = list_chapter_text_regions(pool, chapter_id).await?;
-    save_translation_file(pool, ws, chapter_id, &updated).await?;
-    crate::story_memory::update_after_translation(pool, ws, engine, chapter_id).await?;
-    Ok(updated)
-}
-
-async fn updated_series_id(pool: &SqlitePool, chapter_id: &str) -> Result<String> {
-    let chapter = get_chapter_by_id(pool, chapter_id)
-        .await?
-        .ok_or_else(|| anyhow!("Chapter not found: {chapter_id}"))?;
-    Ok(chapter.series_id)
+    vision_chapter(pool, ws, engine, chapter_id, mode, None).await?;
+    review_chapter_continuity(pool, ws, engine, chapter_id).await?;
+    translate_chapter(pool, ws, engine, chapter_id, mode, None).await
 }
 
 /// Translation of a small ready batch, made while Vision is still running.
@@ -1990,6 +1903,7 @@ async fn translate_chapter(
             return json!({
                 "project": crate::project::ai_context(&series),
                 "continuity": cache_continuity,
+                "continuity_notes": &continuity["chapter_state"],
                 "scenes": batch_scenes, "adjacent_scenes": adjacent_scenes,
                 "nearby_dialogues": nearby,
                 "items": lines
@@ -2029,6 +1943,7 @@ async fn translate_chapter(
         json!({
             "project": crate::project::ai_context(&series),
             "continuity": &continuity,
+            "continuity_notes": &continuity["chapter_state"],
             "active_cast_dossier": active_cast_dossier,
             "chapter_confirmed_characters": &chapter_confirmed_cast,
             "scenes": batch_scenes, "adjacent_scenes": adjacent_scenes,
@@ -2897,7 +2812,7 @@ pub(crate) async fn run_generate_script_configured(
                             .map(|s| lean_scene(s, speaker_names))
                             .collect();
                         let payload = format!(
-                            "Bộ truyện: {} (Chương {}). Bạn đang viết lời kể cho trang {}–{} trên tổng {} trang.\n{opening} {ending}\nPhong cách riêng: {}\nĐộ dài mục tiêu cho phần này: khoảng {} từ tiếng Việt. Giữ sát mức độ dài này; gộp các khung liên tiếp vào cùng một đoạn thay vì tách thành nhiều đoạn dài lê thê. Không kéo dài các tình tiết ngắn.\nNhịp kể theo cảnh. Kể rõ ai làm gì và vì sao. Giữ một nét thơ ở cảnh tĩnh, chuyển sang câu ngắn khi giao tranh. Chỗ đáng giận hoặc lật kèo thì bình thẳng theo đúng mức chửi thề và cà khịa đã chọn trong phần Ngôn ngữ và giọng điệu. Ưu tiên mức này khi ghi chú văn phong mâu thuẫn. Tránh lặp cách mở câu và câu bình của đoạn trước. Không tả khung tranh hay thao tác đọc ảnh.\nQUY TẮC PHỦ KHUNG BẮT BUỘC: gán ĐẦY ĐỦ mọi panel_id trong danh sách bên dưới, mỗi ID xuất hiện đúng một lần và đúng thứ tự đọc, xuyên suốt các phần tử `segments` (gộp các panel_id liền nhau khi cần).\n`chapter_summary` chỉ tóm tắt diễn biến của riêng phần này trong 1–2 câu tiếng Việt có dấu đầy đủ.\nToàn cảnh mạch truyện chương này (chỉ dùng để tạo Hook mở đầu trúng cao trào và giữ nhịp — chỉ viết lời kể cho các panel_id của phần này): {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory của các chương trước): {}\nHồ sơ BẮT BUỘC của nhân vật đang xuất hiện trong phần này (active_cast_dossier — dùng đúng tên, bộc lộ chính xác 100% tính cách, khẩu khí và xưng hô): {}\nNhân vật dự kiến từ nhận diện toàn chương, cần đối chiếu lại theo từng cảnh (chapter_confirmed_characters): {}\nLời kể ngay trước phần này (kể nối tiếp, không lặp lại): {}\nCảnh ngay trước phần này (để bắt nhịp chuyển cảnh mượt mà khi viết song song, KHÔNG kể lại): {}\nCảnh ngay sau phần này (để khép phần này tự nhiên hướng tới diễn biến kế tiếp, KHÔNG kể lấn sang): {}\nDanh sách panel_id của phần này theo thứ tự đọc: {}\nMô tả cảnh (Vision scenes): {}\nThoại đã dịch (Translated dialogues), kiểm tra lại nhãn người nói theo quan hệ và lời đáp: {}",
+                            "Bộ truyện: {} (Chương {}). Bạn đang viết lời kể cho trang {}–{} trên tổng {} trang.\n{opening} {ending}\nPhong cách riêng: {}\nĐộ dài mục tiêu cho phần này: khoảng {} từ tiếng Việt. Giữ sát mức độ dài này; gộp các khung liên tiếp vào cùng một đoạn thay vì tách thành nhiều đoạn dài lê thê. Không kéo dài các tình tiết ngắn.\nNhịp kể theo cảnh. Kể rõ ai làm gì và vì sao. Giữ một nét thơ ở cảnh tĩnh, chuyển sang câu ngắn khi giao tranh. Khi gặp pha gáy sớm, phản bội hay lật kèo, lột tả sự trớ trêu tự nhiên hòa thẳng vào mạch kể theo đúng mức độ gắt đã chọn; TUYỆT ĐỐI không viết chữ meta kiểu 'Người kể bình', 'Câu bình', 'lời bình', không chép lại mô tả bố cục tranh ('Cận mặt', 'Trên nền trắng', 'Khung chữ', 'Bong bóng thoại') và không tả thao tác đọc ảnh. Tránh lặp cách mở câu và cấu trúc chốt đoạn của đoạn trước.\nNếu hai khung liên tiếp do cắt trang bị lặp cùng một câu thoại hoặc cùng một hành động, gộp tự nhiên thành một nhịp kể cho cả hai `panel_id`, tuyệt đối không kể lặp lại như hai sự việc riêng.\nQUY TẮC PHỦ KHUNG BẮT BUỘC: gán ĐẦY ĐỦ mọi panel_id trong danh sách bên dưới, mỗi ID xuất hiện đúng một lần và đúng thứ tự đọc, xuyên suốt các phần tử `segments` (gộp các panel_id liền nhau khi cần).\n`chapter_summary` chỉ tóm tắt diễn biến của riêng phần này trong 1–2 câu tiếng Việt có dấu đầy đủ.\nToàn cảnh mạch truyện chương này (chỉ dùng để tạo Hook mở đầu trúng cao trào và giữ nhịp — chỉ viết lời kể cho các panel_id của phần này): {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory của các chương trước, và chapter_state từ kiểm chứng toàn chương): {}\nHồ sơ BẮT BUỘC của nhân vật đang xuất hiện trong phần này (active_cast_dossier — dùng đúng tên, bộc lộ chính xác 100% tính cách, khẩu khí và xưng hô): {}\nNhân vật dự kiến từ nhận diện toàn chương, cần đối chiếu lại theo từng cảnh (chapter_confirmed_characters): {}\nLời kể ngay trước phần này (kể nối tiếp, không lặp lại): {}\nCảnh ngay trước phần này (để bắt nhịp chuyển cảnh mượt mà khi viết song song, KHÔNG kể lại): {}\nCảnh ngay sau phần này (để khép phần này tự nhiên hướng tới diễn biến kế tiếp, KHÔNG kể lấn sang): {}\nDanh sách panel_id của phần này theo thứ tự đọc: {}\nMô tả cảnh (Vision scenes): {}\nThoại đã dịch (Translated dialogues), kiểm tra lại nhãn người nói theo quan hệ và lời đáp: {}",
                             series.name,
                             chapter.number,
                             unit.page_no,
@@ -2956,6 +2871,14 @@ pub(crate) async fn run_generate_script_configured(
                                 "bức tranh cho thấy",
                                 "hai khung đầu không hiển thị",
                                 "không hiển thị nội dung",
+                                "người kể bình",
+                                "câu bình ",
+                                "câu bình:",
+                                "trên nền trắng",
+                                "khung chữ suy tư",
+                                "khung chữ trên nền",
+                                "bong bóng thoại",
+                                "cận mặt ",
                             ] {
                                 if lower.contains(banned) {
                                     return Err(format!(

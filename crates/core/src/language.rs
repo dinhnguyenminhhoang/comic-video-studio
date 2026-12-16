@@ -114,8 +114,8 @@ pub fn instructions(style: &LanguageStyle, task: WritingTask) -> Option<String> 
     }
     let mut rules = Vec::new();
     rules.push(match task {
-        WritingTask::Translation => "Chỉ đổi CÁCH NÓI của câu dịch: giữ đúng nghĩa, không thêm sự kiện hay lời bình. Mức độ suồng sã phải hợp tính cách, tuổi và vai vế người nói; nhân vật trang nghiêm hoặc trẻ em nói nhẹ hơn hẳn. Tính cách (`personality`), kiểu nói (`speech_style`) và xưng hô gốc của từng nhân vật được ưu tiên tuyệt đối hơn tiếng lóng, giọng cà khịa hay chửi thề. SFX không áp dụng.",
-        WritingTask::Narration => "Áp dụng cho lời kể trong `segments`. `chapter_summary` phải viết trung tính, đầy đủ chữ, không từ lóng và không từ tục. Giọng cà khịa hoặc tiếng lóng chỉ dành cho lời bình của người kể, TUYỆT ĐỐI không làm méo mó tính cách, thái độ, cách xưng hô hay tên gọi chuẩn của từng nhân vật.",
+        WritingTask::Translation => "BẮT BUỘC dịch ĐỦ Ý và SÁT NGHĨA câu gốc (đủ chủ ngữ, vị ngữ, điều kiện, sắc thái khẳng/phủ định), không tóm tắt lược vế, không thêm sự kiện hay lời bình. Mức độ suồng sã chỉ dùng khi hợp tính cách, tuổi và vai vế người nói; nhân vật trang nghiêm hoặc trẻ em nói nhẹ hơn hẳn. Tính cách (`personality`), kiểu nói (`speech_style`) và xưng hô gốc (`pronouns`) được ưu tiên tuyệt đối hơn tiếng lóng, giọng cà khịa hay chửi thề. Giữ nhất quán thuật ngữ hệ thống/chiêu thức suốt chương. SFX và chú thích nhóm dịch (`TL/N:`) không áp dụng.",
+        WritingTask::Narration => "Áp dụng cho lời kể trong `segments`. `chapter_summary` phải viết trung tính, đầy đủ chữ, không từ lóng và không từ tục. Giọng cà khịa hoặc tiếng lóng chỉ dành cho giọng kể tự nhiên khi hợp cảnh, TUYỆT ĐỐI không làm méo mó tính cách, thái độ, cách xưng hô hay tên gọi chuẩn của từng nhân vật, và TUYỆT ĐỐI không viết chữ meta như 'Người kể bình', 'Câu bình'.",
     }.to_string());
     if let Some(rule) = region_rule(style.region) {
         rules.push(rule.to_string());
@@ -131,7 +131,7 @@ pub fn instructions(style: &LanguageStyle, task: WritingTask) -> Option<String> 
     }
     match (task, style.profanity) {
         (WritingTask::Narration, 3) => rules.push(
-            "Chửi thề mức 3 – NẶNG ĐÔ. Khi có cảnh phản bội trắng trợn, bắt nạt kẻ yếu, gáy sớm rồi bị quật ngược hoặc một cú thoát chết khó tin, chọn khoảnh khắc đắt nhất và chốt bằng một câu bình ngắn, có từ chửi thẳng, tự nhiên như “đéo”, “mẹ kiếp”, “khốn nạn”. Cho thấy hành động và hậu quả trước để câu bình có điểm rơi. Nhắm đúng hành vi hoặc sự trớ trêu. Không nói giảm, không che chữ bằng ký hiệu, không chép lại ví dụ hay lặp một kiểu chửi. Đây là giọng người kể, không gán thành thoại nhân vật. Cảnh yên bình, giải thích, mất mát hay chia ly thì để câu chuyện tự nói, không cố chửi cho đủ lượt.".into()
+            "Chửi thề mức 3 – NẶNG ĐÔ. Chỉ dùng khi thật sự đúng khoảnh khắc phản bội trắng trợn, bắt nạt kẻ yếu, gáy sớm rồi bị quật ngược hoặc một cú thoát chết khó tin: lột tả hành động và hậu quả trước rồi mới buông một câu gọn, gắt tự nhiên (như “đéo”, “mẹ kiếp”, “khốn nạn”) hòa vào giọng kể — không nói giảm hay che chữ, không lặp kiểu chửi, không gán vào thoại nhân vật. TUYỆT ĐỐI không nhét từ tục vào cảnh hồi tưởng cảm động, cảnh đối thoại gia đình/thầy trò nghiêm túc, cảnh giải thích hay mất mát; không ép cho đủ lượt và không viết chữ meta kiểu 'Người kể bình', 'Câu bình'.".into()
         ),
         (WritingTask::Narration, 2) => rules.push(
             "Chửi thề mức VỪA. Khi gặp hành động đáng giận hay cú lật kèo, dùng lời bình gắt vừa đủ như “mẹ nó” hoặc “khốn nạn”. Giữ khoảng lặng cho cảnh buồn và đoạn giải thích.".into()
@@ -142,7 +142,7 @@ pub fn instructions(style: &LanguageStyle, task: WritingTask) -> Option<String> 
         (_, 1) => rules.push("Chửi thề mức NHẸ. Chỉ cảm thán như “trời đất ơi”, “má ơi”, không chửi thẳng mặt.".into()),
         _ => rules.push("Không chửi thề, không từ tục.".into()),
     }
-    rules.push(if style.teencode {
+    rules.push(if style.teencode && task == WritingTask::Narration {
         let allowed = SPOKEN_ABBREVIATIONS
             .iter()
             // Swear abbreviations are only offered when swearing is allowed.
@@ -150,9 +150,9 @@ pub fn instructions(style: &LanguageStyle, task: WritingTask) -> Option<String> 
             .map(|(short, _)| *short)
             .collect::<Vec<_>>()
             .join(", ");
-        format!("Viết kiểu teencode vừa phải để phụ đề có chất mạng. Chỉ dùng các chữ viết tắt sau để giọng đọc phát âm đúng: {allowed}. Không viết tắt tên nhân vật và thuật ngữ. Mọi từ khác vẫn bắt buộc viết tiếng Việt có dấu đầy đủ và đúng chính tả; tuyệt đối không viết tiếng Việt không dấu hoặc gõ lỗi Telex.")
+        format!("Viết kiểu teencode vừa phải để phụ đề lời kể có chất mạng. Chỉ dùng các chữ viết tắt sau để giọng đọc phát âm đúng: {allowed}. Không viết tắt tên nhân vật và thuật ngữ. Mọi từ khác vẫn bắt buộc viết tiếng Việt có dấu đầy đủ và đúng chính tả; tuyệt đối không viết tiếng Việt không dấu hoặc gõ lỗi Telex.")
     } else {
-        "Viết đầy đủ chữ để giọng đọc phát âm đúng, không teencode, không viết tắt kiểu vl, đm, ko, đc.".into()
+        "Viết đầy đủ chữ tiếng Việt có dấu (như `không`, `được`, `cũng`, `trước`) để giọng đọc phát âm chuẩn và giữ đúng nghĩa gốc, không teencode, không viết tắt kiểu vl, đm, ko, đc.".into()
     });
     let phrases = style
         .phrases
@@ -306,5 +306,9 @@ mod tests {
         };
         let rules = spoken_rules(&style, &[], &[]);
         assert!(rules.iter().any(|r| r.written == "ko" && r.spoken == "không"));
+        let translation = system_prompt("", &style, WritingTask::Translation);
+        assert!(translation.contains("không teencode"));
+        let narration = system_prompt("", &style, WritingTask::Narration);
+        assert!(narration.contains("Viết kiểu teencode"));
     }
 }

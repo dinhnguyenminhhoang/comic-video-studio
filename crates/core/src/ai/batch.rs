@@ -12,10 +12,10 @@ use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-/// Panels (images) per vision request when calling HTTP proxies. Kept at <= 4 because many
-/// OpenAI-compatible / Codex vision proxies silently drop the oldest image (`[image omitted]`)
-/// once a message exceeds 5 images.
-pub const VISION_PANELS_PER_REQUEST: usize = 4;
+/// Panels (images) per vision request when calling HTTP proxies. Kept at 3 so with up to 2
+/// preceding neighbor panels (`vision_neighbors`) every request stays <= 5 images, preventing
+/// OpenAI-compatible / Codex proxies from silently dropping the oldest image (`[image omitted]`).
+pub const VISION_PANELS_PER_REQUEST: usize = 3;
 /// Panels (images) per vision request in local Agent Handoff mode: 8 panels keeps razor-sharp
 /// visual attention on every speech bubble and facial expression while parallel subagents handle throughput.
 pub const HANDOFF_VISION_PANELS_PER_REQUEST: usize = 8;
