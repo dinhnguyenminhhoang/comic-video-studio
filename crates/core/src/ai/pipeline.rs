@@ -928,7 +928,7 @@ async fn vision_chapter(
             .join("|");
         let hash = sha256_hex(
             format!(
-                "vision-cache.v3|{}|{}|{}|{}|{}|{cache_context}|{identity}",
+                "vision-cache.v4|{}|{}|{}|{}|{}|{cache_context}|{identity}",
                 provider.cache_identity(),
                 profile.model,
                 profile.temperature,
@@ -998,26 +998,19 @@ async fn vision_chapter(
                     |chunk, _done| {
                         let mut parts = vec![ContentPart {
                             text: Some(format!(
-                                "Bộ truyện: {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory): {}\n\nDưới đây là {} khung cần phân tích. Mỗi khung gồm một dòng thông tin, rồi đến ảnh của khung đó. Mảng `panels` phải có đúng {} phần tử, theo đúng thứ tự này. scene_summary dưới 40 từ.",
-                                series.name, char_context, chunk.len(), chunk.len()
+                                "Bộ truyện: {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory): {}\n\nDưới đây là {} khung cần phân tích (được gửi TRƯỚC TIÊN theo đúng thứ tự #1..#{}). Mảng `panels` phải có đúng {} phần tử tương ứng đúng các `panel_id` này, theo đúng thứ tự từ #1 đến #{}. `scene_summary` dưới 40 từ. Các ảnh tham chiếu phụ đứng ở CUỐI (nếu có) TUYỆT ĐỐI không xuất vào `panels`.",
+                                series.name, char_context, chunk.len(), chunk.len(), chunk.len(), chunk.len()
                             )),
                             image_path: None,
                         }];
-                        for neighbor in vision_neighbors(sequence, chunk) {
-                            parts.push(ContentPart {
-                                text: Some("ẢNH THAM CHIẾU TRƯỚC LÔ. Chỉ đối chiếu nhân vật, không xuất panel hay chép thoại của ảnh này.".into()),
-                                image_path: None,
-                            });
-                            parts.push(ContentPart {
-                                text: None,
-                                image_path: Some(neighbor.crop_path.clone()),
-                            });
-                        }
-                        for item in chunk {
+                        for (idx, item) in chunk.iter().enumerate() {
                             parts.push(ContentPart {
                                 text: Some(format!(
-                                    "panel_id: {} | Vùng chữ có sẵn: {}",
-                                    item.panel_id, item.ocr_desc
+                                    "KHUNG CẦN PHÂN TÍCH #{}/{} | panel_id: {} | Vùng chữ có sẵn: {}",
+                                    idx + 1,
+                                    chunk.len(),
+                                    item.panel_id,
+                                    item.ocr_desc
                                 )),
                                 image_path: None,
                             });
@@ -1025,6 +1018,27 @@ async fn vision_chapter(
                                 text: None,
                                 image_path: Some(item.crop_path.clone()),
                             });
+                        }
+                        let neighbors = vision_neighbors(sequence, chunk);
+                        if !neighbors.is_empty() {
+                            parts.push(ContentPart {
+                                text: Some("CÁC ẢNH THAM CHIẾU PHỤ BÊN DƯỚI nằm ngay trước khung #1. CHỈ dùng để đối chiếu nhân vật/mạch cảnh, TUYỆT ĐỐI KHÔNG xuất panel hay chép thoại của ảnh tham chiếu vào `panels`.".into()),
+                                image_path: None,
+                            });
+                            for (n_idx, neighbor) in neighbors.iter().enumerate() {
+                                parts.push(ContentPart {
+                                    text: Some(format!(
+                                        "ẢNH THAM CHIẾU PHỤ #{} (nằm trước khung #1 — KHÔNG XUẤT): Vùng chữ: {}",
+                                        n_idx + 1,
+                                        neighbor.ocr_desc
+                                    )),
+                                    image_path: None,
+                                });
+                                parts.push(ContentPart {
+                                    text: None,
+                                    image_path: Some(neighbor.crop_path.clone()),
+                                });
+                            }
                         }
                         let chunk_sig = sha256_hex(
                             chunk

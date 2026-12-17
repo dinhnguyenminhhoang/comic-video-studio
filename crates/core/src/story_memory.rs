@@ -1466,6 +1466,12 @@ pub async fn prompt_context(
                         .or_else(|| (!vname_str.trim().is_empty()).then(|| find_folded_char_index(&folded_chars, vname_str)).flatten())
                         .map(|idx| &folded_chars[idx].mem)
                 });
+            let desc_raw = item["description"].as_str().unwrap_or_default().trim().to_string();
+            let manual_app = desc_raw
+                .find("Ngoại hình:")
+                .or_else(|| desc_raw.find("ngoại hình:"))
+                .map(|pos| desc_raw[pos..].trim().to_string())
+                .filter(|s| !s.is_empty());
             if let Some(mc) = mc {
                 let name_key = item["name"].as_str().map(key).unwrap_or_default();
                 let vname_key = item["vietnamese_name"].as_str().map(key).unwrap_or_default();
@@ -1484,14 +1490,23 @@ pub async fn prompt_context(
                         }
                     }
                 }
-                if !mc.appearance.trim().is_empty() {
-                    let desc = item["description"].as_str().unwrap_or_default().trim();
-                    let merged_app = if !desc.is_empty() && desc != "Nhân vật do AI nhận diện từ nội dung truyện." {
-                        crate::ai::character_guard::merge_trait_text(desc, &mc.appearance, 280)
-                    } else {
-                        short(&mc.appearance, 280)
+                if !mc.appearance.trim().is_empty() || manual_app.is_some() {
+                    let seed_app = manual_app.as_deref().or_else(|| {
+                        (!desc_raw.is_empty()
+                            && desc_raw != "Nhân vật do AI nhận diện từ nội dung truyện.")
+                        .then_some(desc_raw.as_str())
+                    });
+                    let merged_app = match (seed_app, mc.appearance.trim().is_empty()) {
+                        (Some(seed), false) => {
+                            crate::ai::character_guard::merge_trait_text(seed, &mc.appearance, 320)
+                        }
+                        (Some(seed), true) => short(seed, 320),
+                        (None, false) => short(&mc.appearance, 320),
+                        (None, true) => String::new(),
                     };
-                    item["appearance"] = json!(merged_app);
+                    if !merged_app.is_empty() {
+                        item["appearance"] = json!(merged_app);
+                    }
                 }
                 if !mc.personality.trim().is_empty() {
                     let manual = item["personality"].as_str().unwrap_or_default().trim();
