@@ -1,8 +1,9 @@
 use crate::ai::batch::{
     HANDOFF_SCRIPT_PANELS_PER_REQUEST, HANDOFF_TRANSLATE_LINES_PER_REQUEST,
     HANDOFF_VISION_PANELS_PER_REQUEST, MAX_OUTPUT_TOKENS, PageUnit, RecordingProvider,
-    SCRIPT_PANELS_PER_REQUEST, TRANSLATE_LINES_PER_REQUEST, VISION_PANELS_PER_REQUEST,
-    assign_panel_coverage, assign_region_panel, generate_split_checked, narration_word_budget,
+    SCRIPT_PANELS_PER_REQUEST, ScriptFallbackReason, TRANSLATE_LINES_PER_REQUEST,
+    VISION_PANELS_PER_REQUEST, assign_panel_coverage, assign_region_panel,
+    generate_script_split_checked, generate_split_checked, narration_word_budget,
     pack_missing_units, page_units, proportional_words, relative_box,
 };
 use crate::ai::pricing::estimate_cost_usd;
@@ -87,24 +88,7 @@ pub(crate) fn classify_llm_error(err: anyhow::Error) -> JobError {
 
 #[derive(Debug, Deserialize, Serialize)]
 struct VisionBatchOutput {
-    #[serde(deserialize_with = "explained_panels")]
     panels: Vec<AnalyzedScenePanel>,
-}
-
-/// Single panels that were excluded without a reason are asked for again on their own. When
-/// the answer holds nothing else, it is refused as a whole so that it can be corrected.
-fn explained_panels<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<AnalyzedScenePanel>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let panels = Vec::<AnalyzedScenePanel>::deserialize(deserializer)?;
-    let unexplained = |p: &AnalyzedScenePanel| !p.is_story && p.skip_reason.trim().is_empty();
-    if !panels.is_empty() && panels.iter().all(unexplained) {
-        return Err(serde::de::Error::missing_field("skip_reason"));
-    }
-    Ok(panels)
 }
 
 /// Require an explicit keep/skip decision in new AI responses while allowing old scene files.
@@ -193,12 +177,212 @@ fn usable_scene(
     emotion: &str,
     dialogues: &[crate::models::SceneDialogue],
 ) -> bool {
-    !scene_image_was_omitted(scene_summary, skip_reason)
-        && (is_story || !skip_reason.trim().is_empty())
-        && dialogues.iter().all(|d| {
-            (!d.emotion.trim().is_empty() || !emotion.trim().is_empty())
-                && ["dialogue", "narration", "sfx"].contains(&d.text_kind.as_str())
+    scene_rejection(scene_summary, is_story, skip_reason, emotion, dialogues).is_none()
+}
+
+fn scene_rejection(
+    summary: &str,
+    is_story: bool,
+    skip_reason: &str,
+    emotion: &str,
+    dialogues: &[crate::models::SceneDialogue],
+) -> Option<&'static str> {
+    if scene_image_was_omitted(summary, skip_reason) {
+        return Some("image_omitted");
+    }
+    if !is_story && skip_reason.trim().is_empty() {
+        return Some("missing_skip_reason");
+    }
+    for line in dialogues {
+        if line.emotion.trim().is_empty() && emotion.trim().is_empty() {
+            return Some("missing_emotion");
+        }
+        if !["dialogue", "narration", "sfx"].contains(&line.text_kind.as_str()) {
+            return Some("invalid_text_kind");
+        }
+    }
+    None
+}
+
+fn missing_vision_panels(
+    chunk: &[VisionItem],
+    output: &mut VisionBatchOutput,
+    job_id: &str,
+    model: &str,
+    bible: &crate::ai::character_guard::CharacterBible,
+) -> Vec<VisionItem> {
+    let returned = output.panels.len();
+    let mut rejected = HashMap::new();
+    let mut accepted = std::collections::HashSet::new();
+    output.panels.retain(|p| {
+        if !chunk.iter().any(|item| item.panel_id == p.panel_id) || accepted.contains(&p.panel_id) {
+            return false;
+        }
+        let reason = scene_rejection(
+            &p.scene_summary,
+            p.is_story,
+            &p.skip_reason,
+            &p.emotion,
+            &p.dialogues,
+        )
+        .or_else(|| {
+            check_vision_content(p, bible)
+                .err()
+                .map(|(reason, _)| reason)
+        });
+        if let Some(reason) = reason {
+            rejected.insert(p.panel_id.clone(), reason);
+            return false;
+        }
+        accepted.insert(p.panel_id.clone())
+    });
+    chunk
+        .iter()
+        .filter(|item| {
+            if accepted.contains(&item.panel_id) {
+                return false;
+            }
+            let reason = rejected
+                .get(&item.panel_id)
+                .copied()
+                .unwrap_or(if returned == 0 {
+                    "empty_panels"
+                } else {
+                    "panel_id_not_found"
+                });
+            tracing::warn!(job_id, model, page_id = %item.page_id, panel_id = %item.panel_id,
+            reason, requested = chunk.len(), returned,
+            "Vision: không có kết quả hợp lệ cho khung");
+            true
         })
+        .cloned()
+        .collect()
+}
+
+fn check_vision_content(
+    p: &AnalyzedScenePanel,
+    bible: &crate::ai::character_guard::CharacterBible,
+) -> std::result::Result<(), (&'static str, String)> {
+    validate_vietnamese_text(&p.scene_summary).map_err(|e| ("invalid_scene_language", e))?;
+    for d in &p.dialogues {
+        if d.text_kind != "sfx" {
+            validate_vietnamese_text(&d.text_vi).map_err(|e| ("invalid_dialogue_language", e))?;
+        }
+    }
+    let scene = ScenePanelSummary {
+        panel_id: p.panel_id.clone(),
+        scene_summary: p.scene_summary.clone(),
+        characters: p.characters.clone(),
+        emotion: p.emotion.clone(),
+        dialogues: p.dialogues.clone(),
+        is_story: p.is_story,
+        skip_reason: p.skip_reason.clone(),
+    };
+    crate::ai::character_guard::validate_vision_characters(bible, &[scene])
+        .map_err(|e| ("invalid_character", e))
+}
+
+fn validate_vision_output(
+    chunk: &[VisionItem],
+    output: &VisionBatchOutput,
+    bible: &crate::ai::character_guard::CharacterBible,
+    job_id: &str,
+) -> std::result::Result<(), String> {
+    let mut first_error = None;
+    for p in &output.panels {
+        let Some(item) = chunk.iter().find(|item| item.panel_id == p.panel_id) else {
+            continue;
+        };
+        if !usable_scene(
+            &p.scene_summary,
+            p.is_story,
+            &p.skip_reason,
+            &p.emotion,
+            &p.dialogues,
+        ) {
+            continue;
+        }
+        if let Err((reason, error)) = check_vision_content(p, bible) {
+            tracing::warn!(job_id, page_id = %item.page_id, panel_id = %item.panel_id,
+                reason, "Vision: khung không đạt kiểm tra nội dung");
+            first_error.get_or_insert(error);
+        } else {
+            // Keep valid siblings. The missing callback will isolate the other panels.
+            return Ok(());
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod vision_recovery_tests {
+    use super::*;
+
+    fn item(id: &str) -> VisionItem {
+        VisionItem {
+            panel_id: id.into(),
+            page_id: "page-11".into(),
+            db_panel_id: None,
+            crop_path: PathBuf::new(),
+            ocr_desc: String::new(),
+            identity: id.into(),
+        }
+    }
+
+    #[test]
+    fn mixed_vision_results_keep_only_requested_valid_panels() {
+        let chunk = [item("a"), item("b"), item("c")];
+        let panel = |id: &str, text: &str| {
+            json!({
+                "panel_id": id, "scene_summary": text, "dialogues": [], "is_story": true
+            })
+        };
+        let mut output: VisionBatchOutput = serde_json::from_value(json!({"panels":[
+            panel("unexpected", "Mây trắng."), panel("a", "Ảnh bị lược bỏ"),
+            panel("a", "Trời mưa."), panel("a", "Trời nắng."),
+            {"panel_id":"b", "scene_summary":"", "dialogues":[], "is_story":false}
+        ]}))
+        .unwrap();
+        let bible = crate::ai::character_guard::CharacterBible::default();
+        validate_vision_output(&chunk, &output, &bible, "test").unwrap();
+        let missing = missing_vision_panels(&chunk, &mut output, "test", "mock", &bible);
+        assert_eq!(output.panels.len(), 1);
+        assert_eq!(output.panels[0].scene_summary, "Trời mưa.");
+        assert_eq!(
+            missing
+                .iter()
+                .map(|i| i.panel_id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "c"]
+        );
+    }
+
+    #[test]
+    fn vision_reasons_match_scene_acceptance() {
+        let mut lines: Vec<crate::models::SceneDialogue> = serde_json::from_value(json!([
+            {"text_original":"", "text_vi":"Xin chào.", "text_kind":"unknown"}
+        ]))
+        .unwrap();
+        assert_eq!(
+            scene_rejection("Ảnh bị lược bỏ", true, "", "", &[]),
+            Some("image_omitted")
+        );
+        assert_eq!(
+            scene_rejection("", false, " ", "", &[]),
+            Some("missing_skip_reason")
+        );
+        assert_eq!(
+            scene_rejection("", true, "", "", &lines),
+            Some("missing_emotion")
+        );
+        assert_eq!(
+            scene_rejection("", true, "", "vui", &lines),
+            Some("invalid_text_kind")
+        );
+        lines[0].text_kind = "dialogue".into();
+        assert!(usable_scene("", true, "", "vui", &lines));
+        assert!(usable_scene("", false, "Quảng cáo", "", &[]));
+    }
 }
 
 pub fn build_speaker_names(characters: &[crate::models::CharacterRecord]) -> HashMap<String, String> {
@@ -654,11 +838,30 @@ fn continuity_contact_sheets_pack_all_story_panels_within_proxy_limit() {
     assert!(!sheets.is_empty() && sheets.len() <= MAX_CONTINUITY_SHEETS);
     let combined_legend: String = sheets.iter().map(|(_, _, l)| l.as_str()).collect::<Vec<_>>().join(" ");
     for i in 2..10 {
+        assert!(combined_legend.contains(&format!("#{i} ")));
         assert!(combined_legend.contains(&format!("panel_id=p{i}")));
     }
     assert!(!combined_legend.contains("panel_id=p0"));
     assert!(!combined_legend.contains("panel_id=p1"));
+
+    // Verify the dedicated header strip carries bright yellow index pixels without overlapping panel art.
+    let first_sheet = image::open(&sheets[0].0).unwrap().to_rgb8();
+    let has_yellow_badge = (10..200).any(|x| {
+        (10..38).any(|y| {
+            let p = first_sheet.get_pixel(x, y);
+            p[0] > 200 && p[1] > 180 && p[2] < 120
+        })
+    });
+    assert!(has_yellow_badge, "contact sheet header must stamp high-contrast index badges");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merge_recent_first_keeps_latest_manhua_appearance_ahead_of_old_novel_description() {
+    let old_novel = "Con nuôi thứ tám của Lý gia tại Thiên Thủy Quốc, thanh niên tuấn tú mặc cẩm bào bạc xanh Lý gia thời kỳ đầu truyện";
+    let recent_manhua = "Tóc nâu rẽ ngôi giữa, mặc áo choàng tím, khăn cổ xám, cụt một tay";
+    let merged = crate::ai::character_guard::merge_recent_first_trait_text(old_novel, recent_manhua, 110);
+    assert!(merged.starts_with(recent_manhua), "got: {merged}");
 }
 
 /// Step 5: Vision scene understanding (+ direct multilingual dialogue reading when local OCR is empty).
@@ -682,6 +885,35 @@ struct PageFeed<'a> {
     apply: &'a Mutex<()>,
 }
 
+struct BudgetedLlmProvider<'a> {
+    inner: &'a dyn crate::ai::LlmProvider,
+    engine: &'a JobEngine,
+    chapter_id: &'a str,
+    budgets: &'a BudgetConfig,
+}
+
+#[async_trait::async_trait]
+impl crate::ai::LlmProvider for BudgetedLlmProvider<'_> {
+    fn id(&self) -> crate::models::ProviderId {
+        self.inner.id()
+    }
+
+    fn caps(&self, model: &str) -> crate::ai::ProviderCaps {
+        self.inner.caps(model)
+    }
+
+    async fn list_models(&self) -> Result<Vec<crate::ai::ModelInfo>> {
+        self.inner.list_models().await
+    }
+
+    async fn generate(&self, req: UnifiedRequest) -> Result<crate::ai::UnifiedResponse> {
+        self.engine
+            .check_api_budget(self.chapter_id, self.budgets)
+            .await?;
+        self.inner.generate(req).await
+    }
+}
+
 async fn vision_chapter(
     pool: &SqlitePool,
     ws: &Workspace,
@@ -690,12 +922,16 @@ async fn vision_chapter(
     mode: RunMode,
     feed: Option<PageFeed<'_>>,
 ) -> Result<Vec<ScenePanelSummary>> {
+    type BudgetedVisionProvider<'a> = BudgetedLlmProvider<'a>;
+
     let settings = load_settings(pool).await?;
     engine
         .check_api_budget(chapter_id, &settings.budgets)
         .await?;
     let profile = require_profile(&settings.task_profiles, "vision_scene")?;
     let provider = HttpLlmProvider::from_profile(&settings, &profile)?;
+    let fallback_profile = settings.task_profiles.get("vision_scene_fallback");
+    let fallback_provider = tokio::sync::OnceCell::<HttpLlmProvider>::new();
 
     let chapter = get_chapter_by_id(pool, chapter_id)
         .await?
@@ -920,6 +1156,11 @@ async fn vision_chapter(
         "required": ["panels"]
     });
 
+    let token_identity = profile
+        .max_output_tokens
+        .filter(|tokens| *tokens != MAX_OUTPUT_TOKENS)
+        .map(|tokens| format!("|max_output_tokens={tokens}"))
+        .unwrap_or_default();
     let hash = |u: &PageUnit<VisionItem>| {
         let identity = vision_neighbors(&sequence, &u.items)
             .iter().chain(&u.items)
@@ -928,7 +1169,7 @@ async fn vision_chapter(
             .join("|");
         let hash = sha256_hex(
             format!(
-                "vision-cache.v4|{}|{}|{}|{}|{}|{cache_context}|{identity}",
+                "vision-cache.v6|{}|{}|{}|{}|{}|{cache_context}|{identity}{token_identity}",
                 provider.cache_identity(),
                 profile.model,
                 profile.temperature,
@@ -983,121 +1224,188 @@ async fn vision_chapter(
         let (provider, prompt, profile, series) = (&provider, &prompt, &profile, &series);
         let sequence = &sequence;
         let (schema, char_context, budgets) = (&schema, &char_context, &settings.budgets);
+        let (settings, fallback_provider) = (&settings, &fallback_provider);
         let bible = &bible;
         jobs.push(async move {
             let task = move |job_id: String| async move {
-                let recorder = RecordingProvider {
+                let budgeted = BudgetedVisionProvider {
                     inner: provider,
+                    engine,
+                    chapter_id,
+                    budgets,
+                };
+                let job_id = job_id.as_str();
+                let recorder = RecordingProvider {
+                    inner: &budgeted,
                     pool,
-                    job_id: &job_id,
+                    job_id,
                     prompt_version: &prompt.version,
                 };
-                let outputs = generate_split_checked::<VisionItem, VisionBatchOutput>(
-                    &recorder,
-                    unit.items.clone(),
-                    |chunk, _done| {
-                        let mut parts = vec![ContentPart {
+                let build = |chunk: &[VisionItem], _done: &[VisionBatchOutput]| {
+                    let mut parts = vec![ContentPart {
+                        text: Some(format!(
+                            "Bộ truyện: {}\nNgữ cảnh (JSON gồm project, characters, visual_character_roster, glossary, story_memory): {}\n\nDưới đây là {} khung cần phân tích (được gửi TRƯỚC TIÊN theo đúng thứ tự #1..#{}). Mảng `panels` phải có đúng {} phần tử tương ứng đúng các `panel_id` này, theo đúng thứ tự từ #1 đến #{}. `scene_summary` dưới 40 từ. Các ảnh tham chiếu phụ đứng ở CUỐI (nếu có) TUYỆT ĐỐI không xuất vào `panels`.",
+                            series.name, char_context, chunk.len(), chunk.len(), chunk.len(), chunk.len()
+                        )),
+                        image_path: None,
+                    }];
+                    for (idx, item) in chunk.iter().enumerate() {
+                        parts.push(ContentPart {
                             text: Some(format!(
-                                "Bộ truyện: {}\nNgữ cảnh (JSON gồm project, characters, glossary, story_memory): {}\n\nDưới đây là {} khung cần phân tích (được gửi TRƯỚC TIÊN theo đúng thứ tự #1..#{}). Mảng `panels` phải có đúng {} phần tử tương ứng đúng các `panel_id` này, theo đúng thứ tự từ #1 đến #{}. `scene_summary` dưới 40 từ. Các ảnh tham chiếu phụ đứng ở CUỐI (nếu có) TUYỆT ĐỐI không xuất vào `panels`.",
-                                series.name, char_context, chunk.len(), chunk.len(), chunk.len(), chunk.len()
+                                "KHUNG CẦN PHÂN TÍCH #{}/{} | panel_id: {} | Vùng chữ có sẵn: {}",
+                                idx + 1,
+                                chunk.len(),
+                                item.panel_id,
+                                item.ocr_desc
                             )),
                             image_path: None,
-                        }];
-                        for (idx, item) in chunk.iter().enumerate() {
+                        });
+                        parts.push(ContentPart {
+                            text: None,
+                            image_path: Some(item.crop_path.clone()),
+                        });
+                    }
+                    let neighbors = vision_neighbors(sequence, chunk);
+                    if !neighbors.is_empty() {
+                        parts.push(ContentPart {
+                            text: Some("CÁC ẢNH THAM CHIẾU PHỤ BÊN DƯỚI nằm ngay trước khung #1. CHỈ dùng để đối chiếu nhân vật/mạch cảnh, TUYỆT ĐỐI KHÔNG xuất panel hay chép thoại của ảnh tham chiếu vào `panels`.".into()),
+                            image_path: None,
+                        });
+                        for (n_idx, neighbor) in neighbors.iter().enumerate() {
                             parts.push(ContentPart {
                                 text: Some(format!(
-                                    "KHUNG CẦN PHÂN TÍCH #{}/{} | panel_id: {} | Vùng chữ có sẵn: {}",
-                                    idx + 1,
-                                    chunk.len(),
-                                    item.panel_id,
-                                    item.ocr_desc
+                                    "ẢNH THAM CHIẾU PHỤ #{} (nằm trước khung #1 — KHÔNG XUẤT): Vùng chữ: {}",
+                                    n_idx + 1,
+                                    neighbor.ocr_desc
                                 )),
                                 image_path: None,
                             });
                             parts.push(ContentPart {
                                 text: None,
-                                image_path: Some(item.crop_path.clone()),
+                                image_path: Some(neighbor.crop_path.clone()),
                             });
                         }
-                        let neighbors = vision_neighbors(sequence, chunk);
-                        if !neighbors.is_empty() {
-                            parts.push(ContentPart {
-                                text: Some("CÁC ẢNH THAM CHIẾU PHỤ BÊN DƯỚI nằm ngay trước khung #1. CHỈ dùng để đối chiếu nhân vật/mạch cảnh, TUYỆT ĐỐI KHÔNG xuất panel hay chép thoại của ảnh tham chiếu vào `panels`.".into()),
-                                image_path: None,
-                            });
-                            for (n_idx, neighbor) in neighbors.iter().enumerate() {
-                                parts.push(ContentPart {
-                                    text: Some(format!(
-                                        "ẢNH THAM CHIẾU PHỤ #{} (nằm trước khung #1 — KHÔNG XUẤT): Vùng chữ: {}",
-                                        n_idx + 1,
-                                        neighbor.ocr_desc
-                                    )),
-                                    image_path: None,
-                                });
-                                parts.push(ContentPart {
-                                    text: None,
-                                    image_path: Some(neighbor.crop_path.clone()),
-                                });
-                            }
-                        }
-                        let chunk_sig = sha256_hex(
-                            chunk
-                                .iter()
-                                .map(|i| i.panel_id.as_str())
-                                .collect::<Vec<_>>()
-                                .join("|")
-                                .as_bytes(),
-                        );
-                        UnifiedRequest {
-                            model: profile.model.clone(),
-                            system: prompt.text.clone(),
-                            messages: vec![ChatMessage {
-                                role: "user".into(),
-                                parts,
-                            }],
-                            json_schema: Some(schema.clone()),
-                            temperature: Some(profile.temperature),
-                            max_tokens: Some(MAX_OUTPUT_TOKENS),
-                            handoff_key: Some(format!(
-                                "vision_{key}_{}_{}",
-                                &input_hash[..8],
-                                &chunk_sig[..6]
-                            )),
-                        }
-                    },
-                    |chunk, output| {
+                    }
+                    let chunk_sig = sha256_hex(
                         chunk
                             .iter()
-                            .filter(|i| !output.panels.iter().any(|p| p.panel_id == i.panel_id && usable_scene(&p.scene_summary, p.is_story, &p.skip_reason, &p.emotion, &p.dialogues)))
-                            .cloned()
-                            .collect()
+                            .map(|i| i.panel_id.as_str())
+                            .collect::<Vec<_>>()
+                            .join("|")
+                            .as_bytes(),
+                    );
+                    UnifiedRequest {
+                        model: profile.model.clone(),
+                        system: prompt.text.clone(),
+                        messages: vec![ChatMessage {
+                            role: "user".into(),
+                            parts,
+                        }],
+                        json_schema: Some(schema.clone()),
+                        temperature: Some(profile.temperature),
+                        max_tokens: Some(profile.max_output_tokens.unwrap_or(MAX_OUTPUT_TOKENS)),
+                        handoff_key: Some(format!(
+                            "vision_{key}_{}_{}",
+                            &input_hash[..8],
+                            &chunk_sig[..6]
+                        )),
+                    }
+                };
+                let outputs = crate::ai::batch::generate_vision_split_checked::<
+                    VisionItem,
+                    VisionBatchOutput,
+                    _,
+                    _,
+                >(
+                    &recorder,
+                    unit.items.clone(),
+                    &build,
+                    |chunk, output, is_fallback| {
+                        let model = if is_fallback {
+                            fallback_profile.map_or(profile.model.as_str(), |p| p.model.as_str())
+                        } else {
+                            profile.model.as_str()
+                        };
+                        missing_vision_panels(chunk, output, job_id, model, bible)
                     },
-                    |_chunk, output| {
-                        let mut converted = Vec::with_capacity(output.panels.len());
-                        for p in &output.panels {
-                            validate_vietnamese_text(&p.scene_summary)?;
-                            for d in &p.dialogues {
-                                if d.text_kind != "sfx" {
-                                    validate_vietnamese_text(&d.text_vi)?;
-                                }
-                            }
-                            converted.push(ScenePanelSummary {
-                                panel_id: p.panel_id.clone(),
-                                scene_summary: p.scene_summary.clone(),
-                                characters: p.characters.clone(),
-                                emotion: p.emotion.clone(),
-                                dialogues: p.dialogues.clone(),
-                                is_story: p.is_story,
-                                skip_reason: p.skip_reason.clone(),
-                            });
+                    |chunk, output| validate_vision_output(chunk, output, bible, job_id),
+                    |chunk, is_fallback| {
+                        let model = if is_fallback {
+                            fallback_profile.map_or(profile.model.as_str(), |p| p.model.as_str())
+                        } else {
+                            profile.model.as_str()
+                        };
+                        for item in chunk {
+                            tracing::warn!(
+                                job_id,
+                                page_id = %item.page_id,
+                                panel_id = %item.panel_id,
+                                model,
+                                reason = "invalid_output",
+                                "Vision output rejected before usable panels could be read"
+                            );
                         }
-                        crate::ai::character_guard::validate_vision_characters(bible, &converted)
+                    },
+                    |item, _reason| {
+                        let build = &build;
+                        async move {
+                            let Some(fallback_profile) = fallback_profile else {
+                                return Ok(None);
+                            };
+                            engine.check_api_budget(chapter_id, budgets).await?;
+                            let fallback_provider = fallback_provider
+                                .get_or_try_init(|| async {
+                                    let profile = require_profile(
+                                        &settings.task_profiles,
+                                        "vision_scene_fallback",
+                                    )?;
+                                    HttpLlmProvider::from_profile(settings, &profile)
+                                })
+                                .await?;
+                            let fallback_budgeted = BudgetedVisionProvider {
+                                inner: fallback_provider,
+                                engine,
+                                chapter_id,
+                                budgets,
+                            };
+                            let fallback_recorder = RecordingProvider {
+                                inner: &fallback_budgeted,
+                                pool,
+                                job_id,
+                                prompt_version: &prompt.version,
+                            };
+                            let chunk = std::slice::from_ref(&item);
+                            let mut request = build(chunk, &[]);
+                            request.model = fallback_profile.model.clone();
+                            request.temperature = Some(fallback_profile.temperature);
+                            request.max_tokens = Some(
+                                fallback_profile.max_output_tokens.unwrap_or(MAX_OUTPUT_TOKENS),
+                            );
+                            request.handoff_key = request
+                                .handoff_key
+                                .map(|key| format!("{key}_fallback"));
+                            let (output, _) = generate_validated_json_with_check(
+                                &fallback_recorder,
+                                request,
+                                |output| validate_vision_output(chunk, output, bible, job_id),
+                            )
+                            .await?;
+                            Ok(Some(output))
+                        }
                     },
                 )
                 .await
                 .map_err(classify_llm_error)?;
 
+                if outputs.outputs.is_empty() && !unit.items.is_empty() {
+                    return Err(JobError::Permanent(format!(
+                        "AI không trả về khung hợp lệ nào trong {} khung đã gửi sau khi tách lô đến từng khung{}. Kiểm tra model Vision hoặc bấm Chạy phần thiếu để thử lại.",
+                        outputs.missing.len(),
+                        if fallback_profile.is_some() { " và thử model dự phòng" } else { "" },
+                    )));
+                }
                 let mut answered: HashMap<String, ScenePanelSummary> = outputs
+                    .outputs
                     .into_iter()
                     .flat_map(|o| o.panels)
                     .map(|p| (p.panel_id.clone(), p.into()))
@@ -1197,6 +1505,9 @@ async fn vision_chapter(
                 let writes = unit
                     .items
                     .iter()
+                    .filter(|item| {
+                        unit_scenes.iter().any(|scene| scene.panel_id == item.panel_id)
+                    })
                     .map(|item| VisionPanelDialogues {
                         page_id: item.page_id.clone(),
                         panel_id: item.db_panel_id.clone(),
@@ -1323,16 +1634,174 @@ fn chapter_state_notes(chapter_dir: &std::path::Path) -> serde_json::Value {
 
 const MAX_CONTINUITY_SHEETS: usize = 5;
 
-fn build_continuity_contact_sheets(
-    ws: &Workspace,
-    chapter_dir: &std::path::Path,
-    scenes: &[ScenePanelSummary],
+fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00001, 0b10001, 0b01110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        '#' => [0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+        _ => [0; 7],
+    }
+}
+
+fn draw_bitmap_text(
+    canvas: &mut image::RgbImage,
+    mut x: u32,
+    y: u32,
+    text: &str,
+    scale: u32,
+    color: image::Rgb<u8>,
+) -> u32 {
+    let scale = scale.max(1);
+    let (cw, ch) = canvas.dimensions();
+    for ch_val in text.chars() {
+        let rows = bitmap_glyph_5x7(ch_val);
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..5u32 {
+                if (bits >> (4 - rx)) & 1 == 0 {
+                    continue;
+                }
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let px = x + rx * scale + dx;
+                        let py = y + (ry as u32) * scale + dy;
+                        if px < cw && py < ch {
+                            canvas.put_pixel(px, py, color);
+                        }
+                    }
+                }
+            }
+        }
+        x += 6 * scale;
+    }
+    x
+}
+
+fn render_contact_sheets(
+    sheets_dir: &std::path::Path,
+    panels: &[(usize, &str, PathBuf)],
 ) -> Result<Vec<(PathBuf, String, String)>> {
     use image::codecs::jpeg::JpegEncoder;
     use image::imageops::{self, FilterType};
     use image::{GenericImageView, Rgb, RgbImage};
     use std::io::Cursor;
 
+    if panels.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    std::fs::create_dir_all(sheets_dir)?;
+    let per_sheet = panels.len().div_ceil(MAX_CONTINUITY_SHEETS).max(1);
+    let chunks: Vec<&[(usize, &str, PathBuf)]> = panels.chunks(per_sheet).collect();
+    let total_sheets = chunks.len();
+    let mut out = Vec::with_capacity(total_sheets);
+
+    for (sheet_idx, chunk) in chunks.iter().enumerate() {
+        let cols: usize = if chunk.len() <= 2 {
+            chunk.len().max(1)
+        } else if chunk.len() <= 6 {
+            3
+        } else {
+            4
+        };
+        let rows = chunk.len().div_ceil(cols);
+        let header_h: u32 = 30;
+        let cell_w: u32 = if cols <= 3 { 540 } else { 512 };
+        let body_h: u32 = if cols <= 3 { 540 } else { 512 };
+        let cell_h: u32 = header_h + body_h;
+        let gap: u32 = 10;
+        let canvas_w = (cols as u32) * cell_w + ((cols as u32) + 1) * gap;
+        let canvas_h = (rows as u32) * cell_h + ((rows as u32) + 1) * gap;
+        let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, Rgb([20, 20, 24]));
+        let border = Rgb([72, 76, 90]);
+        let header_bg = Rgb([30, 34, 48]);
+        let index_fg = Rgb([255, 224, 64]);
+        let grid_fg = Rgb([196, 210, 232]);
+        let mut cells = Vec::with_capacity(chunk.len());
+
+        for (pos, (scene_idx, panel_id, path)) in chunk.iter().enumerate() {
+            let r = pos / cols;
+            let c = pos % cols;
+            let x0 = gap + (c as u32) * (cell_w + gap);
+            let y0 = gap + (r as u32) * (cell_h + gap);
+
+            // Dedicated header strip above each panel so index badges never obscure comic art or bubbles.
+            for y in y0..y0 + header_h {
+                for x in x0..x0 + cell_w {
+                    canvas.put_pixel(x, y, header_bg);
+                }
+            }
+            let idx_label = format!("#{scene_idx}");
+            let grid_label = format!("[H{}-C{}]", r + 1, c + 1);
+            let next_x = draw_bitmap_text(&mut canvas, x0 + 8, y0 + 5, &idx_label, 3, index_fg);
+            draw_bitmap_text(&mut canvas, next_x + 10, y0 + 8, &grid_label, 2, grid_fg);
+
+            // Thin 1px border around cell and divider under header to keep adjacent panels visually distinct.
+            for x in x0..x0 + cell_w {
+                canvas.put_pixel(x, y0, border);
+                canvas.put_pixel(x, y0 + header_h, border);
+                canvas.put_pixel(x, y0 + cell_h - 1, border);
+            }
+            for y in y0..y0 + cell_h {
+                canvas.put_pixel(x0, y, border);
+                canvas.put_pixel(x0 + cell_w - 1, y, border);
+            }
+
+            if let Ok(img) = image::open(path) {
+                let (iw, ih) = img.dimensions();
+                if iw > 0 && ih > 0 {
+                    let inner_w = cell_w.saturating_sub(4).max(1);
+                    let inner_h = body_h.saturating_sub(4).max(1);
+                    let scale = (inner_w as f32 / iw as f32).min(inner_h as f32 / ih as f32);
+                    let nw = ((iw as f32 * scale).round() as u32).max(1).min(inner_w);
+                    let nh = ((ih as f32 * scale).round() as u32).max(1).min(inner_h);
+                    let resized = img.resize_exact(nw, nh, FilterType::Triangle).to_rgb8();
+                    let dx = x0 + (cell_w - nw) / 2;
+                    let dy = y0 + header_h + (body_h - nh) / 2;
+                    imageops::overlay(&mut canvas, &resized, dx as i64, dy as i64);
+                }
+            }
+            cells.push(format!("#{scene_idx} [H{}-C{}] panel_id={panel_id}", r + 1, c + 1));
+        }
+
+        let mut buf = Cursor::new(Vec::new());
+        let mut encoder = JpegEncoder::new_with_quality(&mut buf, 90);
+        encoder.encode_image(&canvas)?;
+        let bytes = buf.into_inner();
+        let hash = sha256_hex(&bytes);
+        let sheet_path = sheets_dir.join(format!("sheet_{}.jpg", sheet_idx + 1));
+        write_atomic(&sheet_path, &bytes)?;
+        let legend = format!(
+            "Bảng ảnh kiểm chứng {}/{} (lưới {} cột × {} hàng, mỗi ô có nhãn vàng #chỉ_số [H-C] in trực tiếp trên đầu ô): {}",
+            sheet_idx + 1,
+            total_sheets,
+            cols,
+            rows,
+            cells.join(" | ")
+        );
+        out.push((sheet_path, hash, legend));
+    }
+
+    Ok(out)
+}
+
+fn build_continuity_contact_sheets(
+    ws: &Workspace,
+    chapter_dir: &std::path::Path,
+    scenes: &[ScenePanelSummary],
+) -> Result<Vec<(PathBuf, String, String)>> {
     let mut panels: Vec<(usize, &str, PathBuf)> = scenes
         .iter()
         .enumerate()
@@ -1358,87 +1827,8 @@ fn build_continuity_contact_sheets(
             })
             .collect();
     }
-    if panels.is_empty() {
-        return Ok(Vec::new());
-    }
-
     let sheets_dir = chapter_dir.join("ai/continuity_sheets");
-    std::fs::create_dir_all(&sheets_dir)?;
-    let per_sheet = panels.len().div_ceil(MAX_CONTINUITY_SHEETS).max(1);
-    let chunks: Vec<&[(usize, &str, PathBuf)]> = panels.chunks(per_sheet).collect();
-    let total_sheets = chunks.len();
-    let mut out = Vec::with_capacity(total_sheets);
-
-    for (sheet_idx, chunk) in chunks.iter().enumerate() {
-        let cols: usize = if chunk.len() <= 2 {
-            chunk.len().max(1)
-        } else if chunk.len() <= 6 {
-            3
-        } else {
-            4
-        };
-        let rows = chunk.len().div_ceil(cols);
-        let cell_w: u32 = if cols <= 3 { 480 } else { 420 };
-        let cell_h: u32 = if cols <= 3 { 480 } else { 420 };
-        let gap: u32 = 10;
-        let canvas_w = (cols as u32) * cell_w + ((cols as u32) + 1) * gap;
-        let canvas_h = (rows as u32) * cell_h + ((rows as u32) + 1) * gap;
-        let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, Rgb([20, 20, 24]));
-        let border = Rgb([72, 76, 90]);
-        let mut cells = Vec::with_capacity(chunk.len());
-
-        for (pos, (scene_idx, panel_id, path)) in chunk.iter().enumerate() {
-            let r = pos / cols;
-            let c = pos % cols;
-            let x0 = gap + (c as u32) * (cell_w + gap);
-            let y0 = gap + (r as u32) * (cell_h + gap);
-
-            // Thin 1px border around cell to keep adjacent panels visually distinct.
-            for x in x0..x0 + cell_w {
-                canvas.put_pixel(x, y0, border);
-                canvas.put_pixel(x, y0 + cell_h - 1, border);
-            }
-            for y in y0..y0 + cell_h {
-                canvas.put_pixel(x0, y, border);
-                canvas.put_pixel(x0 + cell_w - 1, y, border);
-            }
-
-            if let Ok(img) = image::open(path) {
-                let (iw, ih) = img.dimensions();
-                if iw > 0 && ih > 0 {
-                    let inner_w = cell_w.saturating_sub(4).max(1);
-                    let inner_h = cell_h.saturating_sub(4).max(1);
-                    let scale = (inner_w as f32 / iw as f32).min(inner_h as f32 / ih as f32);
-                    let nw = ((iw as f32 * scale).round() as u32).max(1).min(inner_w);
-                    let nh = ((ih as f32 * scale).round() as u32).max(1).min(inner_h);
-                    let resized = img.resize_exact(nw, nh, FilterType::Triangle).to_rgb8();
-                    let dx = x0 + (cell_w - nw) / 2;
-                    let dy = y0 + (cell_h - nh) / 2;
-                    imageops::overlay(&mut canvas, &resized, dx as i64, dy as i64);
-                }
-            }
-            cells.push(format!("[H{}-C{}] #{scene_idx} panel_id={panel_id}", r + 1, c + 1));
-        }
-
-        let mut buf = Cursor::new(Vec::new());
-        let mut encoder = JpegEncoder::new_with_quality(&mut buf, 86);
-        encoder.encode_image(&canvas)?;
-        let bytes = buf.into_inner();
-        let hash = sha256_hex(&bytes);
-        let sheet_path = sheets_dir.join(format!("sheet_{}.jpg", sheet_idx + 1));
-        write_atomic(&sheet_path, &bytes)?;
-        let legend = format!(
-            "Bảng ảnh kiểm chứng {}/{} (lưới {} cột × {} hàng, đọc từ trái sang phải, trên xuống dưới): {}",
-            sheet_idx + 1,
-            total_sheets,
-            cols,
-            rows,
-            cells.join(" | ")
-        );
-        out.push((sheet_path, hash, legend));
-    }
-
-    Ok(out)
+    render_contact_sheets(&sheets_dir, &panels)
 }
 
 /// A focused second pass sees the whole chapter before speaker labels become
@@ -1458,8 +1848,20 @@ async fn review_chapter_continuity(
     if scenes.is_empty() { return Ok(()); }
     let plot = crate::story_memory::novel_plot(pool, chapter_id).await?;
     let settings = load_settings(pool).await?;
-    // Use the configured narration model for independent semantic reasoning.
-    let profile = require_profile(&settings.task_profiles, "script")?;
+    let review_key = if settings.task_profiles.contains_key("continuity_review") {
+        "continuity_review"
+    } else {
+        "script"
+    };
+    let profile = require_profile(&settings.task_profiles, review_key)?;
+    let review_tokens = profile.max_output_tokens.unwrap_or(MAX_OUTPUT_TOKENS);
+    let review_temperature = if review_key == "script" { 0.1 } else { profile.temperature };
+    // Keep existing chapter fingerprints when the review still uses the original defaults.
+    let review_version = if review_temperature == 0.1 && review_tokens == MAX_OUTPUT_TOKENS {
+        "continuity-review.v5".to_owned()
+    } else {
+        format!("continuity-review.v5/{review_temperature}/{review_tokens}")
+    };
     let provider = HttpLlmProvider::from_profile(&settings, &profile)?;
     let bible = crate::ai::character_guard::CharacterBible::load(pool, &series.id, chapter_id).await?;
     let mut hints = vec![plot.clone()];
@@ -1489,12 +1891,28 @@ async fn review_chapter_continuity(
     .await
     .map_err(|e| anyhow!(e.to_string()))??;
 
+    let indexed_scenes: Vec<serde_json::Value> = scenes
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.is_story)
+        .map(|(idx, s)| {
+            json!({
+                "panel_index": idx,
+                "panel_id": s.panel_id,
+                "scene_summary": s.scene_summary,
+                "characters": s.characters,
+                "emotion": s.emotion,
+                "dialogues": s.dialogues,
+            })
+        })
+        .collect();
+
     let mut parts = vec![ContentPart {
         text: Some(json!({
             "novel_reference": plot,
             "story_memory": review_memory,
             "cast": cast,
-            "scenes": scenes,
+            "scenes": indexed_scenes,
         }).to_string()),
         image_path: None,
     }];
@@ -1514,7 +1932,7 @@ async fn review_chapter_continuity(
     let source_hash = sha256_hex(serde_json::to_string(&scenes)?.as_bytes());
     let characters = list_characters(pool, &series.id).await?;
     let review_fingerprint = sha256_hex(json!({
-        "version":"continuity-review.v3",
+        "version":review_version,
         "prompt":prompt,"model":profile.model,"provider":provider.cache_identity(),
         "reference":plot,"story_memory":review_memory,"images":image_ids,
         "profiles":crate::project::manual_ai_characters(&characters)
@@ -1529,7 +1947,7 @@ async fn review_chapter_continuity(
         return Ok(());
     }
     let identity = sha256_hex(json!({
-        "version":"continuity-review.v3", "prompt":prompt,"model":profile.model,
+        "version":review_version, "prompt":prompt,"model":profile.model,
         "provider":provider.cache_identity(),"input":parts[0].text,"images":image_ids
     }).to_string().as_bytes());
     let request = UnifiedRequest {
@@ -1537,6 +1955,11 @@ async fn review_chapter_continuity(
         messages:vec![ChatMessage {role:"user".into(),parts}],
         json_schema:Some(json!({
             "type":"object","properties":{
+                "visual_identities":{"type":"array","maxItems":24,"items":{"type":"object","properties":{
+                    "character":{"type":"string"},
+                    "visual_traits":{"type":"string"},
+                    "panel_indices":{"type":"array","items":{"type":"integer","minimum":0}}
+                },"required":["character","visual_traits","panel_indices"]}},
                 "state_notes":{"type":"string","maxLength":3500},
                 "inactive_intervals":{"type":"array","items":{"type":"object","properties":{
                     "character":{"type":"string"},"from_panel_id":{"type":"string"},
@@ -1551,9 +1974,9 @@ async fn review_chapter_continuity(
                     "reason":{"type":"string"}
                 },"required":["panel_id","scene_summary","characters","speakers","reason"]}},
                 "uncertainties":{"type":"array","maxItems":32,"items":{"type":"string"}}
-            },"required":["state_notes","inactive_intervals","corrections","uncertainties"]
+            },"required":["visual_identities","state_notes","inactive_intervals","corrections","uncertainties"]
         })),
-        temperature:Some(0.1),max_tokens:Some(MAX_OUTPUT_TOKENS),
+        temperature:Some(review_temperature),max_tokens:Some(review_tokens),
         handoff_key:Some(format!("continuity_review_{}", &identity[..12])),
     };
     let outcome = run_unit(engine,&settings.budgets,chapter_id,PipelineStep::VisionScene,
@@ -1583,6 +2006,7 @@ async fn review_chapter_continuity(
                     } else {
                         tracing::warn!(%chapter_id, %err, "Bỏ qua đối chiếu liên tục do AI trả sai khuôn JSON hai lần; giữ nguyên kết quả đọc ảnh gốc");
                         ChapterReview {
+                            visual_identities: Vec::new(),
                             state_notes: String::new(),
                             inactive_intervals: Vec::new(),
                             corrections: Vec::new(),
@@ -2338,6 +2762,8 @@ pub(crate) async fn run_generate_script_configured(
         .await?;
     let profile = require_profile(&settings.task_profiles, "script")?;
     let provider = HttpLlmProvider::from_profile(&settings, &profile)?;
+    let fallback_profile = settings.task_profiles.get("script_fallback");
+    let fallback_provider = tokio::sync::OnceCell::<HttpLlmProvider>::new();
 
     let chapter = get_chapter_by_id(pool, chapter_id)
         .await?
@@ -2732,6 +3158,8 @@ pub(crate) async fn run_generate_script_configured(
 
         let task = |job_id: String| {
             let (provider, prompt, profile, series) = (&provider, &prompt, &profile, &series);
+            let (settings, fallback_profile, fallback_provider) =
+                (&settings, fallback_profile, &fallback_provider);
             let (schema, chapter, pages, chapter_panel_ids) =
                 (&schema, &chapter, &pages, &chapter_panel_ids);
             let (characters_json, tail_lines, chapter_arc) =
@@ -2748,13 +3176,88 @@ pub(crate) async fn run_generate_script_configured(
             let scenes = &scenes;
             let state_review = &state_review;
             async move {
-                let recorder = RecordingProvider {
+                let budgeted_primary = BudgetedLlmProvider {
                     inner: provider,
+                    engine,
+                    chapter_id,
+                    budgets: &settings.budgets,
+                };
+                let recorder = RecordingProvider {
+                    inner: &budgeted_primary,
                     pool,
                     job_id: &job_id,
                     prompt_version: &prompt.version,
                 };
-                let outputs = generate_split_checked::<String, ScriptGenOutput>(
+                let validate_script_chunk =
+                    |chunk: &[String], output: &ScriptGenOutput| -> std::result::Result<(), String> {
+                        if output.segments.iter().all(|s| s.text.trim().is_empty()) {
+                            return Err("`segments` không được rỗng — hãy viết lời kể tiếng Việt cho các panel_id được giao.".into());
+                        }
+                        validate_vietnamese_text(&output.chapter_summary)?;
+                        for seg in &output.segments {
+                            validate_vietnamese_text(&seg.text)?;
+                            let lower = seg.text.to_lowercase();
+                            for banned in [
+                                "khung hình này",
+                                "ở khung tiếp theo",
+                                "khung tranh tiếp theo",
+                                "bức tranh cho thấy",
+                                "hai khung đầu không hiển thị",
+                                "không hiển thị nội dung",
+                                "người kể bình",
+                                "câu bình ",
+                                "câu bình:",
+                                "trên nền trắng",
+                                "khung chữ suy tư",
+                                "khung chữ trên nền",
+                                "bong bóng thoại",
+                                "cận mặt ",
+                            ] {
+                                if lower.contains(banned) {
+                                    return Err(format!(
+                                        "Lời kể chứa cụm từ tả tranh máy móc `{banned}` — hãy viết lại tự nhiên theo mạch truyện."
+                                    ));
+                                }
+                            }
+                            if !series.project_settings.language.trend_slang {
+                                for cliche in [
+                                    "vãi cả nho",
+                                    "ao trình",
+                                    "out trình",
+                                    "hết nước chấm",
+                                    "u là trời",
+                                    "xỉu ngang",
+                                    "ét o ét",
+                                ] {
+                                    if lower.contains(cliche) {
+                                        return Err(format!(
+                                            "Lời kể chứa cụm tiếng lóng lặp sáo mòn `{cliche}` — bỏ câu cửa miệng mạng, giữ nhịp cảnh và độ gắt theo cấu hình."
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        let raw_segs: Vec<(String, Vec<String>)> = output
+                            .segments
+                            .iter()
+                            .map(|s| (s.text.clone(), s.panel_ids.clone()))
+                            .collect();
+                        let (raw_scenes, raw_regions) =
+                            raw_chunk_material(unit.page_no, unit.end_page_no, unit.part, chunk);
+                        crate::ai::character_guard::validate_script_characters(
+                            bible,
+                            &raw_segs,
+                            &output.chapter_summary,
+                            &raw_scenes,
+                            &raw_regions,
+                            chapter_confirmed_refs,
+                        )?;
+                        if let Some(review) = state_review {
+                            crate::ai::continuity::validate_narration(review, scenes, &raw_segs)?;
+                        }
+                        Ok(())
+                    };
+                let outputs = generate_script_split_checked::<String, ScriptGenOutput, _, _>(
                     &recorder,
                     unit.items.clone(),
                     |chunk, previous_parts| {
@@ -2858,7 +3361,9 @@ pub(crate) async fn run_generate_script_configured(
                             }],
                             json_schema: Some(schema.clone()),
                             temperature: Some(profile.temperature),
-                            max_tokens: Some(MAX_OUTPUT_TOKENS),
+                            max_tokens: Some(
+                                profile.max_output_tokens.unwrap_or(MAX_OUTPUT_TOKENS),
+                            ),
                             handoff_key: Some(format!(
                                 "script_{key}_{}_{}",
                                 &input_hash[..8],
@@ -2873,70 +3378,67 @@ pub(crate) async fn run_generate_script_configured(
                             Vec::new()
                         }
                     },
-                    |chunk, output| {
-                        validate_vietnamese_text(&output.chapter_summary)?;
-                        for seg in &output.segments {
-                            validate_vietnamese_text(&seg.text)?;
-                            let lower = seg.text.to_lowercase();
-                            for banned in [
-                                "khung hình này",
-                                "ở khung tiếp theo",
-                                "khung tranh tiếp theo",
-                                "bức tranh cho thấy",
-                                "hai khung đầu không hiển thị",
-                                "không hiển thị nội dung",
-                                "người kể bình",
-                                "câu bình ",
-                                "câu bình:",
-                                "trên nền trắng",
-                                "khung chữ suy tư",
-                                "khung chữ trên nền",
-                                "bong bóng thoại",
-                                "cận mặt ",
-                            ] {
-                                if lower.contains(banned) {
-                                    return Err(format!(
-                                        "Lời kể chứa cụm từ tả tranh máy móc `{banned}` — hãy viết lại tự nhiên theo mạch truyện."
-                                    ));
-                                }
-                            }
-                            if !series.project_settings.language.trend_slang {
-                                for cliche in [
-                                    "vãi cả nho",
-                                    "ao trình",
-                                    "out trình",
-                                    "hết nước chấm",
-                                    "u là trời",
-                                    "xỉu ngang",
-                                    "ét o ét",
-                                ] {
-                                    if lower.contains(cliche) {
-                                        return Err(format!(
-                                            "Lời kể chứa cụm tiếng lóng lặp sáo mòn `{cliche}` — bỏ câu cửa miệng mạng, giữ nhịp cảnh và độ gắt theo cấu hình."
-                                        ));
-                                    }
-                                }
-                            }
+                    &validate_script_chunk,
+                    |chunk, mut request, reason| {
+                        let validate_script_chunk = &validate_script_chunk;
+                        let job_id = &job_id;
+                        async move {
+                            let Some(fallback_profile) = fallback_profile else {
+                                return Ok(None);
+                            };
+                            engine
+                                .check_api_budget(chapter_id, &settings.budgets)
+                                .await?;
+                            let fallback_provider = fallback_provider
+                                .get_or_try_init(|| async {
+                                    let profile = require_profile(
+                                        &settings.task_profiles,
+                                        "script_fallback",
+                                    )?;
+                                    HttpLlmProvider::from_profile(settings, &profile)
+                                })
+                                .await?;
+                            tracing::warn!(
+                                job_id = %job_id,
+                                primary_model = %profile.model,
+                                fallback_model = %fallback_profile.model,
+                                panels = chunk.len(),
+                                reason = match reason {
+                                    ScriptFallbackReason::NoUsableItems => "no_usable_items",
+                                    ScriptFallbackReason::InvalidOutput => "invalid_output",
+                                },
+                                "Script: thử lại lô kịch bản bằng model dự phòng"
+                            );
+                            let fallback_budgeted = BudgetedLlmProvider {
+                                inner: fallback_provider,
+                                engine,
+                                chapter_id,
+                                budgets: &settings.budgets,
+                            };
+                            let fallback_recorder = RecordingProvider {
+                                inner: &fallback_budgeted,
+                                pool,
+                                job_id,
+                                prompt_version: &prompt.version,
+                            };
+                            request.model = fallback_profile.model.clone();
+                            request.temperature = Some(fallback_profile.temperature);
+                            request.max_tokens = Some(
+                                fallback_profile
+                                    .max_output_tokens
+                                    .unwrap_or(MAX_OUTPUT_TOKENS),
+                            );
+                            request.handoff_key = request
+                                .handoff_key
+                                .map(|key| format!("{key}_fallback"));
+                            let (output, _) = generate_validated_json_with_check(
+                                &fallback_recorder,
+                                request,
+                                |output| validate_script_chunk(&chunk, output),
+                            )
+                            .await?;
+                            Ok(Some(output))
                         }
-                        let raw_segs: Vec<(String, Vec<String>)> = output
-                            .segments
-                            .iter()
-                            .map(|s| (s.text.clone(), s.panel_ids.clone()))
-                            .collect();
-                        let (raw_scenes, raw_regions) =
-                            raw_chunk_material(unit.page_no, unit.end_page_no, unit.part, chunk);
-                        crate::ai::character_guard::validate_script_characters(
-                            bible,
-                            &raw_segs,
-                            &output.chapter_summary,
-                            &raw_scenes,
-                            &raw_regions,
-                            chapter_confirmed_refs,
-                        )?;
-                        if let Some(review) = state_review {
-                            crate::ai::continuity::validate_narration(review, scenes, &raw_segs)?;
-                        }
-                        Ok(())
                     },
                 )
                 .await

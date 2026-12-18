@@ -25,8 +25,10 @@ import {
   type LocalCleanupPreview,
   type ProviderCheckResult,
   type ProviderId,
+  type TaskProfile,
 } from "../lib/tauriApi";
 import { useAppStore } from "../store/useAppStore";
+import { AiProfileFallbackSettings, OptionalAiProfileSettings } from "./OptionalAiProfileSettings";
 import { YoutubeSettings } from "./YoutubeSettings";
 
 const DEFAULT_CUSTOM_PROXY_URL = "https://oxy.portfolio-platform.store/api-proxy";
@@ -456,7 +458,11 @@ export function SettingsView() {
   const applyCustomProxyToAllTasks = (config: CustomProviderConfig) => {
     setDraftSettings((prev) => {
       const nextProfiles = { ...prev.task_profiles };
-      for (const k of Object.keys(TASK_LABELS)) {
+      const taskKeys = [
+        ...Object.keys(TASK_LABELS),
+        ...["vision_scene_fallback", "script_fallback", "story_memory", "story_memory_fallback", "continuity_review"].filter((key) => nextProfiles[key]),
+      ];
+      for (const k of taskKeys) {
         nextProfiles[k] = {
           ...(nextProfiles[k] ?? { provider: "custom", model: "", temperature: 0.3 }),
           provider: "custom",
@@ -471,6 +477,33 @@ export function SettingsView() {
       };
     });
     setNotice(`Đã chọn ${config.name} cho mọi tác vụ. Hãy chọn model rồi bấm Lưu cấu hình.`);
+  };
+
+  const setOptionalTaskProfile = (taskKey: string, profile: TaskProfile | undefined) => {
+    setDraftSettings((prev) => {
+      const taskProfiles = { ...prev.task_profiles };
+      if (profile) taskProfiles[taskKey] = profile;
+      else delete taskProfiles[taskKey];
+      return { ...prev, task_profiles: taskProfiles };
+    });
+  };
+
+  const optionalProfileProps = {
+    providers: providerCards.map((provider) => ({
+      value: providerConfigKey(provider.id, provider.customProviderId),
+      label: provider.label,
+    })),
+    providerModels,
+    busy: providerBusy,
+    checking,
+    checkResults,
+    configuredProviderKeys: keyStatuses
+      .filter((status) => status.configured)
+      .map((status) => providerConfigKey(status.provider, status.custom_provider_id)),
+    onProfileChange: setOptionalTaskProfile,
+    onTestProvider: (profile: TaskProfile) => {
+      void handleVerifyKey(profile.provider, profile.custom_provider_id ?? undefined);
+    },
   };
 
   return (
@@ -769,11 +802,64 @@ export function SettingsView() {
                     className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-100"
                   />
                 </div>
+                {taskKey === "vision_scene" && (
+                  <div className="min-w-0 md:col-span-12">
+                    <AiProfileFallbackSettings
+                      {...optionalProfileProps}
+                      taskKey="vision_scene"
+                      title="Hiểu ảnh & đọc thoại"
+                      description="Chỉ dùng dự phòng khi đã chia nhỏ và thử lại đến từng panel nhưng một panel vẫn trả kết quả không hợp lệ. Model dự phòng cần hỗ trợ Vision."
+                      primaryProfile={profile}
+                      fallbackProfile={draftSettings.task_profiles.vision_scene_fallback}
+                    />
+                  </div>
+                )}
+                {taskKey === "script" && (
+                  <div className="min-w-0 md:col-span-12">
+                    <AiProfileFallbackSettings
+                      {...optionalProfileProps}
+                      taskKey="script"
+                      title="Viết kịch bản thuyết minh"
+                      description="Tự động dùng dự phòng khi model chính trả kết quả rỗng, sai định dạng hoặc không đạt kiểm tra chất lượng; nếu vẫn lỗi sẽ tiếp tục tách nhỏ lô để thử lại."
+                      primaryProfile={profile}
+                      fallbackProfile={draftSettings.task_profiles.script_fallback}
+                    />
+                  </div>
+                )}
               </div>
             );
           })}
         </div>
       </section>
+
+      <div className="space-y-3" aria-label="Profile bộ nhớ và đối chiếu truyện">
+        <OptionalAiProfileSettings
+          {...optionalProfileProps}
+          taskKey="story_memory"
+          title="Bộ nhớ truyện (Story Memory)"
+          description="Provider và model dùng để xây dựng, cập nhật bộ nhớ truyện. Có thể chọn cấu hình riêng cho bước này."
+          inheritedLabel="Dịch thoại (translate)"
+          inheritedProfile={{
+            ...(draftSettings.task_profiles.translate ?? DEFAULT_SETTINGS.task_profiles.translate),
+            temperature: 0.1,
+          }}
+          profile={draftSettings.task_profiles.story_memory}
+          allowFallback
+          fallbackProfile={draftSettings.task_profiles.story_memory_fallback}
+        />
+        <OptionalAiProfileSettings
+          {...optionalProfileProps}
+          taskKey="continuity_review"
+          title="Đối chiếu nhân vật & mạch truyện"
+          description="Cần model hỗ trợ Vision để đọc ảnh đối chiếu nhân vật và kiểm tra mạch truyện."
+          inheritedLabel="Viết kịch bản (script)"
+          inheritedProfile={{
+            ...(draftSettings.task_profiles.script ?? DEFAULT_SETTINGS.task_profiles.script),
+            temperature: 0.1,
+          }}
+          profile={draftSettings.task_profiles.continuity_review}
+        />
+      </div>
 
       {/* 4. Google Drive Storage */}
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">

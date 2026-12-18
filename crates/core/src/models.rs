@@ -1318,6 +1318,10 @@ pub struct TaskProfile {
     pub custom_provider_id: Option<String>,
     pub model: String,
     pub temperature: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1485,7 +1489,8 @@ pub struct AppSettings {
     pub provider_base_urls: HashMap<ProviderId, String>,
     #[serde(default)]
     pub custom_providers: Vec<CustomProviderConfig>,
-    /// Keys: `vision_scene`, `translate`, `script`, `metadata`, `tts`
+    /// Optional story_memory inherits translate. Fallback profiles (`vision_scene_fallback`,
+    /// `script_fallback`, `story_memory_fallback`) are opt-in.
     pub task_profiles: HashMap<String, TaskProfile>,
     #[serde(default)]
     pub google_drive: GoogleDriveSettings,
@@ -1510,6 +1515,8 @@ impl Default for AppSettings {
                 custom_provider_id: Some("custom".into()),
                 model: String::new(),
                 temperature: 0.2,
+                max_output_tokens: None,
+                timeout_secs: None,
             },
         );
         profiles.insert(
@@ -1519,6 +1526,8 @@ impl Default for AppSettings {
                 custom_provider_id: Some("custom".into()),
                 model: String::new(),
                 temperature: 0.4,
+                max_output_tokens: None,
+                timeout_secs: None,
             },
         );
         profiles.insert(
@@ -1528,6 +1537,8 @@ impl Default for AppSettings {
                 custom_provider_id: Some("custom".into()),
                 model: String::new(),
                 temperature: 0.6,
+                max_output_tokens: None,
+                timeout_secs: None,
             },
         );
         profiles.insert(
@@ -1537,6 +1548,8 @@ impl Default for AppSettings {
                 custom_provider_id: Some("custom".into()),
                 model: String::new(),
                 temperature: 0.4,
+                max_output_tokens: None,
+                timeout_secs: None,
             },
         );
         profiles.insert(
@@ -1546,6 +1559,8 @@ impl Default for AppSettings {
                 custom_provider_id: Some("custom".into()),
                 model: String::new(),
                 temperature: 0.0,
+                max_output_tokens: None,
+                timeout_secs: None,
             },
         );
         Self {

@@ -93,8 +93,33 @@ impl AppSettings {
                 config.name
             );
         }
-        for profile in self.task_profiles.values() {
+        for (task, profile) in &self.task_profiles {
             self.task_connection(profile)?;
+            if matches!(
+                task.as_str(),
+                "story_memory"
+                    | "story_memory_fallback"
+                    | "continuity_review"
+                    | "vision_scene_fallback"
+                    | "script_fallback"
+            ) {
+                ensure!(
+                    !profile.model.trim().is_empty(),
+                    "Chưa chọn model AI ({task})."
+                );
+            }
+            if let Some(tokens) = profile.max_output_tokens {
+                ensure!(
+                    (1..=1_048_576).contains(&tokens),
+                    "Giới hạn token không hợp lệ ({task})."
+                );
+            }
+            if let Some(seconds) = profile.timeout_secs {
+                ensure!(
+                    (1..=86_400).contains(&seconds),
+                    "Thời gian chờ không hợp lệ ({task})."
+                );
+            }
         }
         Ok(())
     }
@@ -138,4 +163,64 @@ pub async fn save_settings(pool: &SqlitePool, settings: &AppSettings) -> Result<
     settings.validate_providers()?;
     let serialized = serde_json::to_string_pretty(settings)?;
     set_setting(pool, SETTINGS_KEY, &serialized).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_profiles_keep_their_defaults() {
+        let raw = serde_json::to_string(&AppSettings::default()).unwrap();
+        assert!(!raw.contains("timeout_secs") && !raw.contains("max_output_tokens"));
+        let settings = decode_settings(&raw).unwrap();
+        settings.validate_providers().unwrap();
+        assert!(!settings.task_profiles.contains_key("story_memory"));
+        assert!(!settings.task_profiles.contains_key("continuity_review"));
+    }
+
+    #[test]
+    fn optional_profiles_round_trip_and_validate_limits() {
+        let mut settings = AppSettings::default();
+        for key in [
+            "story_memory",
+            "story_memory_fallback",
+            "continuity_review",
+            "vision_scene_fallback",
+            "script_fallback",
+        ] {
+            let mut profile = settings.task_profiles["translate"].clone();
+            profile.model = key.to_string();
+            profile.max_output_tokens = Some(16384);
+            profile.timeout_secs = Some(120);
+            settings.task_profiles.insert(key.into(), profile);
+        }
+        let mut loaded = decode_settings(&serde_json::to_string(&settings).unwrap()).unwrap();
+        loaded.validate_providers().unwrap();
+        assert_eq!(
+            loaded.task_profiles["vision_scene_fallback"].model,
+            "vision_scene_fallback"
+        );
+        assert_eq!(
+            loaded.task_profiles["script_fallback"].model,
+            "script_fallback"
+        );
+        assert_eq!(loaded.task_profiles["script"].timeout_secs, None);
+        assert_eq!(loaded.task_profiles["vision_scene"].timeout_secs, None);
+        assert_eq!(
+            loaded.task_profiles["story_memory"].max_output_tokens,
+            Some(16384)
+        );
+        assert_eq!(
+            loaded.task_profiles["story_memory_fallback"].timeout_secs,
+            Some(120)
+        );
+        assert_eq!(loaded.task_profiles["translate"].timeout_secs, None);
+        for (tokens, timeout) in [(0, 1), (1_048_577, 1), (1, 0), (1, 86_401)] {
+            let profile = loaded.task_profiles.get_mut("continuity_review").unwrap();
+            profile.max_output_tokens = Some(tokens);
+            profile.timeout_secs = Some(timeout);
+            assert!(loaded.validate_providers().is_err());
+        }
+    }
 }

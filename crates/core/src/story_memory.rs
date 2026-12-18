@@ -2,13 +2,15 @@
 use crate::ai::batch::RecordingProvider;
 use crate::ai::prompts::load_prompt;
 use crate::ai::providers::{
-    HttpLlmProvider, generate_validated_json_with_check,
+    HttpLlmProvider, InvalidOutput, generate_validated_json_with_check,
 };
 use crate::ai::vietnamese::validate_vietnamese_text;
 use crate::ai::{ChatMessage, ContentPart, LlmProvider, UnifiedRequest};
 use crate::db::{self, SqlitePool};
 use crate::job::{JobEngine, JobError, ResourceKind, RetryPolicy};
-use crate::models::{CharacterRecord, PipelineStep, ScenePanelSummary, Series};
+use crate::models::{
+    AppSettings, CharacterRecord, PipelineStep, ScenePanelSummary, Series, TaskProfile,
+};
 use crate::workspace::{Workspace, sha256_hex};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -165,9 +167,10 @@ pub fn validate_document(doc: &MemoryDocument) -> Result<()> {
         !doc.rolling_summary.trim().is_empty(),
         "Điền mạch truyện đến cuối chương."
     );
+    let summary_len = doc.summary.chars().count();
     ensure!(
-        doc.summary.chars().count() <= 1800 && doc.rolling_summary.chars().count() <= 8000,
-        "Tóm tắt tối đa 1800 ký tự; mạch truyện tối đa 8000 ký tự."
+        summary_len <= 1800,
+        "summary dài {summary_len} ký tự (tối đa 1800). Hãy rút gọn tóm tắt chương hiện tại xuống 3–6 câu dưới 1800 ký tự."
     );
     validate_rolling_summary_integrity(&doc.rolling_summary).map_err(|e| anyhow::anyhow!(e))?;
     ensure!(
@@ -966,11 +969,12 @@ fn fold_prior_memories(
                     );
                 }
                 if !c.appearance.is_empty() {
-                    entry.mem.appearance = crate::ai::character_guard::merge_trait_text(
-                        &entry.mem.appearance,
-                        &c.appearance,
-                        240,
-                    );
+                    entry.mem.appearance =
+                        crate::ai::character_guard::merge_recent_first_trait_text(
+                            &entry.mem.appearance,
+                            &c.appearance,
+                            240,
+                        );
                 }
                 entry.count += 1;
                 entry.last_idx = mem_idx;
@@ -1498,7 +1502,11 @@ pub async fn prompt_context(
                     });
                     let merged_app = match (seed_app, mc.appearance.trim().is_empty()) {
                         (Some(seed), false) => {
-                            crate::ai::character_guard::merge_trait_text(seed, &mc.appearance, 320)
+                            crate::ai::character_guard::merge_recent_first_trait_text(
+                                seed,
+                                &mc.appearance,
+                                320,
+                            )
                         }
                         (Some(seed), true) => short(seed, 320),
                         (None, false) => short(&mc.appearance, 320),
@@ -1697,6 +1705,64 @@ async fn extract_memory_checked(
     Ok(doc)
 }
 
+fn memory_task_profile(settings: &AppSettings) -> Result<&TaskProfile> {
+    settings
+        .task_profiles
+        .get("story_memory")
+        .or_else(|| settings.task_profiles.get("translate"))
+        .context("Chưa cấu hình AI Bộ nhớ truyện hoặc AI Dịch.")
+}
+
+fn memory_request_for_profile(
+    mut request: UnifiedRequest,
+    profile: &TaskProfile,
+) -> UnifiedRequest {
+    request.model = profile.model.clone();
+    request.temperature = Some(profile.temperature);
+    request.max_tokens = Some(
+        profile
+            .max_output_tokens
+            .unwrap_or(crate::ai::batch::MAX_OUTPUT_TOKENS),
+    );
+    request
+}
+
+/// A chapter memory is one chronological document, not a collection of independent items.
+/// Retry the complete original source with a configured fallback rather than concatenating
+/// partial JSON or merging independently generated rolling summaries.
+async fn extract_memory_with_fallback<F, Fut>(
+    provider: &dyn LlmProvider,
+    request: UnifiedRequest,
+    bible: &crate::ai::character_guard::CharacterBible,
+    speaker_counts: &HashMap<String, usize>,
+    fallback: Option<F>,
+) -> Result<MemoryDocument>
+where
+    F: FnOnce(UnifiedRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<MemoryDocument>>,
+{
+    match extract_memory_checked(provider, request.clone(), bible, speaker_counts).await {
+        Err(error) if error.downcast_ref::<InvalidOutput>().is_some() => {
+            let truncated = error
+                .downcast_ref::<InvalidOutput>()
+                .is_some_and(|output| output.truncated);
+            match fallback {
+                Some(run) => run(request).await.map_err(|error| {
+                    let message = format!(
+                        "Model dự phòng Bộ nhớ truyện không tạo được bộ nhớ hợp lệ: {error:#}"
+                    );
+                    error.context(message)
+                }),
+                None if truncated => Err(error.context(
+                    "Bộ nhớ truyện vượt giới hạn đầu ra của model. Tăng giới hạn token hoặc cấu hình model dự phòng Bộ nhớ truyện trong Cài đặt AI & API rồi tạo lại.",
+                )),
+                None => Err(error),
+            }
+        }
+        result => result,
+    }
+}
+
 /// Scoped fingerprint covering ONLY this chapter's own source content and memories of chapters
 /// `<= current_num`. Importing or editing *future* chapters (`> current_num`) will not invalidate
 /// an in-flight AI memory extraction for this chapter.
@@ -1746,7 +1812,8 @@ async fn chapter_memory_source_fingerprint(
     Ok(sha256_hex(payload.as_bytes()))
 }
 
-/// One text-only request after a complete translation, independent of audio mode.
+/// Text-only extraction after a complete translation, independent of audio mode.
+/// A configured fallback may make one more extraction after a truncated response.
 pub async fn generate_memory(
     pool: &SqlitePool,
     ws: &Workspace,
@@ -1884,30 +1951,34 @@ pub async fn generate_memory(
         return Ok(memory);
     }
     let settings = crate::settings::load_settings(pool).await?;
-    let profile = settings
-        .task_profiles
-        .get("translate")
-        .context("Chưa cấu hình AI Dịch.")?;
+    let profile = memory_task_profile(&settings)?;
     ensure!(
         !profile.model.trim().is_empty(),
-        "Chưa chọn model Dịch. Vào Cài đặt AI & API trước khi tạo bộ nhớ."
+        "Chưa chọn model Bộ nhớ truyện. Vào Cài đặt AI & API trước khi tạo bộ nhớ."
     );
     let provider = HttpLlmProvider::from_profile(&settings, profile)?;
-    let request = UnifiedRequest {
-        model: profile.model.clone(),
-        system: prompt.text,
-        messages: vec![ChatMessage {
-            role: "user".into(),
-            parts: vec![ContentPart {
-                text: Some(source),
-                image_path: None,
+    let mut request = memory_request_for_profile(
+        UnifiedRequest {
+            model: profile.model.clone(),
+            system: prompt.text,
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                parts: vec![ContentPart {
+                    text: Some(source),
+                    image_path: None,
+                }],
             }],
-        }],
-        json_schema: Some(memory_schema()),
-        temperature: Some(0.1),
-        max_tokens: Some(crate::ai::batch::MAX_OUTPUT_TOKENS),
-        handoff_key: Some(format!("story_memory_{}", &input_hash[..10])),
-    };
+            json_schema: Some(memory_schema()),
+            temperature: Some(0.1),
+            max_tokens: None,
+            handoff_key: Some(format!("story_memory_{}", &input_hash[..10])),
+        },
+        profile,
+    );
+    if !settings.task_profiles.contains_key("story_memory") {
+        // Preserve the established memory temperature when using the translation profile.
+        request.temperature = Some(0.1);
+    }
     engine
         .check_api_budget(chapter_id, &settings.budgets)
         .await?;
@@ -1943,7 +2014,43 @@ pub async fn generate_memory(
                     job_id: &job_id,
                     prompt_version: &prompt.version,
                 };
-                let doc = extract_memory_checked(&recorder, request.clone(), &bible, &speaker_counts)
+                let fallback = settings.task_profiles.get("story_memory_fallback").map(|fallback_profile| {
+                    let settings = &settings;
+                    let job_id = &job_id;
+                    let prompt_version = &prompt.version;
+                    let bible = &bible;
+                    let speaker_counts = &speaker_counts;
+                    move |request: UnifiedRequest| async move {
+                        engine.check_api_budget(chapter_id, &settings.budgets).await?;
+                        ensure!(
+                            !fallback_profile.model.trim().is_empty(),
+                            "Chưa chọn model dự phòng Bộ nhớ truyện."
+                        );
+                        let fallback_provider = HttpLlmProvider::from_profile(settings, fallback_profile)?;
+                        let fallback_recorder = RecordingProvider {
+                            inner: &fallback_provider,
+                            pool,
+                            job_id,
+                            prompt_version,
+                        };
+                        let primary_model = request.model.clone();
+                        let fallback_request = memory_request_for_profile(request, fallback_profile);
+                        tracing::warn!(
+                            primary_model = %primary_model,
+                            fallback_model = %fallback_request.model,
+                            "Story memory primary model returned invalid output; retrying the original source with the configured fallback"
+                        );
+                        extract_memory_checked(
+                            &fallback_recorder,
+                            fallback_request,
+                            bible,
+                            speaker_counts,
+                        ).await
+                    }
+                });
+                let doc = extract_memory_with_fallback(
+                    &recorder, request.clone(), &bible, &speaker_counts, fallback,
+                )
                     .await
                     .map_err(crate::ai::pipeline::classify_llm_error)?;
                 let write_revision = revision(pool, &chapter.series_id)
@@ -2049,6 +2156,319 @@ pub async fn update_after_translation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::{ModelInfo, ProviderCaps, UnifiedResponse};
+    use crate::models::{ProviderId, TokenUsage};
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    struct MemoryTestProvider {
+        responses: Mutex<VecDeque<Result<UnifiedResponse>>>,
+        requests: Mutex<Vec<UnifiedRequest>>,
+    }
+
+    impl MemoryTestProvider {
+        fn new(responses: Vec<Result<UnifiedResponse>>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for MemoryTestProvider {
+        fn id(&self) -> ProviderId {
+            ProviderId::Custom
+        }
+
+        fn caps(&self, _: &str) -> ProviderCaps {
+            ProviderCaps {
+                vision: false,
+                json_schema: true,
+                max_images: 0,
+            }
+        }
+
+        async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+            Ok(Vec::new())
+        }
+
+        async fn generate(&self, request: UnifiedRequest) -> Result<UnifiedResponse> {
+            self.requests.lock().unwrap().push(request);
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(anyhow::anyhow!("Unexpected memory test request")))
+        }
+    }
+
+    fn test_memory_request() -> UnifiedRequest {
+        UnifiedRequest {
+            model: "primary".into(),
+            system: "Tạo bộ nhớ từ toàn bộ nguồn được cung cấp.".into(),
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                parts: vec![ContentPart {
+                    text: Some("{\"translated_dialogues\":[\"Câu đầu.\",\"Câu cuối.\"]}".into()),
+                    image_path: None,
+                }],
+            }],
+            json_schema: Some(memory_schema()),
+            temperature: Some(0.1),
+            max_tokens: Some(1024),
+            handoff_key: Some("story_memory_test".into()),
+        }
+    }
+
+    fn memory_test_response(valid: bool) -> UnifiedResponse {
+        UnifiedResponse {
+            text: None,
+            json: Some(json!(MemoryDocument {
+                summary: if valid {
+                    "Nhân vật đã trở về nhà an toàn.".into()
+                } else {
+                    String::new()
+                },
+                rolling_summary: "Sau cuộc chiến, mọi người trở về nhà và nghỉ ngơi.".into(),
+                ..Default::default()
+            })),
+            usage: TokenUsage::default(),
+            finish_reason: "stop".into(),
+            raw_id: None,
+        }
+    }
+
+    fn truncated_memory_response() -> UnifiedResponse {
+        UnifiedResponse {
+            text: Some("{\"summary\":\"Phản hồi chưa hoàn thành".into()),
+            json: None,
+            usage: TokenUsage::default(),
+            finish_reason: "length".into(),
+            raw_id: None,
+        }
+    }
+
+    #[test]
+    fn memory_profile_inherits_translation_only_when_dedicated_profile_is_absent() -> Result<()> {
+        let mut settings = AppSettings::default();
+        let translate = settings.task_profiles.get_mut("translate").unwrap();
+        translate.model = "translation-model".into();
+        translate.max_output_tokens = Some(4096);
+        translate.timeout_secs = Some(45);
+        let inherited = memory_task_profile(&settings)?;
+        assert_eq!(inherited.model, "translation-model");
+        assert_eq!(inherited.max_output_tokens, Some(4096));
+        assert_eq!(inherited.timeout_secs, Some(45));
+
+        let mut dedicated = inherited.clone();
+        dedicated.model = "memory-model".into();
+        dedicated.max_output_tokens = Some(16384);
+        dedicated.temperature = 0.25;
+        settings
+            .task_profiles
+            .insert("story_memory".into(), dedicated);
+        let selected = memory_task_profile(&settings)?;
+        assert_eq!(selected.model, "memory-model");
+        let request = memory_request_for_profile(test_memory_request(), selected);
+        assert_eq!(request.model, "memory-model");
+        assert_eq!(request.max_tokens, Some(16384));
+        assert_eq!(request.temperature, Some(0.25));
+
+        settings.task_profiles.remove("translate");
+        assert_eq!(memory_task_profile(&settings)?.model, "memory-model");
+        settings.task_profiles.remove("story_memory");
+        assert!(memory_task_profile(&settings).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn truncated_memory_uses_fallback_with_complete_original_source() -> Result<()> {
+        // The first answer needs a correction; the corrected answer is then cut off.
+        let primary = MemoryTestProvider::new(vec![
+            Ok(memory_test_response(false)),
+            Ok(truncated_memory_response()),
+        ]);
+        let fallback = MemoryTestProvider::new(vec![Ok(memory_test_response(true))]);
+        let bible = crate::ai::character_guard::CharacterBible::default();
+        let counts = HashMap::new();
+        let request = test_memory_request();
+        let profile = TaskProfile {
+            provider: ProviderId::Custom,
+            custom_provider_id: Some("fallback-provider".into()),
+            model: "fallback-model".into(),
+            temperature: 0.2,
+            max_output_tokens: Some(12288),
+            timeout_secs: Some(90),
+        };
+        let document = extract_memory_with_fallback(
+            &primary,
+            request.clone(),
+            &bible,
+            &counts,
+            Some(|original| {
+                extract_memory_checked(
+                    &fallback,
+                    memory_request_for_profile(original, &profile),
+                    &bible,
+                    &counts,
+                )
+            }),
+        )
+        .await?;
+        assert_eq!(document.summary, "Nhân vật đã trở về nhà an toàn.");
+        let primary_requests = primary.requests.lock().unwrap();
+        assert_eq!(primary_requests.len(), 2);
+        assert_eq!(primary_requests[1].messages.len(), 3);
+        let fallback_requests = fallback.requests.lock().unwrap();
+        assert_eq!(fallback_requests.len(), 1);
+        let retried = &fallback_requests[0];
+        assert_eq!(retried.model, "fallback-model");
+        assert_eq!(retried.max_tokens, Some(12288));
+        assert_eq!(retried.temperature, Some(0.2));
+        assert_eq!(retried.handoff_key, request.handoff_key);
+        assert_eq!(retried.json_schema, request.json_schema);
+        assert_eq!(
+            serde_json::to_value(&retried.messages)?,
+            serde_json::to_value(&request.messages)?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_fallback_is_not_called_for_success_or_transport_errors() {
+        for (responses, succeeds, calls) in [
+            (vec![Ok(memory_test_response(true))], true, 1),
+            (vec![Err(anyhow::anyhow!("HTTP 503 unavailable"))], false, 1),
+        ] {
+            let primary = MemoryTestProvider::new(responses);
+            let fallback = MemoryTestProvider::new(Vec::new());
+            let bible = crate::ai::character_guard::CharacterBible::default();
+            let counts = HashMap::new();
+            let result = extract_memory_with_fallback(
+                &primary,
+                test_memory_request(),
+                &bible,
+                &counts,
+                Some(|original| extract_memory_checked(&fallback, original, &bible, &counts)),
+            )
+            .await;
+            assert_eq!(result.is_ok(), succeeds);
+            assert_eq!(primary.requests.lock().unwrap().len(), calls);
+            assert!(fallback.requests.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_fallback_recovers_after_primary_quality_validation_fails_twice() -> Result<()> {
+        let primary = MemoryTestProvider::new(vec![
+            Ok(memory_test_response(false)),
+            Ok(memory_test_response(false)),
+        ]);
+        let fallback = MemoryTestProvider::new(vec![Ok(memory_test_response(true))]);
+        let bible = crate::ai::character_guard::CharacterBible::default();
+        let counts = HashMap::new();
+        let document = extract_memory_with_fallback(
+            &primary,
+            test_memory_request(),
+            &bible,
+            &counts,
+            Some(|original| extract_memory_checked(&fallback, original, &bible, &counts)),
+        )
+        .await?;
+        assert_eq!(document.summary, "Nhân vật đã trở về nhà an toàn.");
+        assert_eq!(primary.requests.lock().unwrap().len(), 2);
+        assert_eq!(fallback.requests.lock().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn validate_document_reports_specific_length_field() {
+        let mut doc = MemoryDocument {
+            summary: "a".repeat(1801),
+            rolling_summary: "Diễn biến nối tiếp tại thành Dương Phố.".into(),
+            characters: Vec::new(),
+            relationships: Vec::new(),
+            glossary: Vec::new(),
+            events: Vec::new(),
+            open_threads: Vec::new(),
+        };
+        let err = validate_document(&doc).unwrap_err().to_string();
+        assert!(err.contains("summary dài 1801 ký tự"), "{err}");
+
+        doc.summary = "Tóm tắt ngắn gọn.".into();
+        doc.rolling_summary = format!("Đầu câu {}.", "a".repeat(8000));
+        let err = validate_document(&doc).unwrap_err().to_string();
+        assert!(err.contains("rolling_summary dài 8009 ký tự"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn invalid_memory_fallback_is_rejected_and_retains_actual_failure_reason() {
+        for (responses, truncated, reason) in [
+            (
+                vec![
+                    Ok(memory_test_response(false)),
+                    Ok(memory_test_response(false)),
+                ],
+                false,
+                "Điền tóm tắt chương",
+            ),
+            (
+                vec![Ok(truncated_memory_response())],
+                true,
+                "chạm giới hạn độ dài",
+            ),
+        ] {
+            let primary = MemoryTestProvider::new(vec![Ok(truncated_memory_response())]);
+            let fallback = MemoryTestProvider::new(responses);
+            let bible = crate::ai::character_guard::CharacterBible::default();
+            let counts = HashMap::new();
+            let error = extract_memory_with_fallback(
+                &primary,
+                test_memory_request(),
+                &bible,
+                &counts,
+                Some(|original| extract_memory_checked(&fallback, original, &bible, &counts)),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error:#}");
+            assert_eq!(
+                error.downcast_ref::<InvalidOutput>().unwrap().truncated,
+                truncated
+            );
+            assert_eq!(primary.requests.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_truncation_without_fallback_remains_an_actionable_error() {
+        let primary = MemoryTestProvider::new(vec![Ok(truncated_memory_response())]);
+        let bible = crate::ai::character_guard::CharacterBible::default();
+        let counts = HashMap::new();
+        let error = extract_memory_with_fallback(
+            &primary,
+            test_memory_request(),
+            &bible,
+            &counts,
+            None::<fn(UnifiedRequest) -> std::future::Ready<Result<MemoryDocument>>>,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("Tăng giới hạn token"));
+        assert!(error.downcast_ref::<InvalidOutput>().unwrap().truncated);
+        assert_eq!(primary.requests.lock().unwrap().len(), 1);
+
+        let settings = AppSettings::default();
+        let request = memory_request_for_profile(
+            test_memory_request(),
+            memory_task_profile(&settings).unwrap(),
+        );
+        assert_eq!(
+            request.max_tokens,
+            Some(crate::ai::batch::MAX_OUTPUT_TOKENS)
+        );
+    }
 
     #[tokio::test]
     async fn plot_is_optional_scoped_versioned_and_invalidates_history() -> Result<()> {

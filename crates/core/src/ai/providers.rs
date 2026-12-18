@@ -16,8 +16,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::time::Duration;
 
-/// Bound connection establishment only. Model inference and response reading have no total
-/// application deadline; provider errors and explicit cancellation terminate the request.
+/// The shared client only limits connection setup. Profiles can opt into a request timeout.
 pub(crate) fn model_http_client() -> Result<Client> {
     static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
     if let Some(client) = CLIENT.get() {
@@ -158,6 +157,7 @@ pub struct HttpLlmProvider {
     api_key: String,
     base_url: Option<String>,
     max_concurrency: usize,
+    timeout_secs: Option<u64>,
 }
 
 impl HttpLlmProvider {
@@ -178,6 +178,7 @@ impl HttpLlmProvider {
             connection.custom_provider_id,
         )?;
         provider.max_concurrency = settings.api_concurrency.max(1);
+        provider.timeout_secs = profile.timeout_secs;
         Ok(provider)
     }
 
@@ -208,6 +209,7 @@ impl HttpLlmProvider {
             api_key,
             base_url: cleaned_base,
             max_concurrency: 4,
+            timeout_secs: None,
         })
     }
 
@@ -222,6 +224,7 @@ impl HttpLlmProvider {
             api_key: api_key.into(),
             base_url,
             max_concurrency: 4,
+            timeout_secs: None,
         }
     }
 
@@ -661,11 +664,19 @@ impl LlmProvider for HttpLlmProvider {
         );
         let gate = crate::ai::rate_limit::ProviderGate::shared(&identity);
         let permit = gate.acquire(self.max_concurrency).await;
-        let result = match self.provider {
-            ProviderId::OpenAi => self.generate_openai_compatible(&req, false).await,
-            ProviderId::Custom => self.generate_openai_compatible(&req, true).await,
-            ProviderId::Anthropic => self.generate_anthropic(&req).await,
-            ProviderId::Gemini => self.generate_gemini(&req).await,
+        let request = async {
+            match self.provider {
+                ProviderId::OpenAi => self.generate_openai_compatible(&req, false).await,
+                ProviderId::Custom => self.generate_openai_compatible(&req, true).await,
+                ProviderId::Anthropic => self.generate_anthropic(&req).await,
+                ProviderId::Gemini => self.generate_gemini(&req).await,
+            }
+        };
+        let result = match self.timeout_secs {
+            Some(seconds) => tokio::time::timeout(Duration::from_secs(seconds), request)
+                .await
+                .map_err(|_| anyhow!("AI timeout sau {seconds} giây"))?,
+            None => request.await,
         };
         if let Err(error) = &result {
             if let Some(failure) = error.downcast_ref::<crate::ai::rate_limit::HttpFailure>()

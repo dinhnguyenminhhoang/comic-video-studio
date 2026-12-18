@@ -231,6 +231,13 @@ pub fn merge_trait_text(existing: &str, incoming: &str, max_chars: usize) -> Str
     result
 }
 
+/// Like `merge_trait_text`, but prioritizes the newest (`incoming`) clauses first so recent
+/// manhua appearance changes (hair, outfit, missing limb, transformation) are never pushed
+/// past downstream char caps by outdated early-chapter or novel descriptions.
+pub fn merge_recent_first_trait_text(existing: &str, incoming: &str, max_chars: usize) -> String {
+    merge_trait_text(incoming, existing, max_chars)
+}
+
 fn clip_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
@@ -1068,7 +1075,7 @@ impl CharacterBible {
             }
             entry.aliases.truncate(16);
             if !mc.appearance.trim().is_empty() {
-                entry.appearance = merge_trait_text(&entry.appearance, &mc.appearance, 500);
+                entry.appearance = merge_recent_first_trait_text(&entry.appearance, &mc.appearance, 500);
             }
             if !mc.personality.trim().is_empty() {
                 entry.personality = merge_trait_text(&entry.personality, &mc.personality, 500);

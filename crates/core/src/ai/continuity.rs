@@ -23,7 +23,18 @@ pub(crate) struct SceneCorrection {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct VisualIdentityGroup {
+    pub character: String,
+    #[serde(default)]
+    pub visual_traits: String,
+    #[serde(default)]
+    pub panel_indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ChapterReview {
+    #[serde(default)]
+    pub visual_identities: Vec<VisualIdentityGroup>,
     pub state_notes: String,
     pub inactive_intervals: Vec<InactiveInterval>,
     pub corrections: Vec<SceneCorrection>,
@@ -484,6 +495,67 @@ pub(crate) fn apply(
             );
         }
     }
+
+    // Cross-check the reviewer's own visual identity clustering against the corrected scenes:
+    // if the reviewer confirmed that a named character appears at panel #idx on the contact sheets,
+    // that panel must actually include that character after corrections (preventing partial fixes
+    // that patch 1-2 panels while leaving adjacent identical-face panels with the wrong name).
+    let mut missing_visual_fixes = Vec::new();
+    for group in &review.visual_identities {
+        let char_name = group.character.trim();
+        if char_name.is_empty()
+            || is_neutral_role_label(char_name)
+            || is_raw_id_or_uuid(char_name)
+            || contains_raw_character_id(char_name)
+        {
+            continue;
+        }
+        let canonical = normalize_name(char_name);
+        let subject = bible.resolve_name(char_name);
+        let same_person = |name: &str| {
+            normalize_name(name) == canonical
+                || subject
+                    .zip(bible.resolve_name(name))
+                    .is_some_and(|(a, b)| {
+                        (a.id.is_some() && a.id == b.id)
+                            || normalize_name(&a.canonical_name)
+                                == normalize_name(&b.canonical_name)
+                    })
+        };
+        for &idx in &group.panel_indices {
+            let Some(scene) = result.get(idx) else {
+                continue;
+            };
+            if !scene.is_story {
+                continue;
+            }
+            let present = scene.characters.iter().any(|c| same_person(c))
+                || scene
+                    .dialogues
+                    .iter()
+                    .any(|d| d.speaker.as_deref().is_some_and(same_person));
+            if !present {
+                missing_visual_fixes.push(format!(
+                    "#{} (panel_id={}): thiếu {} (hiện đang ghi: [{}])",
+                    idx,
+                    scene.panel_id,
+                    char_name,
+                    scene.characters.join(", ")
+                ));
+                if missing_visual_fixes.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        if missing_visual_fixes.len() >= 8 {
+            break;
+        }
+    }
+    ensure!(
+        missing_visual_fixes.is_empty(),
+        "Các khung sau đã được bạn xác nhận trong `visual_identities` nhưng chưa có `correction` đồng bộ lại `characters`/`scene_summary`/`speakers`: {}. Hãy bổ sung `correction` cho các khung này (hoặc bỏ chỉ số khung khỏi `visual_identities` nếu nhân vật không thật sự xuất hiện ở khung đó).",
+        missing_visual_fixes.join("; ")
+    );
     Ok(result)
 }
 
@@ -649,6 +721,7 @@ pub(crate) fn sanitize_and_apply(
         kept_intervals.push(state);
     }
     review.inactive_intervals = kept_intervals;
+    review.visual_identities.clear();
     review.uncertainties.truncate(32);
 
     apply(bible, scenes, review)
@@ -678,6 +751,7 @@ mod tests {
     }
     fn review() -> ChapterReview {
         ChapterReview {
+            visual_identities: vec![],
             state_notes: "Vân Tiêu bất tỉnh. Tiêu Khinh Vương ra lệnh.".into(),
             inactive_intervals: vec![InactiveInterval {
                 character: "Lý Vân Tiêu".into(),
@@ -859,6 +933,7 @@ mod tests {
         });
         let original = vec![scene()];
         let mut messy = ChapterReview {
+            visual_identities: vec![],
             state_notes: "a".repeat(3600),
             inactive_intervals: vec![InactiveInterval {
                 character: "Lý Vân Tiêu".into(),
@@ -897,5 +972,49 @@ mod tests {
         assert!(messy.inactive_intervals.is_empty());
         assert!(messy.state_notes.chars().count() <= 3500);
         assert!(!messy.uncertainties.is_empty());
+    }
+    #[test]
+    fn visual_identities_forces_correction_for_unfixed_mismatched_panels() {
+        let mut bible = CharacterBible::default();
+        bible.characters.push(BibleCharacter {
+            id: Some("id-ly-dat".into()),
+            canonical_name: "Lý Dật".into(),
+            aliases: vec!["Lão Bát".into()],
+            appeared_before: true,
+            manual_authored: true,
+            ..Default::default()
+        });
+        let original = vec![ScenePanelSummary {
+            panel_id: "p38".into(),
+            scene_summary: "Quảng Nguyên Giáp gào thét kinh hãi.".into(),
+            characters: vec!["Quảng Nguyên Giáp".into()],
+            emotion: "kinh hãi".into(),
+            dialogues: vec![],
+            is_story: true,
+            skip_reason: String::new(),
+        }];
+        let mut r = ChapterReview {
+            visual_identities: vec![VisualIdentityGroup {
+                character: "Lý Dật".into(),
+                visual_traits: "Tóc nâu rẽ ngôi giữa, áo tím, khăn cổ xám".into(),
+                panel_indices: vec![0],
+            }],
+            state_notes: "Lý Dật xuất hiện ở #0.".into(),
+            inactive_intervals: vec![],
+            corrections: vec![],
+            uncertainties: vec![],
+        };
+        let err = apply(&bible, &original, &r).unwrap_err().to_string();
+        assert!(err.contains("p38") && err.contains("Lý Dật"), "got: {err}");
+
+        r.corrections.push(SceneCorrection {
+            panel_id: "p38".into(),
+            scene_summary: "Lý Dật gào thét kinh hãi.".into(),
+            characters: vec!["Lý Dật".into()],
+            speakers: vec![],
+            reason: "Cùng khuôn mặt tóc nâu rẽ ngôi giữa áo tím.".into(),
+        });
+        let fixed = apply(&bible, &original, &r).unwrap();
+        assert_eq!(fixed[0].characters, vec!["Lý Dật".to_string()]);
     }
 }

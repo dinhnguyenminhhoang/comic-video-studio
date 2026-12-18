@@ -307,6 +307,12 @@ async fn preflight(pool: &SqlitePool, chapter: &Chapter, series: &Series) -> Res
     let handoff = crate::ai::handoff::handoff_dir()?.is_some();
     let narration = chapter.audio_mode.unwrap_or(series.audio_mode) == AudioMode::Narration;
     let mut tasks = vec!["vision_scene", "translate"];
+    // Only check the standby provider if a truncated response actually needs it.
+    for task in ["continuity_review", "story_memory"] {
+        if settings.task_profiles.contains_key(task) {
+            tasks.push(task);
+        }
+    }
     if narration {
         tasks.push("script");
     }

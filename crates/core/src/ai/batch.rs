@@ -10,6 +10,7 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::time::Instant;
 
 /// Panels (images) per vision request when calling HTTP proxies. Kept at 3 so with up to 2
@@ -234,6 +235,219 @@ where
     Ok(outputs)
 }
 
+/// Successfully analyzed Vision chunks and the items that neither model could cover.
+#[derive(Debug)]
+pub struct VisionSplitResult<I, T> {
+    pub outputs: Vec<T>,
+    pub missing: Vec<I>,
+}
+/// Why a single Vision item needs its dedicated fallback request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionFallbackReason {
+    NoUsableItems,
+    InvalidOutput,
+}
+/// Vision-only recovery that also halves a response containing no usable requested items.
+///
+/// Every retry either splits a chunk or removes at least one covered item. For nonempty
+/// input, chunk attempts are bounded by `2 * items.len() - 1` (excluding JSON corrections).
+/// An unresolved singleton gets at most one custom fallback call. Other task types retain
+/// `generate_split_checked`'s existing behavior.
+///
+/// `missing` may discard unusable or unrequested output before it is retained. Its final
+/// argument and `invalid_output`'s final argument identify fallback responses, allowing the
+/// caller to report the correct model without exposing raw AI responses. Fallback output is
+/// checked in the same way as primary output. Invalid or empty fallback results remain in
+/// `missing`, even when no item succeeds; other provider errors are returned immediately.
+pub async fn generate_vision_split_checked<I, T, F, Fut>(
+    provider: &dyn LlmProvider,
+    items: Vec<I>,
+    build: impl Fn(&[I], &[T]) -> UnifiedRequest + Send + Sync,
+    missing: impl Fn(&[I], &mut T, bool) -> Vec<I> + Send + Sync,
+    check: impl Fn(&[I], &T) -> std::result::Result<(), String> + Send + Sync,
+    invalid_output: impl Fn(&[I], bool) + Send + Sync,
+    fallback: F,
+) -> Result<VisionSplitResult<I, T>>
+where
+    I: Clone + Send + Sync,
+    T: DeserializeOwned + Send + Sync,
+    F: Fn(I, VisionFallbackReason) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<Option<T>>> + Send,
+{
+    let mut outputs = Vec::new();
+    let mut uncovered = Vec::new();
+    let mut pending = vec![items];
+    while let Some(mut chunk) = pending.pop() {
+        if chunk.is_empty() {
+            continue;
+        }
+        let req = build(&chunk, &outputs);
+        let reason = match generate_validated_json_with_check::<T, _>(provider, req, |parsed| {
+            check(&chunk, parsed)
+        })
+        .await
+        {
+            Ok((mut parsed, _)) => {
+                let rest = missing(&chunk, &mut parsed, false);
+                if rest.len() < chunk.len() {
+                    outputs.push(parsed);
+                    if !rest.is_empty() {
+                        pending.push(rest);
+                    }
+                    continue;
+                }
+                VisionFallbackReason::NoUsableItems
+            }
+            Err(err) if err.downcast_ref::<InvalidOutput>().is_some() => {
+                invalid_output(&chunk, false);
+                VisionFallbackReason::InvalidOutput
+            }
+            Err(err) => return Err(err),
+        };
+        if chunk.len() > 1 {
+            let second = chunk.split_off(chunk.len() / 2);
+            // Stack order preserves the requested reading order.
+            pending.push(second);
+            pending.push(chunk);
+            continue;
+        }
+        match fallback(chunk[0].clone(), reason).await {
+            Ok(Some(mut parsed)) => {
+                if check(&chunk, &parsed).is_err() {
+                    invalid_output(&chunk, true);
+                } else if missing(&chunk, &mut parsed, true).is_empty() {
+                    outputs.push(parsed);
+                    continue;
+                }
+            }
+            Ok(None) => {}
+            Err(err) if err.downcast_ref::<InvalidOutput>().is_some() => {
+                invalid_output(&chunk, true);
+            }
+            Err(err) => return Err(err),
+        }
+        uncovered.extend(chunk);
+    }
+    Ok(VisionSplitResult {
+        outputs,
+        missing: uncovered,
+    })
+}
+/// Why a script chunk needs its fallback model or splitting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptFallbackReason {
+    NoUsableItems,
+    InvalidOutput,
+}
+
+/// Script-specific recovery that tries a configured fallback model on the failing chunk first
+/// (keeping narration cohesive across consecutive panels), then halves the chunk if fallback is
+/// absent or also produces unusable/invalid output.
+///
+/// Every loop step either covers at least one item, halves a multi-item chunk, or returns an error
+/// on an unresolved singleton. Real provider/budget errors are returned immediately without
+/// splitting or fallback so job-level retries or budget pauses handle them.
+pub async fn generate_script_split_checked<I, T, F, Fut>(
+    provider: &dyn LlmProvider,
+    items: Vec<I>,
+    build: impl Fn(&[I], &[T]) -> UnifiedRequest + Send + Sync,
+    missing: impl Fn(&[I], &T) -> Vec<I> + Send + Sync,
+    check: impl Fn(&[I], &T) -> std::result::Result<(), String> + Send + Sync,
+    fallback: F,
+) -> Result<Vec<T>>
+where
+    I: Clone + Send + Sync,
+    T: DeserializeOwned + Send + Sync,
+    F: Fn(Vec<I>, UnifiedRequest, ScriptFallbackReason) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<Option<T>>> + Send,
+{
+    let requested = items.len();
+    let mut outputs: Vec<T> = Vec::new();
+    let mut pending: Vec<Vec<I>> = vec![items];
+    while let Some(mut chunk) = pending.pop() {
+        if chunk.is_empty() {
+            continue;
+        }
+        let req = build(&chunk, &outputs);
+        let (reason, primary_err) = match generate_validated_json_with_check::<T, _>(
+            provider,
+            req.clone(),
+            |parsed| check(&chunk, parsed),
+        )
+        .await
+        {
+            Ok((parsed, _)) => {
+                let rest = missing(&chunk, &parsed);
+                if rest.len() < chunk.len() {
+                    outputs.push(parsed);
+                    if !rest.is_empty() {
+                        pending.push(rest);
+                    }
+                    continue;
+                }
+                (ScriptFallbackReason::NoUsableItems, None)
+            }
+            Err(err) if err.downcast_ref::<InvalidOutput>().is_some() => {
+                (ScriptFallbackReason::InvalidOutput, Some(err))
+            }
+            Err(err) => return Err(err),
+        };
+
+        let mut fallback_used = false;
+        let mut fallback_err: Option<anyhow::Error> = None;
+        match fallback(chunk.clone(), req, reason).await {
+            Ok(Some(parsed)) => {
+                fallback_used = true;
+                if check(&chunk, &parsed).is_ok() {
+                    let rest = missing(&chunk, &parsed);
+                    if rest.len() < chunk.len() {
+                        outputs.push(parsed);
+                        if !rest.is_empty() {
+                            pending.push(rest);
+                        }
+                        continue;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) if err.downcast_ref::<InvalidOutput>().is_some() => {
+                fallback_used = true;
+                fallback_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+
+        if chunk.len() > 1 {
+            let second = chunk.split_off(chunk.len() / 2);
+            // Stack order preserves the requested reading order.
+            pending.push(second);
+            pending.push(chunk);
+            continue;
+        }
+
+        if let Some(err) = fallback_err {
+            return Err(err);
+        }
+        if let Some(err) = primary_err {
+            return Err(err);
+        }
+        return Err(anyhow!(
+            "AI không trả về kết quả hợp lệ cho phần này trong {requested} mục đã gửi sau khi tách nhỏ{}.",
+            if fallback_used {
+                " và thử model dự phòng"
+            } else {
+                ""
+            }
+        ));
+    }
+    if outputs.is_empty() && requested > 0 {
+        return Err(anyhow!(
+            "AI không trả về kết quả cho mục nào trong {requested} mục đã gửi."
+        ));
+    }
+    Ok(outputs)
+}
+
 /// Records token usage for every model response, including ones later rejected as invalid.
 pub struct RecordingProvider<'a> {
     pub inner: &'a dyn LlmProvider,
@@ -394,4 +608,551 @@ pub fn assign_panel_coverage(
         ids.sort_by_key(|id| order[id.as_str()]);
     }
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::TokenUsage;
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    struct MockProvider {
+        replies: Mutex<VecDeque<Result<UnifiedResponse>>>,
+        requests: Mutex<Vec<UnifiedRequest>>,
+    }
+
+    impl MockProvider {
+        fn new(replies: Vec<Result<UnifiedResponse>>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for MockProvider {
+        fn id(&self) -> ProviderId {
+            ProviderId::Custom
+        }
+
+        fn caps(&self, _: &str) -> ProviderCaps {
+            ProviderCaps {
+                vision: true,
+                json_schema: false,
+                max_images: 10,
+            }
+        }
+
+        async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+            Ok(Vec::new())
+        }
+
+        async fn generate(&self, req: UnifiedRequest) -> Result<UnifiedResponse> {
+            self.requests.lock().unwrap().push(req);
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected mock request")
+        }
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    struct TestOutput {
+        ids: Vec<usize>,
+    }
+
+    fn response(ids: &[usize]) -> Result<UnifiedResponse> {
+        Ok(UnifiedResponse {
+            text: None,
+            json: Some(json!({"ids": ids})),
+            usage: TokenUsage::default(),
+            finish_reason: "stop".into(),
+            raw_id: None,
+        })
+    }
+
+    fn unreadable_response(truncated: bool) -> Result<UnifiedResponse> {
+        Ok(UnifiedResponse {
+            text: Some("unparseable answer".into()),
+            json: None,
+            usage: TokenUsage::default(),
+            finish_reason: if truncated { "length" } else { "stop" }.into(),
+            raw_id: None,
+        })
+    }
+
+    fn request(items: &[usize], previous: &[TestOutput]) -> UnifiedRequest {
+        UnifiedRequest {
+            model: "primary".into(),
+            system: json!({
+                "items": items,
+                "previous": previous.iter().flat_map(|out| out.ids.iter()).collect::<Vec<_>>()
+            })
+            .to_string(),
+            messages: Vec::new(),
+            json_schema: None,
+            temperature: None,
+            max_tokens: None,
+            handoff_key: None,
+        }
+    }
+
+    fn missing(items: &[usize], output: &mut TestOutput, _: bool) -> Vec<usize> {
+        output.ids.retain(|id| items.contains(id));
+        items
+            .iter()
+            .copied()
+            .filter(|id| !output.ids.contains(id))
+            .collect()
+    }
+
+    fn ids(outputs: &[TestOutput]) -> Vec<usize> {
+        outputs.iter().flat_map(|out| out.ids.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn zero_usable_batches_split_in_reading_order_and_stay_bounded() -> Result<()> {
+        let provider = MockProvider::new((0..7).map(|_| response(&[])).collect());
+        let fallbacks = Mutex::new(Vec::new());
+        let result = generate_vision_split_checked(
+            &provider,
+            vec![1, 2, 3, 4],
+            request,
+            missing,
+            |_, _| Ok(()),
+            |_, _| panic!("valid empty JSON is not InvalidOutput"),
+            |item, reason| {
+                fallbacks.lock().unwrap().push((item, reason));
+                async move { Ok((item % 2 == 1).then_some(TestOutput { ids: vec![item] })) }
+            },
+        )
+        .await?;
+        assert_eq!(ids(&result.outputs), vec![1, 3]);
+        assert_eq!(result.missing, vec![2, 4]);
+        assert_eq!(
+            *fallbacks.lock().unwrap(),
+            (1..=4)
+                .map(|id| (id, VisionFallbackReason::NoUsableItems))
+                .collect::<Vec<_>>()
+        );
+        let requested = provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|req| serde_json::from_str::<Value>(&req.system).unwrap()["items"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            requested,
+            vec![
+                json!([1, 2, 3, 4]),
+                json!([1, 2]),
+                json!([1]),
+                json!([2]),
+                json!([3, 4]),
+                json!([3]),
+                json!([4]),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_success_is_retained_when_singleton_stays_missing() -> Result<()> {
+        let provider = MockProvider::new(vec![response(&[1, 3]), response(&[])]);
+        let result = generate_vision_split_checked(
+            &provider,
+            vec![1, 2, 3],
+            request,
+            missing,
+            |_, _| Ok(()),
+            |_, _| panic!("empty output is not InvalidOutput"),
+            |item, reason| async move {
+                assert_eq!(item, 2);
+                assert_eq!(reason, VisionFallbackReason::NoUsableItems);
+                Ok(None)
+            },
+        )
+        .await?;
+        assert_eq!(ids(&result.outputs), vec![1, 3]);
+        assert_eq!(result.missing, vec![2]);
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            serde_json::from_str::<Value>(&requests[1].system)?,
+            json!({"items": [2], "previous": [1, 3]})
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_chunks_report_items_and_use_singleton_fallback() -> Result<()> {
+        let provider = MockProvider::new(vec![
+            unreadable_response(true),
+            response(&[1]),
+            unreadable_response(true),
+        ]);
+        let invalid = Mutex::new(Vec::new());
+        let coverage_sources = Mutex::new(Vec::new());
+        let result = generate_vision_split_checked(
+            &provider,
+            vec![1, 2],
+            request,
+            |items, output, is_fallback| {
+                coverage_sources
+                    .lock()
+                    .unwrap()
+                    .push((items.to_vec(), is_fallback));
+                missing(items, output, is_fallback)
+            },
+            |_, _| Ok(()),
+            |items, is_fallback| invalid.lock().unwrap().push((items.to_vec(), is_fallback)),
+            |item, reason| async move {
+                assert_eq!(item, 2);
+                assert_eq!(reason, VisionFallbackReason::InvalidOutput);
+                Ok(Some(TestOutput { ids: vec![item] }))
+            },
+        )
+        .await?;
+        assert_eq!(ids(&result.outputs), vec![1, 2]);
+        assert!(result.missing.is_empty());
+        assert_eq!(
+            *invalid.lock().unwrap(),
+            vec![(vec![1, 2], false), (vec![2], false)]
+        );
+        assert_eq!(
+            *coverage_sources.lock().unwrap(),
+            vec![(vec![1], false), (vec![2], true)]
+        );
+        assert_eq!(provider.requests.lock().unwrap().len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_json_and_quality_errors_recover_without_losing_valid_items() -> Result<()> {
+        let provider = MockProvider::new(vec![
+            unreadable_response(false),
+            unreadable_response(false),
+            response(&[0]),
+            response(&[0]),
+            response(&[2]),
+        ]);
+        let invalid = Mutex::new(Vec::new());
+        let result = generate_vision_split_checked(
+            &provider,
+            vec![1, 2],
+            request,
+            missing,
+            |_, output| {
+                if output.ids.contains(&0) {
+                    Err("unusable analysis".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |items, is_fallback| invalid.lock().unwrap().push((items.to_vec(), is_fallback)),
+            |item, reason| async move {
+                assert_eq!(reason, VisionFallbackReason::InvalidOutput);
+                Ok(Some(TestOutput { ids: vec![item] }))
+            },
+        )
+        .await?;
+        assert_eq!(ids(&result.outputs), vec![1, 2]);
+        assert!(result.missing.is_empty());
+        assert_eq!(
+            *invalid.lock().unwrap(),
+            vec![(vec![1, 2], false), (vec![1], false)]
+        );
+        assert_eq!(provider.requests.lock().unwrap().len(), 5);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_fallback_preserves_prior_success_and_reports_missing_item() -> Result<()> {
+        let provider = MockProvider::new(vec![response(&[1]), unreadable_response(true)]);
+        let invalid = Mutex::new(Vec::new());
+        let result = generate_vision_split_checked(
+            &provider,
+            vec![1, 2],
+            request,
+            missing,
+            |_, _| Ok(()),
+            |items, is_fallback| invalid.lock().unwrap().push((items.to_vec(), is_fallback)),
+            |_, _| async {
+                Err(InvalidOutput {
+                    truncated: false,
+                    detail: "private response detail that must not reach the observer".into(),
+                }
+                .into())
+            },
+        )
+        .await?;
+        assert_eq!(ids(&result.outputs), vec![1]);
+        assert_eq!(result.missing, vec![2]);
+        assert_eq!(
+            *invalid.lock().unwrap(),
+            vec![(vec![2], false), (vec![2], true)]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fallback_cannot_introduce_unrequested_items() -> Result<()> {
+        let provider = MockProvider::new(vec![response(&[999])]);
+        let result = generate_vision_split_checked(
+            &provider,
+            vec![7],
+            request,
+            missing,
+            |_, _| Ok(()),
+            |_, _| panic!("unrequested IDs are filtered by coverage"),
+            |item, reason| async move {
+                assert_eq!(reason, VisionFallbackReason::NoUsableItems);
+                Ok(Some(TestOutput {
+                    ids: vec![item, 999],
+                }))
+            },
+        )
+        .await?;
+        assert_eq!(ids(&result.outputs), vec![7]);
+        assert!(result.missing.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fallback_quality_failure_is_reported_and_left_missing() -> Result<()> {
+        let provider = MockProvider::new(vec![response(&[])]);
+        let invalid = Mutex::new(Vec::new());
+        let result = generate_vision_split_checked(
+            &provider,
+            vec![7],
+            request,
+            missing,
+            |_, output| {
+                if output.ids.contains(&0) {
+                    Err("unusable fallback analysis".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |items, is_fallback| invalid.lock().unwrap().push((items.to_vec(), is_fallback)),
+            |_, _| async { Ok(Some(TestOutput { ids: vec![0] })) },
+        )
+        .await?;
+        assert!(result.outputs.is_empty());
+        assert_eq!(result.missing, vec![7]);
+        assert_eq!(*invalid.lock().unwrap(), vec![(vec![7], true)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provider_error_does_not_trigger_split_or_fallback() {
+        let provider = MockProvider::new(vec![Err(anyhow!("connection failed"))]);
+        let error = generate_vision_split_checked(
+            &provider,
+            vec![1, 2],
+            request,
+            missing,
+            |_, _| Ok(()),
+            |_, _| panic!("provider error is not InvalidOutput"),
+            |_, _| async { panic!("provider error must not trigger fallback") },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "connection failed");
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn other_tasks_keep_zero_progress_and_singleton_error_behavior() -> Result<()> {
+        let provider = MockProvider::new(vec![response(&[])]);
+        let error = generate_split_checked(
+            &provider,
+            vec![1, 2],
+            request,
+            |items, output| {
+                items
+                    .iter()
+                    .copied()
+                    .filter(|id| !output.ids.contains(id))
+                    .collect()
+            },
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.downcast_ref::<InvalidOutput>().is_none());
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+
+        let provider = MockProvider::new(vec![unreadable_response(true)]);
+        let error = generate_split_checked(
+            &provider,
+            vec![1],
+            request,
+            |items, _| items.to_vec(),
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.downcast_ref::<InvalidOutput>().is_some());
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn script_empty_output_uses_fallback_on_full_chunk_before_splitting() -> Result<()> {
+        let provider = MockProvider::new(vec![response(&[])]);
+        let fallbacks = Mutex::new(Vec::new());
+        let outputs = generate_script_split_checked(
+            &provider,
+            vec![1, 2, 3, 4],
+            request,
+            |items, output| {
+                if output.ids.is_empty() {
+                    items.to_vec()
+                } else {
+                    Vec::new()
+                }
+            },
+            |_, _| Ok(()),
+            |chunk, _req, reason| {
+                fallbacks.lock().unwrap().push((chunk.clone(), reason));
+                async move { Ok(Some(TestOutput { ids: chunk })) }
+            },
+        )
+        .await?;
+        assert_eq!(ids(&outputs), vec![1, 2, 3, 4]);
+        assert_eq!(
+            *fallbacks.lock().unwrap(),
+            vec![(vec![1, 2, 3, 4], ScriptFallbackReason::NoUsableItems)]
+        );
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn script_empty_output_without_fallback_splits_and_recovers() -> Result<()> {
+        let provider = MockProvider::new(vec![
+            response(&[]),
+            response(&[1, 2]),
+            response(&[3, 4]),
+        ]);
+        let outputs = generate_script_split_checked(
+            &provider,
+            vec![1, 2, 3, 4],
+            request,
+            |items, output| {
+                if output.ids.is_empty() {
+                    items.to_vec()
+                } else {
+                    Vec::new()
+                }
+            },
+            |_, _| Ok(()),
+            |_, _, _| async { Ok(None) },
+        )
+        .await?;
+        assert_eq!(ids(&outputs), vec![1, 2, 3, 4]);
+        let requested = provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|req| serde_json::from_str::<Value>(&req.system).unwrap()["items"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(requested, vec![json!([1, 2, 3, 4]), json!([1, 2]), json!([3, 4])]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn script_invalid_fallback_then_splits_and_recovers_in_reading_order() -> Result<()> {
+        let provider = MockProvider::new(vec![
+            unreadable_response(true),
+            response(&[1, 2]),
+            unreadable_response(true),
+        ]);
+        let fallbacks = Mutex::new(Vec::new());
+        let outputs = generate_script_split_checked(
+            &provider,
+            vec![1, 2, 3, 4],
+            request,
+            |items, output| {
+                if output.ids.is_empty() {
+                    items.to_vec()
+                } else {
+                    Vec::new()
+                }
+            },
+            |_, _| Ok(()),
+            |chunk, _req, reason| {
+                fallbacks.lock().unwrap().push((chunk.clone(), reason));
+                async move {
+                    if chunk.len() > 2 {
+                        Err(InvalidOutput {
+                            truncated: true,
+                            detail: "fallback also truncated".into(),
+                        }
+                        .into())
+                    } else {
+                        Ok(Some(TestOutput { ids: chunk }))
+                    }
+                }
+            },
+        )
+        .await?;
+        assert_eq!(ids(&outputs), vec![1, 2, 3, 4]);
+        assert_eq!(
+            *fallbacks.lock().unwrap(),
+            vec![
+                (vec![1, 2, 3, 4], ScriptFallbackReason::InvalidOutput),
+                (vec![3, 4], ScriptFallbackReason::InvalidOutput),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn script_provider_error_does_not_trigger_split_or_fallback() {
+        let provider = MockProvider::new(vec![Err(anyhow!("connection failed"))]);
+        let error = generate_script_split_checked(
+            &provider,
+            vec![1, 2],
+            request,
+            |items, _| items.to_vec(),
+            |_, _| Ok(()),
+            |_, _, _| async { panic!("provider error must not trigger fallback") },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "connection failed");
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn script_singleton_failure_preserves_invalid_output_error() {
+        let provider = MockProvider::new(vec![unreadable_response(true)]);
+        let error = generate_script_split_checked(
+            &provider,
+            vec![1],
+            request,
+            |items, _| items.to_vec(),
+            |_, _| Ok(()),
+            |_, _, _| async {
+                Err(InvalidOutput {
+                    truncated: false,
+                    detail: "fallback invalid".into(),
+                }
+                .into())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.downcast_ref::<InvalidOutput>().is_some());
+        assert!(error.to_string().contains("fallback invalid"));
+    }
 }

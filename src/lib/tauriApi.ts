@@ -273,6 +273,8 @@ export interface TaskProfile {
   custom_provider_id?: string | null;
   model: string;
   temperature: number;
+  max_output_tokens?: number | null;
+  timeout_secs?: number | null;
 }
 
 export interface BudgetConfig {
