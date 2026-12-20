@@ -249,10 +249,11 @@ enum Commands {
     },
 }
 
-fn make_cli_engine(pool: SqlitePool, ws: &Workspace) -> JobEngine {
-    JobEngine::new(pool, ResourceLimits::default())
+async fn make_cli_engine(pool: SqlitePool, ws: &Workspace) -> Result<JobEngine> {
+    let settings = pipeline_core::settings::load_settings(&pool).await?;
+    Ok(JobEngine::new(pool, ResourceLimits::with_concurrency(settings.api_concurrency, settings.tts_concurrency))
         .with_runner(RunnerOrigin::Agent)
-        .with_workspace(ws.clone())
+        .with_workspace(ws.clone()))
 }
 
 #[tokio::main]
@@ -434,7 +435,7 @@ async fn main() -> Result<()> {
                 .await?
                 .ok_or_else(|| anyhow!("Series not found: {}", chapter.series_id))?;
             let pages = list_pages(&pool, &chapter.id, ws.root()).await?;
-            let engine = make_cli_engine(pool.clone(), &ws);
+            let engine = make_cli_engine(pool.clone(), &ws).await?;
             // The same choice as the app's automatic run (automation::prepare_pages).
             let lang = lang.unwrap_or_else(|| {
                 if series.project_settings.automation.local_ocr {
@@ -469,7 +470,7 @@ async fn main() -> Result<()> {
             ws.ensure_initialized()?;
             let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
-            let engine = make_cli_engine(pool.clone(), &ws);
+            let engine = make_cli_engine(pool.clone(), &ws).await?;
             let mode = if missing_only {
                 RunMode::MissingOnly
             } else {
@@ -537,7 +538,7 @@ async fn main() -> Result<()> {
             ws.ensure_initialized()?;
             let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
-            let engine = make_cli_engine(pool.clone(), &ws);
+            let engine = make_cli_engine(pool.clone(), &ws).await?;
             tracing::info!(chapter_id = %chapter_id, "CLI metadata started");
             let metadata = stop_if_handoff_pending(
                 generate_chapter_metadata(&pool, &engine, &chapter_id).await,
@@ -554,7 +555,7 @@ async fn main() -> Result<()> {
             ws.ensure_initialized()?;
             let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
-            let engine = make_cli_engine(pool.clone(), &ws);
+            let engine = make_cli_engine(pool.clone(), &ws).await?;
             tracing::info!(
                 chapter_id = %chapter_id,
                 fresh,
@@ -597,7 +598,7 @@ async fn main() -> Result<()> {
             ws.ensure_initialized()?;
             let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
-            let engine = make_cli_engine(pool.clone(), &ws);
+            let engine = make_cli_engine(pool.clone(), &ws).await?;
             let series = get_series_by_slug(&pool, &series_slug)
                 .await?
                 .ok_or_else(|| anyhow!("Series slug not found: {series_slug}"))?;
@@ -611,7 +612,7 @@ async fn main() -> Result<()> {
             ws.ensure_initialized()?;
             let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
-            let engine = make_cli_engine(pool.clone(), &ws);
+            let engine = make_cli_engine(pool.clone(), &ws).await?;
             let metadata = stop_if_handoff_pending(
                 generate_compilation_metadata(&pool, &engine, &compilation_id).await,
             )?;
@@ -647,7 +648,7 @@ async fn main() -> Result<()> {
             ws.ensure_initialized()?;
             let _agent_lock = ws.acquire_agent_process_lock()?;
             let pool = connect_and_migrate(&ws.db_path()).await?;
-            let engine = make_cli_engine(pool.clone(), &ws);
+            let engine = make_cli_engine(pool.clone(), &ws).await?;
             if !skip_tts {
                 let chapter = get_chapter_by_id(&pool, &chapter_id).await?
                     .ok_or_else(|| anyhow!("Chapter not found: {chapter_id}"))?;

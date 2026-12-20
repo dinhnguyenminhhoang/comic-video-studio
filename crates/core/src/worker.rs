@@ -26,9 +26,22 @@ pub struct WorkerClient {
 pub struct WorkerPool {
     slots: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<WorkerClient>>>>>>,
     rr: Arc<std::sync::atomic::AtomicUsize>,
+    limits: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl WorkerPool {
+    pub async fn resize_pool(&self, pool_key: &str, max_slots: usize) {
+        let max_slots = max_slots.max(1);
+        self.limits.lock().unwrap().insert(pool_key.into(), max_slots);
+        let retired = self.slots.lock().unwrap().iter().filter_map(|(key, slot)| {
+            let mut parts = key.rsplit('|');
+            let index = parts.next()?.parse::<usize>().ok()?;
+            (parts.next()? == pool_key && index >= max_slots).then(|| slot.clone())
+        }).collect::<Vec<_>>();
+        for slot in retired {
+            if let Ok(mut idle) = slot.try_lock() { idle.take(); }
+        }
+    }
     pub async fn call(
         &self,
         program: &Path,
@@ -47,15 +60,28 @@ impl WorkerPool {
         max_slots: usize,
         req: WorkerRequest,
     ) -> Result<WorkerEvent> {
-        let slots = max_slots.max(1);
+        let slots = *self.limits.lock().unwrap().entry(pool_key.into()).or_insert(max_slots.max(1));
         let slot_idx = if slots == 1 {
             0
         } else {
             self.rr.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % slots
         };
-        let key = format!("{}|{:?}|{pool_key}|{slot_idx}", program.display(), args);
-        let slot = self.slots.lock().unwrap().entry(key).or_default().clone();
-        let mut idle = slot.lock().await;
+        let candidates = {
+            let mut workers = self.slots.lock().unwrap();
+            (0..slots).map(|offset| {
+                let index = (slot_idx + offset) % slots;
+                let key = format!("{}|{:?}|{pool_key}|{index}", program.display(), args);
+                (index, workers.entry(key).or_default().clone())
+            }).collect::<Vec<_>>()
+        };
+        // Prefer an idle worker instead of queuing behind a slow round-robin worker.
+        let available = candidates.iter().find_map(|(index, slot)| {
+            slot.clone().try_lock_owned().ok().map(|guard| (*index, guard))
+        });
+        let (slot_idx, mut idle) = match available {
+            Some(worker) => worker,
+            None => (candidates[0].0, candidates[0].1.clone().lock_owned().await),
+        };
         let mut client = match idle.take() {
             Some(mut client) => {
                 if client.child.try_wait()?.is_none() {
@@ -67,7 +93,8 @@ impl WorkerPool {
             None => WorkerClient::spawn(program, args).await?,
         };
         let result = client.call(req).await;
-        if result.is_ok() {
+        let current_limit = self.limits.lock().unwrap().get(pool_key).copied().unwrap_or(slots);
+        if result.is_ok() && slot_idx < current_limit {
             *idle = Some(client);
         }
         result

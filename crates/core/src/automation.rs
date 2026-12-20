@@ -20,7 +20,7 @@ use crate::settings::load_settings;
 use crate::timeline::{
     build_chapter_timeline, load_chapter_timeline, save_chapter_timeline, validate_timeline_sources,
 };
-use crate::tts::synthesize_segment_tts;
+use crate::tts::synthesize_chapter_tts;
 use anyhow::{Context, Result, anyhow, ensure};
 use sqlx::Row;
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
@@ -725,14 +725,9 @@ async fn produce_chapter(
         !segments.is_empty(),
         "Chương chưa có đoạn kịch bản nào để tạo TTS."
     );
-    for (n, segment) in segments.iter().enumerate() {
-        if segment.audio_file.is_some() {
-            continue;
-        }
-        progress
-            .step("tts", format!("Đoạn {}/{}", n + 1, segments.len()))
-            .await?;
-        synthesize_segment_tts(pool, ws, engine, chapter_id, &segment.id, &project.tts).await?;
+    if segments.iter().any(|segment| segment.audio_file.is_none()) {
+        progress.step("tts", "Tạo giọng cho các đoạn còn thiếu").await?;
+        synthesize_chapter_tts(pool, ws, engine, chapter_id, &project.tts).await?;
     }
 
     progress.step("timeline", "Dựng timeline").await?;

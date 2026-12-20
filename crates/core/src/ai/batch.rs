@@ -246,6 +246,7 @@ pub struct VisionSplitResult<I, T> {
 pub enum VisionFallbackReason {
     NoUsableItems,
     InvalidOutput,
+    ProviderError,
 }
 /// Vision-only recovery that also halves a response containing no usable requested items.
 ///
@@ -274,6 +275,41 @@ where
     F: Fn(I, VisionFallbackReason) -> Fut + Send + Sync,
     Fut: Future<Output = Result<Option<T>>> + Send,
 {
+    generate_vision_split_with_recovery(
+        provider,
+        items,
+        build,
+        missing,
+        check,
+        invalid_output,
+        |_| false,
+        |chunk, reason| fallback(chunk.into_iter().next().unwrap(), reason),
+    )
+    .await
+}
+
+/// Extends Vision recovery to provider failures when the caller's retry policy allows it.
+/// Provider failures send the original chunk to fallback without making smaller primary
+/// requests. A missing fallback preserves the original error; local/budget errors should
+/// always be rejected by `recover_provider_error`. The callback can also request immediate
+/// fallback after the primary output has failed its correction pass.
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_vision_split_with_recovery<I, T, F, Fut>(
+    provider: &dyn LlmProvider,
+    items: Vec<I>,
+    build: impl Fn(&[I], &[T]) -> UnifiedRequest + Send + Sync,
+    missing: impl Fn(&[I], &mut T, bool) -> Vec<I> + Send + Sync,
+    check: impl Fn(&[I], &T) -> std::result::Result<(), String> + Send + Sync,
+    invalid_output: impl Fn(&[I], bool) + Send + Sync,
+    recover_provider_error: impl Fn(&anyhow::Error) -> bool + Send + Sync,
+    fallback: F,
+) -> Result<VisionSplitResult<I, T>>
+where
+    I: Clone + Send + Sync,
+    T: DeserializeOwned + Send + Sync,
+    F: Fn(Vec<I>, VisionFallbackReason) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<Option<T>>> + Send,
+{
     let mut outputs = Vec::new();
     let mut uncovered = Vec::new();
     let mut pending = vec![items];
@@ -282,6 +318,8 @@ where
             continue;
         }
         let req = build(&chunk, &outputs);
+        let mut provider_error = None;
+        let mut fallback_now = false;
         let reason = match generate_validated_json_with_check::<T, _>(provider, req, |parsed| {
             check(&chunk, parsed)
         })
@@ -300,27 +338,41 @@ where
             }
             Err(err) if err.downcast_ref::<InvalidOutput>().is_some() => {
                 invalid_output(&chunk, false);
+                fallback_now = recover_provider_error(&err);
                 VisionFallbackReason::InvalidOutput
+            }
+            Err(err) if recover_provider_error(&err) => {
+                provider_error = Some(err);
+                fallback_now = true;
+                VisionFallbackReason::ProviderError
             }
             Err(err) => return Err(err),
         };
-        if chunk.len() > 1 {
+        if chunk.len() > 1 && !fallback_now {
             let second = chunk.split_off(chunk.len() / 2);
             // Stack order preserves the requested reading order.
             pending.push(second);
             pending.push(chunk);
             continue;
         }
-        match fallback(chunk[0].clone(), reason).await {
+        match fallback(chunk.clone(), reason).await {
             Ok(Some(mut parsed)) => {
                 if check(&chunk, &parsed).is_err() {
                     invalid_output(&chunk, true);
-                } else if missing(&chunk, &mut parsed, true).is_empty() {
-                    outputs.push(parsed);
-                    continue;
+                } else {
+                    let rest = missing(&chunk, &mut parsed, true);
+                    if rest.len() < chunk.len() {
+                        outputs.push(parsed);
+                        uncovered.extend(rest);
+                        continue;
+                    }
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if let Some(err) = provider_error {
+                    return Err(err);
+                }
+            }
             Err(err) if err.downcast_ref::<InvalidOutput>().is_some() => {
                 invalid_output(&chunk, true);
             }
@@ -338,6 +390,7 @@ where
 pub enum ScriptFallbackReason {
     NoUsableItems,
     InvalidOutput,
+    ProviderError,
 }
 
 /// Script-specific recovery that tries a configured fallback model on the failing chunk first
@@ -345,8 +398,8 @@ pub enum ScriptFallbackReason {
 /// absent or also produces unusable/invalid output.
 ///
 /// Every loop step either covers at least one item, halves a multi-item chunk, or returns an error
-/// on an unresolved singleton. Real provider/budget errors are returned immediately without
-/// splitting or fallback so job-level retries or budget pauses handle them.
+/// on an unresolved singleton. A tracked repeated provider error goes straight to fallback;
+/// other provider/budget errors return to job-level retry or pause handling.
 pub async fn generate_script_split_checked<I, T, F, Fut>(
     provider: &dyn LlmProvider,
     items: Vec<I>,
@@ -369,29 +422,31 @@ where
             continue;
         }
         let req = build(&chunk, &outputs);
-        let (reason, primary_err) = match generate_validated_json_with_check::<T, _>(
-            provider,
-            req.clone(),
-            |parsed| check(&chunk, parsed),
-        )
-        .await
-        {
-            Ok((parsed, _)) => {
-                let rest = missing(&chunk, &parsed);
-                if rest.len() < chunk.len() {
-                    outputs.push(parsed);
-                    if !rest.is_empty() {
-                        pending.push(rest);
+        let (reason, primary_err) =
+            match generate_validated_json_with_check::<T, _>(provider, req.clone(), |parsed| {
+                check(&chunk, parsed)
+            })
+            .await
+            {
+                Ok((parsed, _)) => {
+                    let rest = missing(&chunk, &parsed);
+                    if rest.len() < chunk.len() {
+                        outputs.push(parsed);
+                        if !rest.is_empty() {
+                            pending.push(rest);
+                        }
+                        continue;
                     }
-                    continue;
+                    (ScriptFallbackReason::NoUsableItems, None)
                 }
-                (ScriptFallbackReason::NoUsableItems, None)
-            }
-            Err(err) if err.downcast_ref::<InvalidOutput>().is_some() => {
-                (ScriptFallbackReason::InvalidOutput, Some(err))
-            }
-            Err(err) => return Err(err),
-        };
+                Err(err) if err.downcast_ref::<InvalidOutput>().is_some() => {
+                    (ScriptFallbackReason::InvalidOutput, Some(err))
+                }
+                Err(err) if crate::ai::fallback::fallback_required(&err) => {
+                    (ScriptFallbackReason::ProviderError, Some(err))
+                }
+                Err(err) => return Err(err),
+            };
 
         let mut fallback_used = false;
         let mut fallback_err: Option<anyhow::Error> = None;
@@ -968,6 +1023,197 @@ mod tests {
         assert_eq!(provider.requests.lock().unwrap().len(), 1);
     }
 
+    fn provider_failure() -> anyhow::Error {
+        crate::ai::rate_limit::HttpFailure {
+            status: 502,
+            retry_after_secs: None,
+            message: "Could not connect to custom provider".into(),
+        }
+        .into()
+    }
+
+    #[tokio::test]
+    async fn validation_uses_the_configured_retry_count() -> Result<()> {
+        use crate::ai::fallback::{FallbackState, TrackedPrimary};
+        for retries in [0, 1, 3] {
+            let provider = MockProvider::new((0..=retries).map(|_| unreadable_response(false)).collect());
+            let state = FallbackState::with_retries(true, retries);
+            let primary = TrackedPrimary { inner: &provider, state: &state };
+            let error = generate_validated_json_with_check::<TestOutput, _>(
+                &primary, request(&[1], &[]), |_| Ok(()),
+            ).await.unwrap_err();
+            assert!(error.is::<InvalidOutput>());
+            assert_eq!(provider.requests.lock().unwrap().len(), retries as usize + 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn successful_primary_response_resets_errors_and_switching_stops_primary_calls()
+    -> Result<()> {
+        use crate::ai::fallback::{
+            FallbackState, PrimaryFailure, TrackedPrimary, fallback_required,
+        };
+        let provider = MockProvider::new(vec![
+            Err(provider_failure()),
+            response(&[1]),
+            Err(provider_failure()),
+            Err(provider_failure()),
+        ]);
+        let state = FallbackState::new(true);
+        let primary = TrackedPrimary {
+            inner: &provider,
+            state: &state,
+        };
+        assert!(
+            primary
+                .generate(request(&[1], &[]))
+                .await
+                .unwrap_err()
+                .is::<PrimaryFailure>()
+        );
+        primary.generate(request(&[1], &[])).await?;
+        assert!(
+            primary
+                .generate(request(&[1], &[]))
+                .await
+                .unwrap_err()
+                .is::<PrimaryFailure>()
+        );
+        assert!(fallback_required(
+            &primary.generate(request(&[1], &[])).await.unwrap_err()
+        ));
+        assert!(fallback_required(
+            &primary.generate(request(&[1], &[])).await.unwrap_err()
+        ));
+        assert_eq!(provider.requests.lock().unwrap().len(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vision_provider_failure_uses_fallback_after_two_matching_errors() -> Result<()> {
+        use crate::ai::fallback::{FallbackState, TrackedPrimary, fallback_required};
+        let provider = MockProvider::new((0..2).map(|_| Err(provider_failure())).collect());
+        let state = FallbackState::new(true);
+        let primary = TrackedPrimary {
+            inner: &provider,
+            state: &state,
+        };
+        let fallback = MockProvider::new(vec![response(&[1, 2])]);
+        for attempt in 1..=2 {
+            let result = generate_vision_split_with_recovery(
+                &primary,
+                vec![1, 2],
+                request,
+                missing,
+                |_, _| Ok(()),
+                |_, _| panic!("provider failure is not invalid output"),
+                fallback_required,
+                |chunk, reason| {
+                    assert_eq!(reason, VisionFallbackReason::ProviderError);
+                    assert_eq!(chunk, vec![1, 2]);
+                    let fallback = &fallback;
+                    async move {
+                        let mut req = request(&chunk, &[]);
+                        req.model = "gpt-luna-fallback".into();
+                        Ok(Some(
+                            generate_validated_json_with_check::<TestOutput, _>(
+                                fallback,
+                                req,
+                                |_| Ok(()),
+                            )
+                            .await?
+                            .0,
+                        ))
+                    }
+                },
+            )
+            .await;
+            if attempt < 2 {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .downcast_ref::<crate::ai::rate_limit::HttpFailure>()
+                        .is_some()
+                );
+                assert!(fallback.requests.lock().unwrap().is_empty());
+            } else {
+                let result = result?;
+                assert_eq!(ids(&result.outputs), vec![1, 2]);
+                assert!(result.missing.is_empty());
+            }
+        }
+        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+        let calls = fallback.requests.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].model, "gpt-luna-fallback");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vision_provider_failure_without_fallback_preserves_original_error() {
+        let primary = MockProvider::new(vec![Err(provider_failure())]);
+        let error = generate_vision_split_with_recovery::<_, TestOutput, _, _>(
+            &primary,
+            vec![1, 2],
+            request,
+            missing,
+            |_, _| Ok(()),
+            |_, _| {},
+            |_| true,
+            |_, _| async { Ok(None) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::ai::rate_limit::HttpFailure>()
+                .unwrap()
+                .status,
+            502
+        );
+        assert_eq!(primary.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn vision_provider_fallback_failure_is_returned_without_looping() {
+        let primary = MockProvider::new(vec![Err(provider_failure())]);
+        let error = generate_vision_split_with_recovery::<_, TestOutput, _, _>(
+            &primary,
+            vec![1, 2],
+            request,
+            missing,
+            |_, _| Ok(()),
+            |_, _| {},
+            |_| true,
+            |_, _| async { Err(anyhow!("fallback provider also failed")) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "fallback provider also failed");
+        assert_eq!(primary.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn vision_provider_fallback_retains_valid_items_and_reports_missing() -> Result<()> {
+        let primary = MockProvider::new(vec![Err(provider_failure())]);
+        let result = generate_vision_split_with_recovery(
+            &primary,
+            vec![1, 2],
+            request,
+            missing,
+            |_, _| Ok(()),
+            |_, _| {},
+            |_| true,
+            |_, _| async { Ok(Some(TestOutput { ids: vec![1, 99] })) },
+        )
+        .await?;
+        assert_eq!(ids(&result.outputs), vec![1]);
+        assert_eq!(result.missing, vec![2]);
+        assert_eq!(primary.requests.lock().unwrap().len(), 1);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn other_tasks_keep_zero_progress_and_singleton_error_behavior() -> Result<()> {
         let provider = MockProvider::new(vec![response(&[])]);
@@ -1037,11 +1283,7 @@ mod tests {
 
     #[tokio::test]
     async fn script_empty_output_without_fallback_splits_and_recovers() -> Result<()> {
-        let provider = MockProvider::new(vec![
-            response(&[]),
-            response(&[1, 2]),
-            response(&[3, 4]),
-        ]);
+        let provider = MockProvider::new(vec![response(&[]), response(&[1, 2]), response(&[3, 4])]);
         let outputs = generate_script_split_checked(
             &provider,
             vec![1, 2, 3, 4],
@@ -1065,7 +1307,10 @@ mod tests {
             .iter()
             .map(|req| serde_json::from_str::<Value>(&req.system).unwrap()["items"].clone())
             .collect::<Vec<_>>();
-        assert_eq!(requested, vec![json!([1, 2, 3, 4]), json!([1, 2]), json!([3, 4])]);
+        assert_eq!(
+            requested,
+            vec![json!([1, 2, 3, 4]), json!([1, 2]), json!([3, 4])]
+        );
         Ok(())
     }
 
@@ -1131,6 +1376,54 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.to_string(), "connection failed");
         assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn script_retries_stay_on_fallback_after_two_matching_primary_errors() -> Result<()> {
+        use crate::ai::fallback::{FallbackState, TrackedPrimary};
+        let provider = MockProvider::new(vec![Err(provider_failure()), Err(provider_failure())]);
+        let state = FallbackState::new(true);
+        let primary = TrackedPrimary {
+            inner: &provider,
+            state: &state,
+        };
+        let fallback_calls = std::sync::atomic::AtomicUsize::new(0);
+        for attempt in 1..=3 {
+            let result = generate_script_split_checked(
+                &primary,
+                vec![1, 2],
+                request,
+                |items, output: &TestOutput| {
+                    items
+                        .iter()
+                        .copied()
+                        .filter(|id| !output.ids.contains(id))
+                        .collect()
+                },
+                |_, _| Ok(()),
+                |chunk, req, reason| {
+                    assert_eq!(reason, ScriptFallbackReason::ProviderError);
+                    assert_eq!(req.model, "primary");
+                    let call = fallback_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    async move {
+                        if call == 0 {
+                            Err(provider_failure())
+                        } else {
+                            Ok(Some(TestOutput { ids: chunk }))
+                        }
+                    }
+                },
+            )
+            .await;
+            if attempt < 3 {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(ids(&result?), vec![1, 2]);
+            }
+        }
+        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+        assert_eq!(fallback_calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        Ok(())
     }
 
     #[tokio::test]

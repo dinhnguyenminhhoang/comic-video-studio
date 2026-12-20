@@ -464,9 +464,9 @@ async fn synthesize_gemini_tts(
 
 pub(crate) fn tts_resource_kind(cfg: &TtsConfig) -> ResourceKind {
     if cfg.backend == TtsBackend::Local && is_vieneu_voice(&cfg.voice) {
-        ResourceKind::Gpu
+        ResourceKind::TtsGpu
     } else {
-        ResourceKind::Api
+        ResourceKind::Tts
     }
 }
 
@@ -474,9 +474,9 @@ async fn synthesize_local_worker(engine: &JobEngine, text: &str, cfg: &TtsConfig
     let python = resolve_worker_python()?;
     let is_vieneu = is_vieneu_voice(&cfg.voice);
     let (pool_key, max_slots) = if is_vieneu {
-        ("vieneu", 1)
+        ("vieneu", engine.tts_concurrency())
     } else {
-        ("edge_tts", 4)
+        ("edge_tts", engine.tts_concurrency())
     };
     let skip_wav_convert = !is_vieneu && resolve_ffmpeg_binaries().0.is_some();
     let evt = engine.speech_workers
@@ -1611,30 +1611,13 @@ pub async fn synthesize_chapter_tts(
     let mut last_error = String::new();
     let mut in_a_row = 0;
 
-    if cfg.backend == TtsBackend::Local {
-        for (position, seg) in segments.into_iter().enumerate() {
-            match synthesize_segment_tts(pool, ws, engine, chapter_id, &seg.id, cfg).await {
-                Ok(updated) => {
-                    in_a_row = 0;
-                    out.push(updated);
-                }
-                Err(error) => {
-                    failed.push((position + 1).to_string());
-                    last_error = error.to_string();
-                    in_a_row += 1;
-                    // Several in a row means the engine or its setup is broken, not one request.
-                    if in_a_row >= MAX_FAILURES_IN_A_ROW {
-                        break;
-                    }
-                }
-            }
-        }
-    } else {
+    {
         let mut iter = segments.into_iter().enumerate();
         let mut running = futures_util::stream::FuturesUnordered::new();
         let mut completed = Vec::new();
         loop {
-            while running.len() < 4 && in_a_row < MAX_FAILURES_IN_A_ROW {
+            let limit = engine.tts_concurrency();
+            while running.len() < limit && in_a_row < MAX_FAILURES_IN_A_ROW {
                 let Some((position, seg)) = iter.next() else {
                     break;
                 };
@@ -1643,7 +1626,11 @@ pub async fn synthesize_chapter_tts(
                     (position, res)
                 });
             }
-            let Some((position, res)) = running.next().await else {
+            let next = tokio::select! {
+                next = running.next() => next,
+                _ = engine.wait_tts_limit_change(limit) => continue,
+            };
+            let Some((position, res)) = next else {
                 break;
             };
             match res {

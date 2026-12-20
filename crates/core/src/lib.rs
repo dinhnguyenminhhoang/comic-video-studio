@@ -1,6 +1,7 @@
 pub mod ai;
 pub mod automation;
 pub mod compilation;
+pub mod concurrency;
 pub mod db;
 pub mod flow;
 pub mod gdrive;

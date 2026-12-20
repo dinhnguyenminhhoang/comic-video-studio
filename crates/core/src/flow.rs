@@ -4,7 +4,7 @@ use crate::Workspace;
 use crate::ai::pipeline::{RunMode, run_generate_script_configured};
 use crate::db::{SqlitePool, list_script_segments};
 use crate::job::JobEngine;
-use crate::models::{ScriptSegmentRecord, TtsBackend, TtsConfig};
+use crate::models::{ScriptSegmentRecord, TtsConfig};
 use crate::tts::synthesize_segment_tts;
 use anyhow::{Result, anyhow};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -125,12 +125,8 @@ async fn speak_segments(
     let mut failures = 0;
     let mut last_pass = false;
     let mut last_error = None;
-    let max_parallel = if tts.backend == TtsBackend::Local {
-        1
-    } else {
-        4
-    };
     loop {
+        let limit = engine.tts_concurrency();
         let finished = writing.finished.is_cancelled();
         if finished && !last_pass && in_flight.is_empty() {
             last_pass = true;
@@ -139,11 +135,11 @@ async fn speak_segments(
         }
         // After a failed script only what this run wrote is spoken, so the error shows soon.
         let include_earlier = finished && writing.succeeded.load(Ordering::Relaxed);
-        if running.len() < max_parallel && failures < MAX_FAILURES_IN_A_ROW {
+        if running.len() < engine.tts_concurrency() && failures < MAX_FAILURES_IN_A_ROW {
             match list_script_segments(pool, chapter_id).await {
                 Ok(segments) => {
                     for segment in segments {
-                        if running.len() >= max_parallel {
+                        if running.len() >= engine.tts_concurrency() {
                             break;
                         }
                         if segment.audio_file.is_none()
@@ -168,6 +164,7 @@ async fn speak_segments(
         }
         if !running.is_empty() {
             tokio::select! {
+                _ = engine.wait_tts_limit_change(limit) => {},
                 Some((id, res)) = running.next() => {
                     in_flight.remove(&id);
                     match res {
@@ -179,7 +176,7 @@ async fn speak_segments(
                         }
                     }
                 }
-                _ = tokio::time::sleep(POLL), if !finished && running.len() < max_parallel => {}
+                _ = tokio::time::sleep(POLL), if !finished && running.len() < engine.tts_concurrency() => {}
             }
             continue;
         }

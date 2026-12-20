@@ -1276,6 +1276,10 @@ pub struct ImportChapterResult {
 pub struct JobRecord {
     pub id: String,
     pub chapter_id: String,
+    #[serde(default)]
+    pub series_name: Option<String>,
+    #[serde(default)]
+    pub chapter_number: Option<String>,
     pub step: String,
     pub item_key: String,
     #[serde(default)]
@@ -1322,6 +1326,9 @@ pub struct TaskProfile {
     pub max_output_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// Retries after the first matching provider failure; None inherits app settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_retries: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1482,7 +1489,12 @@ pub struct CustomProviderConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub workspace_root: Option<String>,
+    #[serde(default = "default_concurrency", deserialize_with = "deserialize_concurrency")]
     pub api_concurrency: usize,
+    #[serde(default = "default_concurrency", deserialize_with = "deserialize_concurrency")]
+    pub tts_concurrency: usize,
+    #[serde(default = "default_fallback_retries", deserialize_with = "deserialize_fallback_retries")]
+    pub fallback_retries: u32,
     pub budgets: BudgetConfig,
     /// Optional custom base URLs per provider (e.g. `https://oxy.portfolio-platform.store/api-proxy`)
     #[serde(default = "default_provider_base_urls")]
@@ -1494,6 +1506,21 @@ pub struct AppSettings {
     pub task_profiles: HashMap<String, TaskProfile>,
     #[serde(default)]
     pub google_drive: GoogleDriveSettings,
+}
+
+pub const MAX_CONCURRENCY: usize = 64;
+pub const MAX_FALLBACK_RETRIES: u32 = 10;
+pub const fn default_concurrency() -> usize { 4 }
+pub const fn default_fallback_retries() -> u32 { 1 }
+fn deserialize_concurrency<'de, D: serde::Deserializer<'de>>(de: D) -> Result<usize, D::Error> {
+    let value = serde_json::Value::deserialize(de)?;
+    Ok(value.as_u64().filter(|n| *n > 0 && *n <= MAX_CONCURRENCY as u64)
+        .map(|n| n as usize).unwrap_or_else(default_concurrency))
+}
+fn deserialize_fallback_retries<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u32, D::Error> {
+    let value = serde_json::Value::deserialize(de)?;
+    Ok(value.as_u64().filter(|n| *n <= MAX_FALLBACK_RETRIES as u64)
+        .map(|n| n as u32).unwrap_or_else(default_fallback_retries))
 }
 
 fn default_provider_base_urls() -> HashMap<ProviderId, String> {
@@ -1517,6 +1544,7 @@ impl Default for AppSettings {
                 temperature: 0.2,
                 max_output_tokens: None,
                 timeout_secs: None,
+                fallback_retries: None,
             },
         );
         profiles.insert(
@@ -1528,6 +1556,7 @@ impl Default for AppSettings {
                 temperature: 0.4,
                 max_output_tokens: None,
                 timeout_secs: None,
+                fallback_retries: None,
             },
         );
         profiles.insert(
@@ -1539,6 +1568,7 @@ impl Default for AppSettings {
                 temperature: 0.6,
                 max_output_tokens: None,
                 timeout_secs: None,
+                fallback_retries: None,
             },
         );
         profiles.insert(
@@ -1550,6 +1580,7 @@ impl Default for AppSettings {
                 temperature: 0.4,
                 max_output_tokens: None,
                 timeout_secs: None,
+                fallback_retries: None,
             },
         );
         profiles.insert(
@@ -1561,11 +1592,14 @@ impl Default for AppSettings {
                 temperature: 0.0,
                 max_output_tokens: None,
                 timeout_secs: None,
+                fallback_retries: None,
             },
         );
         Self {
             workspace_root: None,
-            api_concurrency: 3,
+            api_concurrency: default_concurrency(),
+            tts_concurrency: default_concurrency(),
+            fallback_retries: default_fallback_retries(),
             budgets: BudgetConfig::default(),
             provider_base_urls: default_provider_base_urls(),
             custom_providers: vec![CustomProviderConfig {

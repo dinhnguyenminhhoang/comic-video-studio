@@ -42,3 +42,14 @@ button:disabled {
   outline: 2px solid #818cf8;
   outline-offset: 2px;
 }
+
+/* Opaque, bounded scroll content avoids large translucent paint surfaces in WebView2. */
+[data-workspace-scroll] {
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+.settings-page > section,
+.settings-page > div > section {
+  background-color: #18181b;
+}
+.settings-page fieldset { min-width: 0; }

@@ -5,6 +5,15 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+static API_CONCURRENCY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub fn set_api_concurrency(limit: usize) {
+    API_CONCURRENCY.store(limit.max(1), std::sync::atomic::Ordering::Relaxed);
+    if let Some(gates) = GATES.get() {
+        for gate in gates.lock().unwrap().values() { gate.changed.notify_waiters(); }
+    }
+}
+static GATES: OnceLock<Mutex<HashMap<String, Arc<ProviderGate>>>> = OnceLock::new();
+
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct HttpFailure {
@@ -42,6 +51,7 @@ pub fn retry_after(header: Option<&str>, body: &str) -> Option<u64> {
 struct State {
     active: usize,
     limit: usize,
+    configured_maximum: usize,
     successes: usize,
     cooldown: Option<Instant>,
 }
@@ -54,30 +64,30 @@ pub struct ProviderGate {
 
 impl ProviderGate {
     pub fn shared(identity: &str) -> Arc<Self> {
-        static GATES: OnceLock<Mutex<HashMap<String, Arc<ProviderGate>>>> = OnceLock::new();
         let mut gates = GATES.get_or_init(Mutex::default).lock().unwrap();
         gates.entry(identity.to_string()).or_default().clone()
     }
 
     pub async fn acquire(self: &Arc<Self>, maximum: usize) -> ProviderPermit {
-        let maximum = maximum.max(1);
         loop {
+            let configured = API_CONCURRENCY.load(std::sync::atomic::Ordering::Relaxed);
+            let maximum = if configured == 0 { maximum.max(1) } else { configured };
             // Register before checking the state to avoid missing a release notification.
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let deadline = {
                 let mut state = self.state.lock().unwrap();
-                if state.limit == 0 {
+                if state.limit == 0 || state.limit == state.configured_maximum {
                     state.limit = maximum;
                 }
                 state.limit = state.limit.min(maximum);
+                state.configured_maximum = maximum;
                 let deadline = state.cooldown.filter(|until| *until > Instant::now());
                 if deadline.is_none() && state.active < state.limit {
                     state.active += 1;
                     return ProviderPermit {
                         gate: self.clone(),
-                        maximum,
                     };
                 }
                 deadline
@@ -93,7 +103,6 @@ impl ProviderGate {
 
 pub struct ProviderPermit {
     gate: Arc<ProviderGate>,
-    maximum: usize,
 }
 
 impl ProviderPermit {
@@ -113,7 +122,7 @@ impl ProviderPermit {
         let mut state = self.gate.state.lock().unwrap();
         state.successes += 1;
         if state.successes >= 8 {
-            state.limit = (state.limit + 1).min(self.maximum);
+            state.limit = (state.limit + 1).min(state.configured_maximum.max(1));
             state.successes = 0;
         }
     }

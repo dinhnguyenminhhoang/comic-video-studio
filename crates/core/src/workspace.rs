@@ -180,6 +180,20 @@ impl Workspace {
         self.root.join("cache")
     }
 
+    /// Speech workers may use the GPU together; image work still needs its exclusive lock.
+    pub async fn acquire_shared_hardware_lock(&self, name: &str) -> Result<std::fs::File> {
+        fs::create_dir_all(self.locks_dir())?;
+        let path = self.locks_dir().join(format!("{}.lock", safe_lock_key(name)));
+        let file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(250)).await,
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
+    }
+
     pub fn chapter_dir(&self, series_slug: &str, chapter_slug: &str) -> PathBuf {
         self.root
             .join("series")

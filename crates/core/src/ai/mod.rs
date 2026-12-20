@@ -1,6 +1,7 @@
 pub mod batch;
 pub mod character_guard;
 pub(crate) mod continuity;
+pub(crate) mod fallback;
 pub mod handoff;
 pub mod pipeline;
 pub mod pricing;
@@ -66,6 +67,7 @@ pub struct UnifiedResponse {
 
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
+    fn output_retries(&self) -> u32 { crate::models::default_fallback_retries() }
     fn id(&self) -> ProviderId;
     fn caps(&self, model: &str) -> ProviderCaps;
     async fn list_models(&self) -> Result<Vec<ModelInfo>>;

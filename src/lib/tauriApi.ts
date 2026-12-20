@@ -275,6 +275,7 @@ export interface TaskProfile {
   temperature: number;
   max_output_tokens?: number | null;
   timeout_secs?: number | null;
+  fallback_retries?: number | null;
 }
 
 export interface BudgetConfig {
@@ -397,6 +398,8 @@ export function providerConfigKey(provider: ProviderId, customProviderId?: strin
 export interface AppSettings {
   workspace_root: string | null;
   api_concurrency: number;
+  tts_concurrency?: number | null;
+  fallback_retries?: number | null;
   budgets: BudgetConfig;
   provider_base_urls: Partial<Record<ProviderId, string>>;
   custom_providers: CustomProviderConfig[];
@@ -871,6 +874,8 @@ export interface BatchImportResult {
 export interface JobRecord {
   id: string;
   chapter_id: string;
+  series_name?: string | null;
+  chapter_number?: string | null;
   step: string;
   item_key: string;
   runner?: RunnerOrigin;

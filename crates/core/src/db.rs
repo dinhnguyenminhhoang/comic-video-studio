@@ -487,11 +487,13 @@ pub async fn list_jobs(
     let runner_str = runner.map(|r| r.as_str());
     let rows = sqlx::query(
         r#"
-        SELECT id, chapter_id, step, item_key, runner, status, attempts, input_hash, output_ref, error, started_at, finished_at, created_at
-        FROM jobs
-        WHERE (? IS NULL OR chapter_id = ?)
-          AND (? IS NULL OR runner = ?)
-        ORDER BY rowid DESC
+        SELECT j.*, s.name AS series_name, c.number AS chapter_number
+        FROM jobs j
+        LEFT JOIN chapters c ON c.id = j.chapter_id
+        LEFT JOIN series s ON s.id = c.series_id
+        WHERE (? IS NULL OR j.chapter_id = ?)
+          AND (? IS NULL OR j.runner = ?)
+        ORDER BY j.rowid DESC
         LIMIT 200
         "#,
     )
@@ -507,6 +509,8 @@ pub async fn list_jobs(
         .map(|r| JobRecord {
             id: r.get("id"),
             chapter_id: r.get("chapter_id"),
+            series_name: r.get("series_name"),
+            chapter_number: r.get("chapter_number"),
             step: r.get("step"),
             item_key: r.get("item_key"),
             runner: RunnerOrigin::from_db(r.get::<String, _>("runner").as_str()),

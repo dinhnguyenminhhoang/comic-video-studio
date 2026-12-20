@@ -6,6 +6,7 @@ import {
   isTauriRuntime,
   tauriApi,
   type JobStatus,
+  type JobRecord,
   type RunnerOrigin,
   type RuntimeLogSnapshot,
 } from "../lib/tauriApi";
@@ -22,6 +23,10 @@ const STATUS_BADGE: Record<JobStatus, string> = {
 
 const POLL_MS = 2500;
 
+function jobContext(job: JobRecord): string {
+  return `${job.series_name || "Không có thông tin truyện"} · Chapter ${job.chapter_number || job.chapter_id}`;
+}
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -35,7 +40,8 @@ function logLineClass(line: string): string {
 }
 
 export function JobsView() {
-  const { jobs, setJobs } = useAppStore();
+  const jobs = useAppStore((state) => state.jobs);
+  const setJobs = useAppStore((state) => state.setJobs);
   const [activeRunner, setActiveRunner] = useState<RunnerOrigin>("app");
   const [loading, setLoading] = useState(false);
   const [agentActive, setAgentActive] = useState(false);
@@ -100,11 +106,17 @@ export function JobsView() {
   );
 
   const filteredLogLines = useMemo(() => {
-    const lines = logSnapshot?.lines ?? [];
+    const lines = (logSnapshot?.lines ?? []).map((line) => {
+      const id = line.match(/job_id[=:]\s*["']?([\w-]+)/)?.[1];
+      const job = id ? jobs.find((item) => item.id === id) : undefined;
+      return job ? `[${jobContext(job)}] ${line}` : line;
+    });
     const q = logQuery.trim().toLowerCase();
     if (!q) return lines;
     return lines.filter((line) => line.toLowerCase().includes(q));
-  }, [logSnapshot, logQuery]);
+  }, [logSnapshot, logQuery, jobs]);
+
+  const failedJobs = visibleJobs.filter((job) => job.status === "failed" && job.error);
 
   useEffect(() => {
     if (autoScroll && consoleRef.current) {
@@ -201,6 +213,18 @@ export function JobsView() {
           Làm mới
         </button>
       </div>
+
+      <section aria-label="Nhật ký lỗi" className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
+        <h3 className="text-sm font-semibold text-red-200">Nhật ký lỗi · {activeRunner === "app" ? "Ứng dụng" : "Chat / Agent"}</h3>
+        {failedJobs.length === 0 ? <p className="mt-2 text-xs text-zinc-400">Chưa có tác vụ lỗi trong danh sách hiện tại.</p>
+          : <div className="mt-3 max-h-72 space-y-3 overflow-y-auto">
+            {failedJobs.map((job) => <article key={job.id} className="rounded-md border border-red-500/20 p-3">
+              <p className="text-xs font-medium text-zinc-100">{jobContext(job)}</p>
+              <p className="mt-1 text-xs text-zinc-400">{job.step} · {job.item_key} · {job.finished_at ?? job.created_at}</p>
+              <pre className="mt-2 whitespace-pre-wrap break-words text-xs text-red-200">{job.error}</pre>
+            </article>)}
+          </div>}
+      </section>
 
       {/* Live Rolling Runtime Log File Panel */}
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
@@ -314,6 +338,7 @@ export function JobsView() {
               <thead className="border-b border-zinc-800 text-[11px] uppercase text-zinc-400">
                 <tr>
                   <th className="py-2 pr-3">Bước</th>
+                  <th className="py-2 pr-3">Truyện / Chapter</th>
                   <th className="py-2 pr-3">Mục</th>
                   <th className="py-2 pr-3">Trạng thái</th>
                   <th className="py-2 pr-3">Thử lại</th>
@@ -328,6 +353,7 @@ export function JobsView() {
                   return (
                     <tr key={job.id} className="text-zinc-200">
                       <td className="py-2.5 pr-3 font-mono">{job.step}</td>
+                      <td className="max-w-56 py-2.5 pr-3 text-zinc-300" title={jobContext(job)}>{jobContext(job)}</td>
                       <td className="py-2.5 pr-3 font-mono text-zinc-400">{job.item_key}</td>
                       <td className="py-2.5 pr-3">
                         {handoffPause ? (

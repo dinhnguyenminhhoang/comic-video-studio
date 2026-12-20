@@ -675,7 +675,7 @@ impl LlmProvider for HttpLlmProvider {
         let result = match self.timeout_secs {
             Some(seconds) => tokio::time::timeout(Duration::from_secs(seconds), request)
                 .await
-                .map_err(|_| anyhow!("AI timeout sau {seconds} giây"))?,
+                .with_context(|| format!("AI timeout sau {seconds} giây"))?,
             None => request.await,
         };
         if let Err(error) = &result {
@@ -860,53 +860,27 @@ where
         );
     }
 
-    let first = provider.generate(req.clone()).await?;
-    let problem = match read_answer::<T>(&first, schema.as_ref()) {
-        Ok(parsed) => match check(&parsed) {
-            Ok(()) => return Ok((parsed, first)),
-            Err(problem) => problem,
-        },
-        Err(_) if is_truncated(&first.finish_reason) => return Err(truncated_error()),
-        Err((problem, _)) => problem,
-    };
-    if let Some(text) = answer_text(&first) {
-        req.messages.push(ChatMessage {
-            role: "assistant".into(),
-            parts: vec![ContentPart {
-                text: Some(text),
-                image_path: None,
-            }],
-        });
-    }
-    req.messages.push(ChatMessage {
-        role: "user".into(),
-        parts: vec![ContentPart {
-            text: Some(shape::correction(schema.as_ref(), &problem)),
-            image_path: None,
-        }],
-    });
-
-    let second = provider.generate(req).await?;
-    match read_answer::<T>(&second, schema.as_ref()) {
-        Ok(parsed) => match check(&parsed) {
-            Ok(()) => Ok((parsed, second)),
-            Err(reason) => Err(InvalidOutput {
+    let retries = provider.output_retries().min(crate::models::MAX_FALLBACK_RETRIES);
+    for attempt in 0..=retries {
+        let response = provider.generate(req.clone()).await?;
+        let (problem, detail) = match read_answer::<T>(&response, schema.as_ref()) {
+            Ok(parsed) => match check(&parsed) {
+                Ok(()) => return Ok((parsed, response)),
+                Err(problem) => (problem.clone(), problem),
+            },
+            Err(_) if is_truncated(&response.finish_reason) => return Err(truncated_error()),
+            Err((problem, detail)) => (problem, detail),
+        };
+        if attempt == retries {
+            return Err(InvalidOutput {
                 truncated: false,
-                detail: format!(
-                    "Output quality validation failed twice: {reason} | AI trả về: {}",
-                    response_preview(&second)
-                ),
-            }
-            .into()),
-        },
-        Err(_) if is_truncated(&second.finish_reason) => Err(truncated_error()),
-        Err((_, reason)) => Err(InvalidOutput {
-            truncated: false,
-            detail: format!(
-                "JSON validation failed twice: {reason} | AI trả về: {}",
-                response_preview(&second)
-            ),
+                detail: format!("Output validation failed after {} attempts: {detail} | AI trả về: {}", attempt + 1, response_preview(&response)),
+            }.into());
         }
-        .into()),
+        if let Some(text) = answer_text(&response) {
+            req.messages.push(ChatMessage { role: "assistant".into(), parts: vec![ContentPart { text: Some(text), image_path: None }] });
+        }
+        req.messages.push(ChatMessage { role: "user".into(), parts: vec![ContentPart { text: Some(shape::correction(schema.as_ref(), &problem)), image_path: None }] });
     }
+    unreachable!("bounded validation loop always returns")
 }

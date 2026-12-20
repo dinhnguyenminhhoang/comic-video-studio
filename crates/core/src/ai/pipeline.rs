@@ -6,6 +6,7 @@ use crate::ai::batch::{
     generate_script_split_checked, generate_split_checked, narration_word_budget,
     pack_missing_units, page_units, proportional_words, relative_box,
 };
+use crate::ai::fallback::{FallbackState, PrimaryFailure, TrackedPrimary, fallback_required};
 use crate::ai::pricing::estimate_cost_usd;
 use crate::ai::prompts::load_prompt;
 use crate::ai::providers::{
@@ -57,6 +58,21 @@ fn require_profile(profiles: &HashMap<String, TaskProfile>, key: &str) -> Result
 const RECONNECT_DELAY_SECS: u64 = 10;
 
 pub(crate) fn classify_llm_error(err: anyhow::Error) -> JobError {
+    if fallback_required(&err) {
+        return JobError::Permanent(format!("{err:#}"));
+    }
+    if let Some(primary) = err.downcast_ref::<PrimaryFailure>() {
+        let chain = format!("{err:#}");
+        let retry_after_secs = err
+            .downcast_ref::<crate::ai::rate_limit::HttpFailure>()
+            .and_then(|failure| failure.retry_after_secs)
+            .or_else(|| is_connection_error(&chain).then_some(RECONNECT_DELAY_SECS));
+        return JobError::FallbackRetry {
+            message: chain,
+            retry_after_secs,
+            max_attempts: primary.retry_budget,
+        };
+    }
     let msg = err.to_string();
     if let Some(failure) = err.downcast_ref::<crate::ai::rate_limit::HttpFailure>()
         && (failure.status == 429 || failure.status >= 500)
@@ -317,6 +333,16 @@ fn validate_vision_output(
 #[cfg(test)]
 mod vision_recovery_tests {
     use super::*;
+
+    #[test]
+    fn primary_failure_remains_retryable_before_fallback() {
+        let error = anyhow!("HTTP 401").context(PrimaryFailure { retry_budget: 4 });
+        assert!(matches!(classify_llm_error(error), JobError::FallbackRetry { .. }));
+        assert!(matches!(
+            classify_llm_error(crate::ai::fallback::FallbackRequired.into()),
+            JobError::Permanent(_)
+        ));
+    }
 
     fn item(id: &str) -> VisionItem {
         VisionItem {
@@ -930,7 +956,7 @@ async fn vision_chapter(
         .await?;
     let profile = require_profile(&settings.task_profiles, "vision_scene")?;
     let provider = HttpLlmProvider::from_profile(&settings, &profile)?;
-    let fallback_profile = settings.task_profiles.get("vision_scene_fallback");
+    let fallback_profile = settings.fallback_profile("vision_scene");
     let fallback_provider = tokio::sync::OnceCell::<HttpLlmProvider>::new();
 
     let chapter = get_chapter_by_id(pool, chapter_id)
@@ -1227,6 +1253,8 @@ async fn vision_chapter(
         let (settings, fallback_provider) = (&settings, &fallback_provider);
         let bible = &bible;
         jobs.push(async move {
+            let fallback_state = FallbackState::with_retries(fallback_profile.is_some(), settings.fallback_retries_for("vision_scene"));
+            let fallback_state = &fallback_state;
             let task = move |job_id: String| async move {
                 let budgeted = BudgetedVisionProvider {
                     inner: provider,
@@ -1240,6 +1268,10 @@ async fn vision_chapter(
                     pool,
                     job_id,
                     prompt_version: &prompt.version,
+                };
+                let primary = TrackedPrimary {
+                    inner: &recorder,
+                    state: fallback_state,
                 };
                 let build = |chunk: &[VisionItem], _done: &[VisionBatchOutput]| {
                     let mut parts = vec![ContentPart {
@@ -1311,13 +1343,13 @@ async fn vision_chapter(
                         )),
                     }
                 };
-                let outputs = crate::ai::batch::generate_vision_split_checked::<
+                let outputs = crate::ai::batch::generate_vision_split_with_recovery::<
                     VisionItem,
                     VisionBatchOutput,
                     _,
                     _,
                 >(
-                    &recorder,
+                    &primary,
                     unit.items.clone(),
                     &build,
                     |chunk, output, is_fallback| {
@@ -1346,7 +1378,13 @@ async fn vision_chapter(
                             );
                         }
                     },
-                    |item, _reason| {
+                    |err| {
+                        fallback_profile.is_some()
+                            && (fallback_required(err)
+                                || err.downcast_ref::<InvalidOutput>()
+                                    .is_some_and(|output| !output.truncated))
+                    },
+                    |chunk, reason| {
                         let build = &build;
                         async move {
                             let Some(fallback_profile) = fallback_profile else {
@@ -1362,6 +1400,21 @@ async fn vision_chapter(
                                     HttpLlmProvider::from_profile(settings, &profile)
                                 })
                                 .await?;
+                            fallback_state.activate();
+                            tracing::warn!(
+                                job_id,
+                                primary_model = %profile.model,
+                                fallback_model = %fallback_profile.model,
+                                panel_count = chunk.len(),
+                                reason = ?reason,
+                                "Vision switching to configured fallback model"
+                            );
+                            engine.emit_progress(
+                                job_id, chapter_id, PipelineStep::VisionScene.as_str(), key,
+                                JobStatus::Running, 10,
+                                Some(format!("Đang dùng model Vision dự phòng: {}", fallback_profile.model)),
+                                true,
+                            );
                             let fallback_budgeted = BudgetedVisionProvider {
                                 inner: fallback_provider,
                                 engine,
@@ -1374,7 +1427,7 @@ async fn vision_chapter(
                                 job_id,
                                 prompt_version: &prompt.version,
                             };
-                            let chunk = std::slice::from_ref(&item);
+                            let chunk = chunk.as_slice();
                             let mut request = build(chunk, &[]);
                             request.model = fallback_profile.model.clone();
                             request.temperature = Some(fallback_profile.temperature);
@@ -1399,7 +1452,7 @@ async fn vision_chapter(
 
                 if outputs.outputs.is_empty() && !unit.items.is_empty() {
                     return Err(JobError::Permanent(format!(
-                        "AI không trả về khung hợp lệ nào trong {} khung đã gửi sau khi tách lô đến từng khung{}. Kiểm tra model Vision hoặc bấm Chạy phần thiếu để thử lại.",
+                        "AI không trả về khung hợp lệ nào trong {} khung còn thiếu sau các bước khôi phục{}. Kiểm tra model Vision hoặc bấm Chạy phần thiếu để thử lại.",
                         outputs.missing.len(),
                         if fallback_profile.is_some() { " và thử model dự phòng" } else { "" },
                     )));
@@ -1441,7 +1494,7 @@ async fn vision_chapter(
     }
 
     let total = jobs.len();
-    let mut stream = stream::iter(jobs).buffer_unordered(settings.api_concurrency.max(1));
+    let mut stream = stream::iter(jobs).buffer_unordered(crate::models::MAX_CONCURRENCY);
     let mut done = 0usize;
     let mut produced_new = false;
     let mut failures = Vec::new();
@@ -2542,7 +2595,7 @@ async fn translate_chapter(
     }
 
     let total = jobs.len();
-    let mut stream = stream::iter(jobs).buffer_unordered(settings.api_concurrency.max(1));
+    let mut stream = stream::iter(jobs).buffer_unordered(crate::models::MAX_CONCURRENCY);
     let mut done = 0usize;
     let mut produced_new = false;
     let mut failures = Vec::new();
@@ -2762,7 +2815,7 @@ pub(crate) async fn run_generate_script_configured(
         .await?;
     let profile = require_profile(&settings.task_profiles, "script")?;
     let provider = HttpLlmProvider::from_profile(&settings, &profile)?;
-    let fallback_profile = settings.task_profiles.get("script_fallback");
+    let fallback_profile = settings.fallback_profile("script");
     let fallback_provider = tokio::sync::OnceCell::<HttpLlmProvider>::new();
 
     let chapter = get_chapter_by_id(pool, chapter_id)
@@ -3156,6 +3209,7 @@ pub(crate) async fn run_generate_script_configured(
             (chunk_scenes, chunk_regions)
         };
 
+        let fallback_state = FallbackState::with_retries(fallback_profile.is_some(), settings.fallback_retries_for("script"));
         let task = |job_id: String| {
             let (provider, prompt, profile, series) = (&provider, &prompt, &profile, &series);
             let (settings, fallback_profile, fallback_provider) =
@@ -3175,6 +3229,7 @@ pub(crate) async fn run_generate_script_configured(
             let system = &system;
             let scenes = &scenes;
             let state_review = &state_review;
+            let fallback_state = &fallback_state;
             async move {
                 let budgeted_primary = BudgetedLlmProvider {
                     inner: provider,
@@ -3187,6 +3242,10 @@ pub(crate) async fn run_generate_script_configured(
                     pool,
                     job_id: &job_id,
                     prompt_version: &prompt.version,
+                };
+                let primary = TrackedPrimary {
+                    inner: &recorder,
+                    state: fallback_state,
                 };
                 let validate_script_chunk =
                     |chunk: &[String], output: &ScriptGenOutput| -> std::result::Result<(), String> {
@@ -3258,7 +3317,7 @@ pub(crate) async fn run_generate_script_configured(
                         Ok(())
                     };
                 let outputs = generate_script_split_checked::<String, ScriptGenOutput, _, _>(
-                    &recorder,
+                    &primary,
                     unit.items.clone(),
                     |chunk, previous_parts| {
                         let (chunk_scenes, chunk_lines) = material(unit.page_no, unit.end_page_no, unit.part, chunk);
@@ -3398,6 +3457,7 @@ pub(crate) async fn run_generate_script_configured(
                                     HttpLlmProvider::from_profile(settings, &profile)
                                 })
                                 .await?;
+                            fallback_state.activate();
                             tracing::warn!(
                                 job_id = %job_id,
                                 primary_model = %profile.model,
@@ -3406,8 +3466,15 @@ pub(crate) async fn run_generate_script_configured(
                                 reason = match reason {
                                     ScriptFallbackReason::NoUsableItems => "no_usable_items",
                                     ScriptFallbackReason::InvalidOutput => "invalid_output",
+                                    ScriptFallbackReason::ProviderError => "repeated_provider_error",
                                 },
                                 "Script: thử lại lô kịch bản bằng model dự phòng"
+                            );
+                            engine.emit_progress(
+                                job_id, chapter_id, PipelineStep::Script.as_str(), key,
+                                JobStatus::Running, 10,
+                                Some(format!("Đang dùng model kịch bản dự phòng: {}", fallback_profile.model)),
+                                true,
                             );
                             let fallback_budgeted = BudgetedLlmProvider {
                                 inner: fallback_provider,

@@ -1,5 +1,6 @@
 //! Chapter-scoped continuity, with bounded retrieval and no future-chapter facts.
 use crate::ai::batch::RecordingProvider;
+use crate::ai::fallback::{FallbackState, TrackedPrimary, fallback_required};
 use crate::ai::prompts::load_prompt;
 use crate::ai::providers::{
     HttpLlmProvider, InvalidOutput, generate_validated_json_with_check,
@@ -9,7 +10,7 @@ use crate::ai::{ChatMessage, ContentPart, LlmProvider, UnifiedRequest};
 use crate::db::{self, SqlitePool};
 use crate::job::{JobEngine, JobError, ResourceKind, RetryPolicy};
 use crate::models::{
-    AppSettings, CharacterRecord, PipelineStep, ScenePanelSummary, Series, TaskProfile,
+    AppSettings, CharacterRecord, JobStatus, PipelineStep, ScenePanelSummary, Series, TaskProfile,
 };
 use crate::workspace::{Workspace, sha256_hex};
 use anyhow::{Context, Result, ensure};
@@ -1742,7 +1743,9 @@ where
     Fut: std::future::Future<Output = Result<MemoryDocument>>,
 {
     match extract_memory_checked(provider, request.clone(), bible, speaker_counts).await {
-        Err(error) if error.downcast_ref::<InvalidOutput>().is_some() => {
+        Err(error)
+            if error.downcast_ref::<InvalidOutput>().is_some() || fallback_required(&error) =>
+        {
             let truncated = error
                 .downcast_ref::<InvalidOutput>()
                 .is_some_and(|output| output.truncated);
@@ -1813,7 +1816,7 @@ async fn chapter_memory_source_fingerprint(
 }
 
 /// Text-only extraction after a complete translation, independent of audio mode.
-/// A configured fallback may make one more extraction after a truncated response.
+/// A configured fallback also recovers after two consecutive matching provider failures.
 pub async fn generate_memory(
     pool: &SqlitePool,
     ws: &Workspace,
@@ -1990,8 +1993,12 @@ pub async fn generate_memory(
             &input_hash,
         )
         .await?;
-    // Retry transient network/proxy errors (502/524/530/timeouts) up to 3 times;
-    // permanent validation or handoff errors still stop on the first attempt.
+    // The failure streak lives across attempts. Repeated provider errors switch on
+    // their second occurrence; a later job retry continues with fallback directly.
+    let fallback_state = FallbackState::with_retries(
+        settings.fallback_profile("story_memory").is_some(),
+        settings.fallback_retries_for("story_memory"),
+    );
     let memory_engine = engine.clone().with_retry_policy(RetryPolicy {
         max_attempts: 3,
         ..RetryPolicy::default()
@@ -2014,12 +2021,17 @@ pub async fn generate_memory(
                     job_id: &job_id,
                     prompt_version: &prompt.version,
                 };
-                let fallback = settings.task_profiles.get("story_memory_fallback").map(|fallback_profile| {
+                let primary = TrackedPrimary {
+                    inner: &recorder,
+                    state: &fallback_state,
+                };
+                let fallback = settings.fallback_profile("story_memory").map(|fallback_profile| {
                     let settings = &settings;
                     let job_id = &job_id;
                     let prompt_version = &prompt.version;
                     let bible = &bible;
                     let speaker_counts = &speaker_counts;
+                    let fallback_state = &fallback_state;
                     move |request: UnifiedRequest| async move {
                         engine.check_api_budget(chapter_id, &settings.budgets).await?;
                         ensure!(
@@ -2027,6 +2039,7 @@ pub async fn generate_memory(
                             "Chưa chọn model dự phòng Bộ nhớ truyện."
                         );
                         let fallback_provider = HttpLlmProvider::from_profile(settings, fallback_profile)?;
+                        fallback_state.activate();
                         let fallback_recorder = RecordingProvider {
                             inner: &fallback_provider,
                             pool,
@@ -2038,7 +2051,13 @@ pub async fn generate_memory(
                         tracing::warn!(
                             primary_model = %primary_model,
                             fallback_model = %fallback_request.model,
-                            "Story memory primary model returned invalid output; retrying the original source with the configured fallback"
+                            "Story memory: retrying the original source with the configured fallback"
+                        );
+                        engine.emit_progress(
+                            job_id, chapter_id, PipelineStep::StoryMemory.as_str(), "chapter_memory",
+                            JobStatus::Running, 10,
+                            Some(format!("Đang dùng model Bộ nhớ truyện dự phòng: {}", fallback_profile.model)),
+                            true,
                         );
                         extract_memory_checked(
                             &fallback_recorder,
@@ -2049,7 +2068,7 @@ pub async fn generate_memory(
                     }
                 });
                 let doc = extract_memory_with_fallback(
-                    &recorder, request.clone(), &bible, &speaker_counts, fallback,
+                    &primary, request.clone(), &bible, &speaker_counts, fallback,
                 )
                     .await
                     .map_err(crate::ai::pipeline::classify_llm_error)?;
@@ -2300,6 +2319,7 @@ mod tests {
             temperature: 0.2,
             max_output_tokens: Some(12288),
             timeout_secs: Some(90),
+            fallback_retries: None,
         };
         let document = extract_memory_with_fallback(
             &primary,
@@ -2336,7 +2356,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_fallback_is_not_called_for_success_or_transport_errors() {
+    async fn memory_fallback_is_not_called_for_success_or_first_transport_error() {
         for (responses, succeeds, calls) in [
             (vec![Ok(memory_test_response(true))], true, 1),
             (vec![Err(anyhow::anyhow!("HTTP 503 unavailable"))], false, 1),
@@ -2357,6 +2377,31 @@ mod tests {
             assert_eq!(primary.requests.lock().unwrap().len(), calls);
             assert!(fallback.requests.lock().unwrap().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn memory_repeated_provider_error_switches_on_second_attempt() -> Result<()> {
+        let failure = || crate::ai::rate_limit::HttpFailure {
+            status: 502, retry_after_secs: None,
+            message: "Could not connect to custom provider".into(),
+        }.into();
+        let provider = MemoryTestProvider::new(vec![Err(failure()), Err(failure())]);
+        let state = FallbackState::new(true);
+        let primary = TrackedPrimary { inner: &provider, state: &state };
+        let fallback = MemoryTestProvider::new(vec![Ok(memory_test_response(true)), Ok(memory_test_response(true))]);
+        let bible = crate::ai::character_guard::CharacterBible::default();
+        let counts = HashMap::new();
+        for attempt in 1..=3 {
+            let result = extract_memory_with_fallback(
+                &primary, test_memory_request(), &bible, &counts,
+                Some(|original| extract_memory_checked(&fallback, original, &bible, &counts)),
+            ).await;
+            if attempt == 1 { assert!(result.is_err()); }
+            else { assert_eq!(result?.summary, "Nhân vật đã trở về nhà an toàn."); }
+        }
+        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+        assert_eq!(fallback.requests.lock().unwrap().len(), 2);
+        Ok(())
     }
 
     #[tokio::test]

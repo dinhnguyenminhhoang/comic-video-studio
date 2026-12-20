@@ -153,7 +153,7 @@ impl AppState {
                         .unwrap_or(0);
                 }
                 let settings = load_settings(&pool).await.unwrap_or_default();
-                let limits = ResourceLimits::with_api_concurrency(settings.api_concurrency);
+                let limits = ResourceLimits::with_concurrency(settings.api_concurrency, settings.tts_concurrency);
                 let job_engine = JobEngine::new(pool.clone(), limits)
                     .with_runner(RunnerOrigin::App)
                     .with_workspace(ws.clone());
@@ -220,6 +220,7 @@ async fn update_settings(
     save_settings(&ctx.pool, &settings)
         .await
         .map_err(|e| e.to_string())?;
+    ctx.job_engine.apply_settings(&settings).await;
     for removed in previous.custom_providers.iter().filter(|old| {
         !settings
             .custom_providers

@@ -89,7 +89,9 @@ const TASK_LABELS: Record<string, { title: string; hint: string }> = {
 
 const DEFAULT_SETTINGS: AppSettings = {
   workspace_root: null,
-  api_concurrency: 3,
+  api_concurrency: 4,
+  tts_concurrency: 4,
+  fallback_retries: 1,
   budgets: {
     daily_limit_usd: 5.0,
     chapter_limit_usd: 1.5,
@@ -109,14 +111,12 @@ const DEFAULT_SETTINGS: AppSettings = {
 };
 
 export function SettingsView() {
-  const {
-    settings,
-    setSettings,
-    keyStatuses,
-    setKeyStatuses,
-    providerModels,
-    setProviderModels,
-  } = useAppStore();
+  const settings = useAppStore((state) => state.settings);
+  const setSettings = useAppStore((state) => state.setSettings);
+  const keyStatuses = useAppStore((state) => state.keyStatuses);
+  const setKeyStatuses = useAppStore((state) => state.setKeyStatuses);
+  const providerModels = useAppStore((state) => state.providerModels);
+  const setProviderModels = useAppStore((state) => state.setProviderModels);
 
   const [draftSettings, setDraftSettings] = useState<AppSettings>(
     settings ?? DEFAULT_SETTINGS
@@ -141,6 +141,7 @@ export function SettingsView() {
   const [cleaningAllLocal, setCleaningAllLocal] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [settingsGroup, setSettingsGroup] = useState("providers");
   const providerBusy = savingSettings || Object.values(checking).some(Boolean) || Object.values(savingKeys).some(Boolean);
   const providerCards: ProviderCardConfig[] = [
     ...draftSettings.custom_providers.map((config) => ({
@@ -164,6 +165,7 @@ export function SettingsView() {
     ])
       .then(([loadedSettings, statuses, gdrive, preview]) => {
         const merged: AppSettings = {
+          ...DEFAULT_SETTINGS,
           ...loadedSettings,
           provider_base_urls: {
             custom: DEFAULT_CUSTOM_PROXY_URL,
@@ -437,17 +439,40 @@ export function SettingsView() {
   };
 
   const handleSaveSettings = async () => {
+    const normalized = {
+      ...draftSettings,
+      api_concurrency: draftSettings.api_concurrency || 4,
+      tts_concurrency: draftSettings.tts_concurrency ?? 4,
+      fallback_retries: draftSettings.fallback_retries ?? 1,
+    };
+    if (![normalized.api_concurrency, normalized.tts_concurrency].every((value) => Number.isInteger(value) && value >= 1 && value <= 64)
+      || !Number.isInteger(normalized.fallback_retries) || normalized.fallback_retries < 0 || normalized.fallback_retries > 10) {
+      setNotice("Số slot phải là số nguyên từ 1 đến 64; số retry trước fallback phải từ 0 đến 10.");
+      return;
+    }
+    if (Object.values(normalized.task_profiles).some((profile) => profile.fallback_retries != null
+      && (!Number.isInteger(profile.fallback_retries) || profile.fallback_retries < 0 || profile.fallback_retries > 10))) {
+      setNotice("Số retry riêng của tác vụ phải là số nguyên từ 0 đến 10, hoặc để trống để dùng cài đặt chung.");
+      return;
+    }
+    const incompleteFallback = Object.entries(normalized.task_profiles).find(([key, profile]) => key.endsWith("_fallback") && !profile.model.trim());
+    if (incompleteFallback) {
+      setNotice(`Chưa chọn model cho ${incompleteFallback[0]}. Hãy chọn model dự phòng hoặc tắt cấu hình đó trước khi lưu.`);
+      return;
+    }
     if (!isTauriRuntime()) {
-      setSettings(draftSettings);
+      setSettings(normalized);
+      setDraftSettings(normalized);
       setNotice("Đã cập nhật cấu hình tạm trên browser preview.");
       return;
     }
     setSavingSettings(true);
     try {
-      const saved = await tauriApi.updateSettings(draftSettings);
+      const saved = await tauriApi.updateSettings(normalized);
       setSettings(saved);
+      setDraftSettings(saved);
       setKeyStatuses(await tauriApi.listApiKeyStatuses());
-      setNotice("Đã lưu cấu hình Custom Proxy, profile tác vụ và ngân sách API vào SQLite.");
+      setNotice("Đã lưu cấu hình. Giới hạn AI/API và TTS đã áp dụng; tác vụ đang chạy được hoàn tất trước khi giảm số slot.");
     } catch (err) {
       setNotice(`Lỗi lưu cấu hình: ${String(err)}`);
     } finally {
@@ -489,6 +514,7 @@ export function SettingsView() {
   };
 
   const optionalProfileProps = {
+    defaultFallbackRetries: draftSettings.fallback_retries ?? 1,
     providers: providerCards.map((provider) => ({
       value: providerConfigKey(provider.id, provider.customProviderId),
       label: provider.label,
@@ -507,7 +533,22 @@ export function SettingsView() {
   };
 
   return (
-    <div className="space-y-6">
+    <div className="settings-page min-w-0 space-y-6 pb-8">
+      <nav aria-label="Nhóm cài đặt" className="sticky top-0 z-10 flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950 p-3">
+        {[
+          ["providers", "API & Provider"], ["tasks", "Tác vụ AI"],
+          ["execution", "Slot & Retry"], ["storage", "Drive & Dọn dẹp"], ["youtube", "YouTube"],
+        ].map(([value, label]) => <button key={value} type="button" aria-pressed={settingsGroup === value}
+          onClick={(event) => {
+            setSettingsGroup(value);
+            event.currentTarget.closest("[data-workspace-scroll]")?.scrollTo({ top: 0 });
+          }}
+          className={`rounded-md px-3 py-2 text-xs ${settingsGroup === value ? "bg-indigo-600 text-white" : "bg-zinc-900 text-zinc-300 hover:bg-zinc-800"}`}>{label}</button>)}
+        <button type="button" onClick={handleSaveSettings} disabled={providerBusy}
+          className="ml-auto rounded-md bg-indigo-600 px-3 py-2 text-xs font-medium text-white disabled:opacity-50">
+          {savingSettings ? "Đang lưu…" : "Lưu cấu hình"}
+        </button>
+      </nav>
       {notice && (
         <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-4 py-2.5 text-sm text-indigo-200">
           {notice}
@@ -515,7 +556,7 @@ export function SettingsView() {
       )}
 
       {/* 1. API Keys & Custom Proxy Base URLs */}
-      <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
+      <section hidden={settingsGroup !== "providers"} className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <ShieldCheck className="h-4 w-4 text-emerald-400" />
@@ -698,7 +739,7 @@ export function SettingsView() {
       </section>
 
       {/* 2. Task Profiles */}
-      <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
+      <section hidden={settingsGroup !== "tasks"} className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
         <h3 className="text-sm font-semibold text-white">Profile AI theo tác vụ</h3>
         <p className="mt-1 text-xs text-zinc-400">
           Chọn provider, model (tự điền gợi ý sau khi bấm &quot;Kiểm tra key &amp; tải model&quot;) và temperature riêng cho từng bước.
@@ -808,7 +849,7 @@ export function SettingsView() {
                       {...optionalProfileProps}
                       taskKey="vision_scene"
                       title="Hiểu ảnh & đọc thoại"
-                      description="Chỉ dùng dự phòng khi đã chia nhỏ và thử lại đến từng panel nhưng một panel vẫn trả kết quả không hợp lệ. Model dự phòng cần hỗ trợ Vision."
+                      description="Tự động chuyển sang dự phòng ngay khi model chính lặp lại cùng lỗi API/kết nối đến ngưỡng retry đã cấu hình. Kết quả sai định dạng hoặc chất lượng sau lượt sửa cũng được thử bằng dự phòng; kết quả rỗng sẽ được tách nhỏ để khôi phục. Model dự phòng cần hỗ trợ Vision."
                       primaryProfile={profile}
                       fallbackProfile={draftSettings.task_profiles.vision_scene_fallback}
                     />
@@ -820,7 +861,7 @@ export function SettingsView() {
                       {...optionalProfileProps}
                       taskKey="script"
                       title="Viết kịch bản thuyết minh"
-                      description="Tự động dùng dự phòng khi model chính trả kết quả rỗng, sai định dạng hoặc không đạt kiểm tra chất lượng; nếu vẫn lỗi sẽ tiếp tục tách nhỏ lô để thử lại."
+                      description="Tự động chuyển sang dự phòng ngay khi model chính lặp lại cùng lỗi API/kết nối đến ngưỡng retry đã cấu hình, hoặc trả kết quả rỗng, sai định dạng, không đạt chất lượng sau lượt sửa. Nếu vẫn lỗi đầu ra sẽ tiếp tục tách nhỏ lô."
                       primaryProfile={profile}
                       fallbackProfile={draftSettings.task_profiles.script_fallback}
                     />
@@ -832,7 +873,7 @@ export function SettingsView() {
         </div>
       </section>
 
-      <div className="space-y-3" aria-label="Profile bộ nhớ và đối chiếu truyện">
+      <div hidden={settingsGroup !== "tasks"} className="space-y-3" aria-label="Profile bộ nhớ và đối chiếu truyện">
         <OptionalAiProfileSettings
           {...optionalProfileProps}
           taskKey="story_memory"
@@ -862,7 +903,7 @@ export function SettingsView() {
       </div>
 
       {/* 4. Google Drive Storage */}
-      <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
+      <section hidden={settingsGroup !== "storage"} className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <CloudUpload className="h-4 w-4 text-emerald-400" />
@@ -1144,10 +1185,10 @@ export function SettingsView() {
         </div>
       </section>
 
-      <YoutubeSettings />
+      <div hidden={settingsGroup !== "youtube"}><YoutubeSettings /></div>
 
       {/* 3. Budgets & Concurrency */}
-      <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
+      <section hidden={settingsGroup !== "execution"} className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
         <h3 className="text-sm font-semibold text-white">Ngân sách API &amp; Tài nguyên</h3>
         <div className="mt-4 grid gap-4 md:grid-cols-4">
           <label className="block text-xs">
@@ -1191,20 +1232,40 @@ export function SettingsView() {
           </label>
 
           <label className="block text-xs">
-            <span className="text-zinc-400">Số request API song song</span>
+            <span className="text-zinc-400">Số tác vụ AI/API đồng thời</span>
             <input
               type="number"
               min={1}
-              max={10}
-              value={draftSettings.api_concurrency}
+              max={64}
+              step={1}
+              placeholder="Mặc định: 4"
+              value={draftSettings.api_concurrency || ""}
               onChange={(e) =>
                 setDraftSettings((prev) => ({
                   ...prev,
-                  api_concurrency: Math.max(1, Number(e.target.value)),
+                  api_concurrency: e.target.value === "" ? 0 : Number(e.target.value),
                 }))
               }
               className="mt-1.5 w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
             />
+          </label>
+
+          <label className="block text-xs">
+            <span className="text-zinc-400">Số tác vụ TTS đồng thời (pool riêng)</span>
+            <input type="number" min={1} max={64} step={1} placeholder="Mặc định: 4"
+              value={draftSettings.tts_concurrency ?? ""}
+              onChange={(e) => setDraftSettings((prev) => ({ ...prev, tts_concurrency: e.target.value === "" ? null : Number(e.target.value) }))}
+              className="mt-1.5 w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100" />
+            <p className="mt-1 text-zinc-400">Áp dụng cho tổng TTS của các chương trong app, bao gồm Local. Mỗi worker VieNeu có thể giữ một bản model riêng.</p>
+          </label>
+
+          <label className="block text-xs">
+            <span className="text-zinc-400">Số lần thử lại trước khi chuyển fallback</span>
+            <input type="number" min={0} max={10} step={1} placeholder="Mặc định: 1"
+              value={draftSettings.fallback_retries ?? ""}
+              onChange={(e) => setDraftSettings((prev) => ({ ...prev, fallback_retries: e.target.value === "" ? null : Number(e.target.value) }))}
+              className="mt-1.5 w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100" />
+            <p className="mt-1 text-zinc-400">Mặc định 1 lượt thử lại: cùng lỗi 2 lần liên tiếp thì chuyển model dự phòng. Giá trị 0 chuyển ngay sau lỗi đầu tiên. Chỉ áp dụng khi đã cấu hình fallback; không tự chọn model.</p>
           </label>
 
           <label className="flex items-center gap-2 pt-5 text-xs text-zinc-300">

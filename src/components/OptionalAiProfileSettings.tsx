@@ -34,6 +34,7 @@ interface OptionalAiProfileSettingsProps {
   inheritedProfile: TaskProfile;
   profile?: TaskProfile;
   allowFallback?: boolean;
+  defaultFallbackRetries?: number;
   fallbackProfile?: TaskProfile;
   providers: ProviderOption[];
   providerModels: Partial<Record<string, string[]>>;
@@ -49,6 +50,7 @@ interface AiProfileFallbackSettingsProps extends Omit<ProfileEditorProps, "id" |
   taskKey: string;
   description: string;
   primaryProfile: TaskProfile;
+  defaultFallbackRetries?: number;
   fallbackProfile?: TaskProfile;
   onProfileChange: OptionalAiProfileSettingsProps["onProfileChange"];
 }
@@ -222,6 +224,7 @@ export function AiProfileFallbackSettings({
   title,
   description,
   primaryProfile,
+  defaultFallbackRetries = 1,
   fallbackProfile,
   onProfileChange,
   ...editorProps
@@ -229,8 +232,8 @@ export function AiProfileFallbackSettings({
   const fallbackKey = `${taskKey}_fallback`;
   const duplicateFallback = fallbackProfile
     && providerConfigKey(fallbackProfile.provider, fallbackProfile.custom_provider_id) === providerConfigKey(primaryProfile.provider, primaryProfile.custom_provider_id)
-    && fallbackProfile.model.trim() === primaryProfile.model.trim()
-    && (fallbackProfile.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS) === (primaryProfile.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS);
+    && fallbackProfile.model.trim().length > 0
+    && fallbackProfile.model.trim() === primaryProfile.model.trim();
 
   return (
     <div className="space-y-3 border-t border-zinc-800 pt-4">
@@ -240,17 +243,34 @@ export function AiProfileFallbackSettings({
           checked={Boolean(fallbackProfile)}
           disabled={editorProps.busy}
           aria-describedby={`${fallbackKey}-hint`}
-          onChange={(e) => onProfileChange(fallbackKey, e.target.checked ? enableProfile(primaryProfile) : undefined)}
+          onChange={(e) => onProfileChange(fallbackKey, e.target.checked ? { ...enableProfile(primaryProfile), model: "" } : undefined)}
           className="h-4 w-4 accent-indigo-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400"
         />
         Bật provider/model dự phòng cho {title}
       </label>
       <p id={`${fallbackKey}-hint`} className="text-[11px] text-zinc-400">{description}</p>
+      <label className="block space-y-1 text-xs text-zinc-400">
+        Số lần thử lại trước fallback cho tác vụ này
+        <input aria-label={`Số retry trước fallback: ${title}`} type="number" min={0} max={10} step={1}
+          disabled={editorProps.busy} value={primaryProfile.fallback_retries ?? ""}
+          placeholder={`Theo cài đặt chung: ${defaultFallbackRetries}`}
+          onChange={(e) => onProfileChange(taskKey, {
+            ...primaryProfile,
+            fallback_retries: e.target.value === "" ? undefined : Number(e.target.value),
+          })}
+          className="block w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-100" />
+      </label>
+      {!fallbackProfile && <p className="text-xs text-amber-200">
+        Chưa cấu hình model dự phòng. Lỗi API tạm thời được thử tối đa 3 lượt tác vụ rồi báo lỗi; lỗi cấu hình hoặc đầu ra có thể dừng sớm. Không tự chọn model khác.
+      </p>}
+      {fallbackProfile && !fallbackProfile.model.trim() && <p role="status" className="text-xs text-amber-200">
+        Chưa chọn model dự phòng. Chọn model hoặc tắt cấu hình dự phòng trước khi lưu; không tự dùng lại model chính.
+      </p>}
       {fallbackProfile && (
         <>
           {duplicateFallback && (
             <p role="status" className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-              Dự phòng đang trùng provider, model và giới hạn token với cấu hình chính; cấu hình này có thể lặp lại cùng lỗi.
+              Dự phòng đang trùng provider và model với cấu hình chính; thay đổi giới hạn token không loại bỏ nguy cơ lặp lại cùng lỗi.
             </p>
           )}
           <ProfileEditor
@@ -281,6 +301,7 @@ export function OptionalAiProfileSettings({
   inheritedProfile,
   profile,
   allowFallback = false,
+  defaultFallbackRetries = 1,
   fallbackProfile,
   providers,
   providerModels,
@@ -344,8 +365,9 @@ export function OptionalAiProfileSettings({
             <AiProfileFallbackSettings
               {...sharedEditorProps}
               taskKey={taskKey}
+              defaultFallbackRetries={defaultFallbackRetries}
               title={title}
-              description="Chọn cấu hình dự phòng để dùng khi yêu cầu Story Memory chính gặp lỗi."
+              description="Tự động chuyển sang dự phòng ngay khi model chính lặp lại cùng lỗi API/kết nối đến ngưỡng retry đã cấu hình, hoặc trả bộ nhớ bị cắt, sai định dạng hay không đạt chất lượng sau lượt sửa."
               primaryProfile={effectiveProfile}
               fallbackProfile={fallbackProfile}
               onProfileChange={onProfileChange}

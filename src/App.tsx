@@ -121,15 +121,13 @@ function ContextBar({ showChapter }: { showChapter: boolean }) {
 }
 
 export default function App() {
-  const {
-    activeTab,
-    setActiveTab,
-    bootstrap,
-    setBootstrap,
-    setJobs,
-    setLastJobUpdate,
-    setAutoRuns,
-  } = useAppStore();
+  const activeTab = useAppStore((state) => state.activeTab);
+  const setActiveTab = useAppStore((state) => state.setActiveTab);
+  const bootstrap = useAppStore((state) => state.bootstrap);
+  const setBootstrap = useAppStore((state) => state.setBootstrap);
+  const setJobs = useAppStore((state) => state.setJobs);
+  const setLastJobUpdate = useAppStore((state) => state.setLastJobUpdate);
+  const setAutoRuns = useAppStore((state) => state.setAutoRuns);
   const activeRuns = useAppStore((s) => s.autoRuns.filter((r) => r.status === "queued" || r.status === "running").length);
   const [error, setError] = useState<string | null>(null);
   const reportError = useCallback((message: string) => setError(message), []);
@@ -245,8 +243,8 @@ export default function App() {
         )}
       </aside>
 
-      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="space-y-3 border-b border-zinc-800 px-6 py-4">
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <header className="shrink-0 space-y-3 border-b border-zinc-800 px-6 py-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-xl font-semibold text-white">
@@ -262,7 +260,7 @@ export default function App() {
           {(stepIndex >= 0 || currentItem.id === "project" || currentItem.id === "story") && <ContextBar showChapter={stepIndex >= 0 || currentItem.id === "story"} />}
         </header>
 
-        <section className="flex-1 overflow-y-auto p-6">
+        <section key={activeTab} data-workspace-scroll className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-zinc-950 p-6">
           {error && (
             <div role="alert" className="mb-4 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">
               {error}

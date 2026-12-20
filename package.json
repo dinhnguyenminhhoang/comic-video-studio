@@ -15,6 +15,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
+    "test:settings-ui": "node scripts/test-settings-ui.cjs",
     "tauri": "tauri",
     "rust:check": "cargo check --workspace"
   },

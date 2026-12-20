@@ -4,6 +4,7 @@ use crate::models::{
 };
 use crate::secrets::redact_secrets;
 use crate::workspace::Workspace;
+use crate::concurrency::{ConcurrencyPool, PoolPermit};
 use anyhow::Result;
 use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
@@ -11,7 +12,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,11 +20,19 @@ pub enum ResourceKind {
     Gpu,
     Ffmpeg,
     Api,
+    Tts,
+    TtsGpu,
     Cpu,
 }
 
 #[derive(Debug, Error)]
 pub enum JobError {
+    #[error("retryable error: {message}")]
+    FallbackRetry {
+        message: String,
+        retry_after_secs: Option<u64>,
+        max_attempts: u32,
+    },
     #[error("retryable error: {message}")]
     Retryable {
         message: String,
@@ -93,34 +102,42 @@ impl RetryPolicy {
 #[derive(Debug, Clone)]
 pub struct ResourceLimits {
     /// Strict serialization for GPU workloads (OCR, inpainting, local TTS).
-    pub gpu: Arc<Semaphore>,
+    pub gpu: Arc<ConcurrencyPool>,
     /// Single active FFmpeg render process at a time.
-    pub ffmpeg: Arc<Semaphore>,
+    pub ffmpeg: Arc<ConcurrencyPool>,
     /// Concurrent external AI API calls (configurable per provider; default 3).
-    pub api: Arc<Semaphore>,
+    pub api: Arc<ConcurrencyPool>,
+    pub tts: Arc<ConcurrencyPool>,
     /// CPU-bound tasks (num_cpus - 1, min 1).
-    pub cpu: Arc<Semaphore>,
+    pub cpu: Arc<ConcurrencyPool>,
 }
 
 impl ResourceLimits {
     pub fn with_api_concurrency(api_concurrency: usize) -> Self {
+        Self::with_concurrency(api_concurrency, crate::models::default_concurrency())
+    }
+
+    pub fn with_concurrency(api_concurrency: usize, tts_concurrency: usize) -> Self {
+        crate::ai::rate_limit::set_api_concurrency(api_concurrency);
         let cpu_permits = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(1).max(1))
             .unwrap_or(2);
 
         Self {
-            gpu: Arc::new(Semaphore::new(1)),
-            ffmpeg: Arc::new(Semaphore::new(1)),
-            api: Arc::new(Semaphore::new(api_concurrency.max(1))),
-            cpu: Arc::new(Semaphore::new(cpu_permits)),
+            gpu: Arc::new(ConcurrencyPool::new(1)),
+            ffmpeg: Arc::new(ConcurrencyPool::new(1)),
+            api: Arc::new(ConcurrencyPool::new(api_concurrency.max(1))),
+            tts: Arc::new(ConcurrencyPool::new(tts_concurrency.max(1))),
+            cpu: Arc::new(ConcurrencyPool::new(cpu_permits)),
         }
     }
 
-    pub fn semaphore_for(&self, kind: ResourceKind) -> Arc<Semaphore> {
+    pub fn semaphore_for(&self, kind: ResourceKind) -> Arc<ConcurrencyPool> {
         match kind {
             ResourceKind::Gpu => Arc::clone(&self.gpu),
             ResourceKind::Ffmpeg => Arc::clone(&self.ffmpeg),
             ResourceKind::Api => Arc::clone(&self.api),
+            ResourceKind::Tts | ResourceKind::TtsGpu => Arc::clone(&self.tts),
             ResourceKind::Cpu => Arc::clone(&self.cpu),
         }
     }
@@ -128,7 +145,7 @@ impl ResourceLimits {
 
 impl Default for ResourceLimits {
     fn default() -> Self {
-        Self::with_api_concurrency(3)
+        Self::with_api_concurrency(crate::models::default_concurrency())
     }
 }
 
@@ -192,7 +209,7 @@ pub struct JobEngine {
 
 /// Holds both the in-process semaphore permit and any cross-process hardware lock (`ffmpeg`/`gpu`).
 pub struct ResourcePermit {
-    _sem: tokio::sync::OwnedSemaphorePermit,
+    _sem: PoolPermit,
     _hw_lock: Option<std::fs::File>,
 }
 
@@ -273,6 +290,17 @@ impl JobEngine {
         self
     }
 
+    pub fn api_concurrency(&self) -> usize { self.limits.api.limit() }
+    pub fn tts_concurrency(&self) -> usize { self.limits.tts.limit() }
+    pub async fn wait_tts_limit_change(&self, previous: usize) { self.limits.tts.wait_limit_change(previous).await; }
+    pub async fn apply_settings(&self, settings: &crate::models::AppSettings) {
+        self.limits.api.resize(settings.api_concurrency);
+        crate::ai::rate_limit::set_api_concurrency(settings.api_concurrency);
+        self.limits.tts.resize(settings.tts_concurrency);
+        self.speech_workers.resize_pool("vieneu", settings.tts_concurrency).await;
+        self.speech_workers.resize_pool("edge_tts", settings.tts_concurrency).await;
+    }
+
     pub fn chapter_is_busy(&self, chapter_id: &str) -> bool {
         self.chapter_operations.lock().unwrap().contains_key(chapter_id)
             || self
@@ -288,6 +316,7 @@ impl JobEngine {
         let hw_lock = match (&self.workspace, resource) {
             (Some(ws), ResourceKind::Ffmpeg) => Some(ws.acquire_hardware_lock("ffmpeg").await?),
             (Some(ws), ResourceKind::Gpu) => Some(ws.acquire_hardware_lock("gpu").await?),
+            (Some(ws), ResourceKind::TtsGpu) => Some(ws.acquire_shared_hardware_lock("gpu").await?),
             _ => None,
         };
         Ok(ResourcePermit {
@@ -359,6 +388,8 @@ impl JobEngine {
         Ok(row.map(|r| JobRecord {
             id: r.get("id"),
             chapter_id: r.get("chapter_id"),
+            series_name: None,
+            chapter_number: None,
             step: r.get("step"),
             item_key: r.get("item_key"),
             runner: RunnerOrigin::from_db(r.get::<String, _>("runner").as_str()),
@@ -561,6 +592,10 @@ impl JobEngine {
         Fut: Future<Output = std::result::Result<String, JobError>>,
     {
         let token = CancellationToken::new();
+        let context: Option<(String, String)> = sqlx::query_as(
+            "SELECT s.name, c.number FROM chapters c JOIN series s ON s.id = c.series_id WHERE c.id = ?"
+        ).bind(chapter_id).fetch_optional(&self.pool).await.unwrap_or(None);
+        let (series_name, chapter_number) = context.unwrap_or_else(|| ("Không rõ truyện".into(), chapter_id.into()));
         self.tokens
             .lock()
             .unwrap()
@@ -601,9 +636,16 @@ impl JobEngine {
                 };
                 Some(lock)
             }
+            (Some(ws), ResourceKind::TtsGpu) => {
+                Some(tokio::select! {
+                    _ = token.cancelled() => return Err(JobError::Cancelled),
+                    lock = ws.acquire_shared_hardware_lock("gpu") => lock.map_err(|e| JobError::Permanent(e.to_string()))?,
+                })
+            }
             _ => None,
         };
 
+        let mut max_attempts = self.retry_policy.max_attempts.max(1);
         let mut attempt: u32 = 0;
         let final_result = loop {
             attempt += 1;
@@ -625,13 +667,23 @@ impl JobEngine {
                 item_key,
                 JobStatus::Running,
                 10,
-                Some(format!("Attempt {attempt}/{}", self.retry_policy.max_attempts)),
+                Some(format!("Attempt {attempt}/{max_attempts}")),
                 true,
             );
 
             let res = tokio::select! {
                 _ = token.cancelled() => Err(JobError::Cancelled),
                 r = task(token.clone()) => r,
+            };
+
+            // Only a primary with a configured fallback may extend its retry budget.
+            // This also keeps the budget consistent with the task's settings snapshot.
+            let res = match res {
+                Err(JobError::FallbackRetry { message, retry_after_secs, max_attempts: required }) => {
+                    max_attempts = max_attempts.max(required.min(crate::models::MAX_FALLBACK_RETRIES + 3));
+                    Err(JobError::Retryable { message, retry_after_secs })
+                }
+                other => other,
             };
 
             match res {
@@ -670,7 +722,7 @@ impl JobEngine {
                 Err(JobError::Retryable {
                     message,
                     retry_after_secs,
-                }) if attempt < self.retry_policy.max_attempts => {
+                }) if attempt < max_attempts => {
                     let delay = self
                         .retry_policy
                         .delay_for_attempt(attempt, retry_after_secs);
@@ -680,6 +732,9 @@ impl JobEngine {
                         Some(format!("Chờ {:.1} giây rồi thử lại: {clean_msg}", delay.as_secs_f64())), true);
                     tracing::warn!(
                         job_id,
+                        chapter_id,
+                        series_name = %series_name,
+                        chapter_number = %chapter_number,
                         attempt,
                         delay_ms = delay.as_millis() as u64,
                         "Retryable job error: {clean_msg}"
@@ -694,6 +749,9 @@ impl JobEngine {
                 }
                 Err(err) => {
                     let clean_msg = redact_secrets(&err.to_string());
+                    tracing::error!(job_id, chapter_id, series_name = %series_name,
+                        chapter_number = %chapter_number, step = step.as_str(), item_key,
+                        "Tác vụ thất bại: {clean_msg}");
                     let _ = self
                         .set_job_terminal(job_id, JobStatus::Failed, None, Some(&clean_msg))
                         .await;

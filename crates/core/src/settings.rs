@@ -26,6 +26,14 @@ pub fn validate_custom_provider_id(id: &str) -> Result<()> {
 }
 
 impl AppSettings {
+    pub fn fallback_profile(&self, task: &str) -> Option<&TaskProfile> {
+        self.task_profiles.get(&format!("{task}_fallback"))
+            .filter(|profile| !profile.model.trim().is_empty())
+    }
+    pub fn fallback_retries_for(&self, task: &str) -> u32 {
+        self.task_profiles.get(task).and_then(|profile| profile.fallback_retries)
+            .unwrap_or(self.fallback_retries).min(crate::models::MAX_FALLBACK_RETRIES)
+    }
     pub fn provider_connection(
         &self,
         provider: ProviderId,
@@ -68,6 +76,9 @@ impl AppSettings {
     }
 
     pub fn validate_providers(&self) -> Result<()> {
+        ensure!((1..=crate::models::MAX_CONCURRENCY).contains(&self.api_concurrency), "Số tác vụ AI/API phải từ 1 đến 64.");
+        ensure!((1..=crate::models::MAX_CONCURRENCY).contains(&self.tts_concurrency), "Số tác vụ TTS phải từ 1 đến 64.");
+        ensure!(self.fallback_retries <= crate::models::MAX_FALLBACK_RETRIES, "Số retry trước fallback phải từ 0 đến 10.");
         let mut ids = HashSet::new();
         for config in &self.custom_providers {
             validate_custom_provider_id(&config.id)?;
@@ -94,6 +105,7 @@ impl AppSettings {
             );
         }
         for (task, profile) in &self.task_profiles {
+            ensure!(profile.fallback_retries.is_none_or(|value| value <= crate::models::MAX_FALLBACK_RETRIES), "Số retry trước fallback không hợp lệ ({task}).");
             self.task_connection(profile)?;
             if matches!(
                 task.as_str(),
@@ -168,6 +180,52 @@ pub async fn save_settings(pool: &SqlitePool, settings: &AppSettings) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_or_empty_execution_settings_keep_existing_profiles() {
+        let mut settings = AppSettings::default();
+        settings.api_concurrency = 30;
+        let mut profile = settings.task_profiles["vision_scene"].clone();
+        profile.model = "explicit-fallback".into();
+        settings.task_profiles.insert("vision_scene_fallback".into(), profile);
+        let mut value = serde_json::to_value(&settings).unwrap();
+        value.as_object_mut().unwrap().remove("tts_concurrency");
+        value.as_object_mut().unwrap().remove("fallback_retries");
+        let loaded = decode_settings(&value.to_string()).unwrap();
+        assert_eq!(loaded.api_concurrency, 30);
+        assert_eq!(loaded.tts_concurrency, 4);
+        assert_eq!(loaded.fallback_retries_for("vision_scene"), 1);
+        assert_eq!(loaded.task_profiles["vision_scene_fallback"].model, "explicit-fallback");
+        for empty in [serde_json::Value::Null, serde_json::json!(""), serde_json::json!(0), serde_json::json!(-1)] {
+            value["tts_concurrency"] = empty;
+            let loaded = decode_settings(&value.to_string()).unwrap();
+            assert_eq!(loaded.tts_concurrency, 4);
+            assert_eq!(loaded.task_profiles["vision_scene_fallback"].model, "explicit-fallback");
+        }
+        value["fallback_retries"] = serde_json::Value::Null;
+        assert_eq!(decode_settings(&value.to_string()).unwrap().fallback_retries, 1);
+    }
+
+    #[test]
+    fn retry_zero_and_task_override_are_preserved() {
+        let mut settings = AppSettings::default();
+        assert!(settings.fallback_profile("script").is_none());
+        let blank = settings.task_profiles["script"].clone();
+        settings.task_profiles.insert("script_fallback".into(), blank);
+        assert!(settings.fallback_profile("script").is_none());
+        settings.task_profiles.remove("script_fallback");
+        settings.fallback_retries = 3;
+        assert_eq!(settings.fallback_retries_for("script"), 3);
+        settings.task_profiles.get_mut("script").unwrap().fallback_retries = Some(0);
+        let loaded = decode_settings(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(loaded.fallback_retries_for("script"), 0);
+        assert_eq!(loaded.fallback_retries_for("vision_scene"), 3);
+        settings.tts_concurrency = 65;
+        assert!(settings.validate_providers().is_err());
+        settings.tts_concurrency = 4;
+        settings.task_profiles.get_mut("script").unwrap().fallback_retries = Some(11);
+        assert!(settings.validate_providers().is_err());
+    }
 
     #[test]
     fn legacy_profiles_keep_their_defaults() {
