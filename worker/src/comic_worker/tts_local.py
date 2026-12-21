@@ -327,6 +327,8 @@ def _create_vieneu_instance(force_cpu: bool = False) -> Any:
                         backend="pytorch",
                         device="cuda",
                         dtype="bfloat16",
+                        max_batch_size=4,
+                        max_streams=4,
                     )
                 print(
                     f"[VieNeu] VRAM trống chỉ còn {free_vram / (1024 ** 2):.0f} MB (< 1050 MB), tạm dùng ONNX/CPU.",
@@ -338,7 +340,7 @@ def _create_vieneu_instance(force_cpu: bool = False) -> Any:
                 file=sys.stderr,
             )
             _clear_cuda_cache()
-    return Vieneu(mode="v3turbo", backend="onnx")
+    return Vieneu(mode="v3turbo", backend="onnx", threads=2, max_batch_size=4)
 
 
 def _split_vieneu_chunks(text: str, max_chars: int = 210) -> list[str]:

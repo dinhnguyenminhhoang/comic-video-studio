@@ -1200,6 +1200,7 @@ async fn ensure_cached_tts_wav(
 pub async fn preview_tts_voice(
     pool: &SqlitePool,
     ws: &Workspace,
+    engine: &JobEngine,
     cfg: &TtsConfig,
     sample_text: Option<&str>,
 ) -> Result<String> {
@@ -1259,6 +1260,10 @@ pub async fn preview_tts_voice(
             )
             .await?;
             write_atomic(&raw_tmp, &bytes)
+        }
+        TtsBackend::Local if is_vieneu_voice(&voice_cfg.voice) => {
+            let _permit = engine.acquire_resource(ResourceKind::TtsGpu).await?;
+            synthesize_local_worker(engine, text, &voice_cfg, &raw_tmp).await
         }
         TtsBackend::Local => synthesize_local_oneshot(text, &voice_cfg, &raw_tmp).await,
     };

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+mod vieneu_batch;
 
 /// Minimal JSON Lines client for the long-lived Python image worker.
 /// Protocol: Rust writes one JSON object per line to stdin; worker emits JSON events on stdout.
@@ -27,6 +28,7 @@ pub struct WorkerPool {
     slots: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<WorkerClient>>>>>>,
     rr: Arc<std::sync::atomic::AtomicUsize>,
     limits: Arc<Mutex<HashMap<String, usize>>>,
+    vieneu: Arc<Mutex<Option<tokio::sync::mpsc::Sender<vieneu_batch::Pending>>>>,
 }
 
 impl WorkerPool {
@@ -60,6 +62,9 @@ impl WorkerPool {
         max_slots: usize,
         req: WorkerRequest,
     ) -> Result<WorkerEvent> {
+        if pool_key == "vieneu" {
+            return vieneu_batch::submit(self, program, args, max_slots, req).await;
+        }
         let slots = *self.limits.lock().unwrap().entry(pool_key.into()).or_insert(max_slots.max(1));
         let slot_idx = if slots == 1 {
             0

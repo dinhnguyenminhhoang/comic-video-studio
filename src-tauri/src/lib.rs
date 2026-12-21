@@ -1477,7 +1477,7 @@ async fn preview_tts_voice(
     sample_text: Option<String>,
 ) -> Result<String, String> {
     let ctx = state.get_or_init().await?;
-    core_preview_tts_voice(&ctx.pool, &ctx.workspace, &config, sample_text.as_deref())
+    core_preview_tts_voice(&ctx.pool, &ctx.workspace, &ctx.job_engine, &config, sample_text.as_deref())
         .await
         .map_err(|e| e.to_string())
 }

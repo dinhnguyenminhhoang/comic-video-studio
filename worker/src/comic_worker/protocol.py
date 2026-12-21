@@ -142,6 +142,11 @@ def handle_tts_synthesize(params: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def handle_tts_synthesize_batch(params: dict[str, Any]) -> dict[str, Any]:
+    from comic_worker.tts_batch import synthesize_batch
+    return synthesize_batch(params["items"], int(params.get("batch_size", 4)))
+
+
 def handle_compose_thumbnails(params: dict[str, Any]) -> dict[str, Any]:
     from comic_worker.thumbnails import compose_thumbnails
 
@@ -161,6 +166,7 @@ METHODS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "ocr_page": handle_ocr_page,
     "inpaint_page": handle_inpaint_page,
     "tts_synthesize": handle_tts_synthesize,
+    "tts_synthesize_batch": handle_tts_synthesize_batch,
     "tts_list_voices": handle_tts_list_voices,
 }
 

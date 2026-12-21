@@ -1256,7 +1256,7 @@ export function SettingsView() {
               value={draftSettings.tts_concurrency ?? ""}
               onChange={(e) => setDraftSettings((prev) => ({ ...prev, tts_concurrency: e.target.value === "" ? null : Number(e.target.value) }))}
               className="mt-1.5 w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100" />
-            <p className="mt-1 text-zinc-400">Áp dụng cho tổng TTS của các chương trong app, bao gồm Local. Mỗi worker VieNeu có thể giữ một bản model riêng.</p>
+            <p className="mt-1 text-zinc-400">Áp dụng cho tổng TTS của các chương trong app. VieNeu dùng chung một worker và một model, gom chunk cùng giọng thành lô tối đa 4. Edge dùng các slot độc lập.</p>
           </label>
 
           <label className="block text-xs">
