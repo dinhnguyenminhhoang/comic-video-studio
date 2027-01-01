@@ -27,7 +27,7 @@ jobs:
           node-version: 24
           cache: pnpm
 
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
 
       - name: Install Rust
         run: |
